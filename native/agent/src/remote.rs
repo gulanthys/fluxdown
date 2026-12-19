@@ -1,4 +1,4 @@
-//! 跨设备任务投影（只含本设备发起或执行的任务）、本地执行路由、绑定评分与缺失宽限。
+//! 跨设备任务投影（只含本设备发起或执行的任务）、本地执行路由、接单绑定与缺失宽限。
 //!
 //! 角色：
 //! - 发起端：`dispatch` 经 FluxCloud 下发任务，`command` 控制远端任务；
@@ -8,6 +8,7 @@
 //! 可见性按设备：FluxCloud 只把任务推给它的发起端与执行端，同账号的其它设备看不到；本机投影再按
 //! `involves_device` 兜一层。设备身份（`AgentState::device_id`）跨登出 / 重新登录不变。
 //!
+//! 只有 daemon 确认本次新建的任务才能新增绑定；相同 URL、文件名或目录不能证明控制权。
 //! 执行端的「云端任务 → 本机 daemon 任务」绑定持久化在 `AgentState::remote_bindings`，
 //! 重启后不会为同一个云端任务重复建任务；登出 / 换号时按账号暂存，重新登录同一账号即恢复。
 
@@ -710,11 +711,8 @@ impl RemoteTaskService {
                         roster_pending = !self.refresh_connected_roster(epoch, transport_alive).await;
                     }
                     if snapshot_pending {
-                        match self.refresh_snapshot_epoch(epoch).await {
-                            Ok(_) => {
-                                snapshot_pending = false;
-                                self.rebuild_bindings(epoch).await;
-                            }
+                        match self.refresh_snapshot_epoch(epoch, None).await {
+                            Ok(_) => snapshot_pending = false,
                             Err(error) => tracing::warn!(error = %format!("{error:#}"), "remote task snapshot refresh failed; retry scheduled"),
                         }
                     }
@@ -1022,13 +1020,18 @@ impl RemoteTaskService {
                 }
                 let canceled_here =
                     task.status == RemoteTaskStatus::Canceled && task.to_device == local_device;
-                let remote_id = task.id.clone();
+                let discard = if canceled_here {
+                    self.binding(&task.id, epoch)
+                        .await?
+                        .map(|local_id| (task.id.clone(), local_id))
+                } else {
+                    None
+                };
                 self.upsert_task(task, epoch).await?;
-                if canceled_here {
-                    self.discard_local_task_epoch(&remote_id, epoch, Discard::Explicit)
-                        .await;
+                if let Some((remote_id, local_id)) = discard {
+                    self.discard_local_task_epoch(&remote_id, &local_id, epoch, Discard::Explicit)
+                        .await?;
                 }
-                self.rebuild_bindings(epoch).await;
                 self.accept_pending_dispatches_epoch(epoch).await;
             }
             "task.progress" => {
@@ -1053,9 +1056,12 @@ impl RemoteTaskService {
             "task.removed" => {
                 // 记录被删除（任意状态）：从投影移除；本设备正在执行它时删除本机任务。
                 if let Some(id) = event.get("taskId").and_then(Value::as_str) {
+                    let binding = self.binding(id, epoch).await?;
                     self.forget_tasks(&[id.to_owned()], epoch).await?;
-                    self.discard_local_task_epoch(id, epoch, Discard::Explicit)
-                        .await;
+                    if let Some(local_id) = binding {
+                        self.discard_local_task_epoch(id, &local_id, epoch, Discard::Explicit)
+                            .await?;
+                    }
                 }
             }
             "presence.kicked" => {
@@ -1258,51 +1264,44 @@ impl RemoteTaskService {
         epoch: crate::cloud::RequestEpoch,
     ) -> Result<(), RemoteError> {
         let mut state = self.cloud.lock_epoch(epoch).await?;
+        let mut runtime = self.runtime.lock().await;
         state
             .remote_bindings
             .insert(remote_id.to_owned(), local_id.to_owned());
         state.remote_pending_creates.remove(remote_id);
-        self.runtime
-            .lock()
-            .await
+        runtime.reported_statuses.remove(remote_id);
+        runtime.local_missing_rounds.remove(remote_id);
+        runtime
             .bound_at
             .insert(remote_id.to_owned(), Instant::now());
+        drop(runtime);
         drop(state);
-        if let Err(error) = self.store.persist(&self.state).await {
-            tracing::warn!(error = %error, "persisting remote task binding failed");
-        }
+        self.store.persist(&self.state).await?;
         Ok(())
     }
 
-    async fn remove_binding_epoch(&self, remote_id: &str, epoch: crate::cloud::RequestEpoch) {
-        let removed = {
-            let mut state = match self.cloud.lock_epoch(epoch).await {
-                Ok(state) => state,
-                Err(error) => {
-                    tracing::debug!(%error, "discarding stale binding removal");
-                    return;
-                }
-            };
-            let removed = state.remote_bindings.remove(remote_id).is_some();
-            self.runtime.lock().await.bound_at.remove(remote_id);
-            removed
-        };
-        if removed && let Err(error) = self.store.persist(&self.state).await {
-            tracing::warn!(error = %error, "persisting remote task binding removal failed");
-        }
-    }
-
-    /// 已有绑定，或按 URL / 文件名重建出的绑定（未接单 / 已终态的任务不会被重建）。
-    async fn resolve_binding(
+    // An epoch identifies an account, not the daemon task that owned an in-flight request.
+    async fn remove_binding_epoch(
         &self,
         remote_id: &str,
+        local_id: &str,
         epoch: crate::cloud::RequestEpoch,
-    ) -> Result<Option<String>, RemoteError> {
-        if let Some(local_id) = self.binding(remote_id, epoch).await? {
-            return Ok(Some(local_id));
+    ) -> Result<bool, RemoteError> {
+        {
+            let mut state = self.cloud.lock_epoch(epoch).await?;
+            if state.remote_bindings.get(remote_id).map(String::as_str) != Some(local_id) {
+                return Ok(false);
+            }
+            let mut runtime = self.runtime.lock().await;
+            state.remote_bindings.remove(remote_id);
+            runtime.bound_at.remove(remote_id);
+            runtime.local_missing_rounds.remove(remote_id);
+            runtime.reported_statuses.remove(remote_id);
         }
-        self.rebuild_bindings(epoch).await;
-        self.binding(remote_id, epoch).await
+        if let Err(error) = self.store.persist(&self.state).await {
+            tracing::warn!(error = %error, "persisting remote task binding removal failed");
+        }
+        Ok(true)
     }
 
     /// 云端已取消 / 删除本设备执行的任务：删除绑定的本机 daemon 任务并解除绑定。
@@ -1314,19 +1313,21 @@ impl RemoteTaskService {
     async fn discard_local_task_epoch(
         &self,
         remote_id: &str,
+        local_id: &str,
         epoch: crate::cloud::RequestEpoch,
         reason: Discard,
-    ) {
-        let local_id = match self.cloud.lock_epoch(epoch).await {
-            Ok(state) => state.remote_bindings.get(remote_id).cloned(),
-            Err(error) => {
-                tracing::debug!(%error, "discarding stale local-task removal");
-                return;
-            }
-        };
-        let Some(local_id) = local_id else {
-            return;
-        };
+    ) -> Result<(), RemoteError> {
+        if self
+            .cloud
+            .lock_epoch(epoch)
+            .await?
+            .remote_bindings
+            .get(remote_id)
+            .map(String::as_str)
+            != Some(local_id)
+        {
+            return Ok(());
+        }
         // daemon 状态 3 = 已完成，4 = 失败。
         let local_status = daemon_tasks(&self.events).and_then(|tasks| {
             tasks
@@ -1341,7 +1342,8 @@ impl RemoteTaskService {
             if let Err(error) = self
                 .daemon_task_call(
                     fluxdown_protocol::method::DAEMON_TASK_DELETE,
-                    &local_id,
+                    remote_id,
+                    local_id,
                     false,
                     epoch,
                 )
@@ -1349,81 +1351,14 @@ impl RemoteTaskService {
             {
                 if error.code == fluxdown_protocol::ApplicationErrorCode::Unavailable {
                     tracing::warn!(task = %remote_id, "daemon is unavailable; will retry removing the local task");
-                    return;
+                    return Ok(());
                 }
                 tracing::warn!(task = %remote_id, error = ?error, "removing the local task of a canceled remote task failed");
             }
         }
-        self.remove_binding_epoch(remote_id, epoch).await;
-    }
-
-    async fn rebuild_bindings(&self, epoch: crate::cloud::RequestEpoch) {
-        let local_device = self.local_device_id().await;
-        let Some(local_tasks) = daemon_tasks(&self.events) else {
-            return;
-        };
-        let remote_tasks = self.tasks().await;
-        let mut newly_bound = Vec::new();
-        {
-            let mut state = match self.cloud.lock_epoch(epoch).await {
-                Ok(state) => state,
-                Err(error) => {
-                    tracing::debug!(%error, "discarding stale binding rebuild");
-                    return;
-                }
-            };
-            let mut claimed = state
-                .remote_bindings
-                .values()
-                .cloned()
-                .collect::<HashSet<_>>();
-            for remote in &remote_tasks {
-                if remote.to_device != local_device
-                    || remote.status == RemoteTaskStatus::Pending
-                    || remote.status == RemoteTaskStatus::Unknown
-                    || remote.status.is_terminal()
-                    || state.remote_bindings.contains_key(&remote.id)
-                {
-                    continue;
-                }
-                if let Some(local) = local_tasks
-                    .iter()
-                    .filter(|task| !claimed.contains(&task.task_id))
-                    .filter_map(|task| {
-                        let score = Self::rebind_score(remote, task);
-                        (score >= 11).then_some((score, task))
-                    })
-                    .max_by_key(|(score, _)| *score)
-                    .map(|(_, task)| task)
-                {
-                    state
-                        .remote_bindings
-                        .insert(remote.id.clone(), local.task_id.clone());
-                    claimed.insert(local.task_id.clone());
-                    newly_bound.push(remote.id.clone());
-                }
-            }
-        }
-        if newly_bound.is_empty() {
-            return;
-        }
-        {
-            let _state = match self.cloud.lock_epoch(epoch).await {
-                Ok(state) => state,
-                Err(error) => {
-                    tracing::debug!(%error, "discarding stale binding timestamps");
-                    return;
-                }
-            };
-            let now = Instant::now();
-            let mut runtime = self.runtime.lock().await;
-            for remote_id in newly_bound {
-                runtime.bound_at.insert(remote_id, now);
-            }
-        }
-        if let Err(error) = self.store.persist(&self.state).await {
-            tracing::warn!(error = %error, "persisting rebuilt remote task bindings failed");
-        }
+        self.remove_binding_epoch(remote_id, local_id, epoch)
+            .await
+            .map(drop)
     }
 
     /// 接单：逐条容错，任何一条失败都不影响后面的任务，也不中断 SSE。
@@ -1547,43 +1482,21 @@ impl RemoteTaskService {
             Ok(local_id) => {
                 // 先持久化绑定再上报：上报失败 / 进程重启都不会重复建任务。
                 if let Err(error) = self.set_binding(&task.id, &local_id, epoch).await {
-                    tracing::debug!(%error, "discarding stale accepted binding");
+                    tracing::warn!(%error, "could not commit remote task binding");
                     return;
                 }
-                match self
-                    .cloud
-                    .at_epoch(epoch)
-                    .report_remote_status(&task.id, &json!({"status": "accepted"}))
+                if let Err(error) = self
+                    .report_status_epoch(
+                        &task.id,
+                        &local_id,
+                        RemoteTaskStatus::Accepted,
+                        None,
+                        None,
+                        epoch,
+                    )
                     .await
                 {
-                    Ok(_) => {
-                        let _state = match self.cloud.lock_epoch(epoch).await {
-                            Ok(state) => state,
-                            Err(error) => {
-                                tracing::debug!(%error, "discarding stale accepted status");
-                                return;
-                            }
-                        };
-                        self.runtime
-                            .lock()
-                            .await
-                            .reported_statuses
-                            .insert(task.id.clone(), RemoteTaskStatus::Accepted);
-                    }
-                    // 接单期间记录已被删除：删除刚建的本机任务。
-                    Err(error) if error.status == Some(404) => {
-                        tracing::info!(task = %task.id, "accepted task no longer exists in FluxCloud");
-                        self.discard_local_task_epoch(&task.id, epoch, Discard::Explicit)
-                            .await;
-                    }
-                    // 接单期间已被取消。
-                    Err(error) if error.status == Some(409) => {
-                        self.resolve_status_conflict_epoch(&task.id, epoch).await;
-                    }
-                    // 其余失败：下一轮进度上报会带上真实状态。
-                    Err(error) => {
-                        tracing::warn!(task = %task.id, error = %error, "reporting accepted status failed");
-                    }
+                    tracing::warn!(task = %task.id, error = %error, "reporting accepted status failed");
                 }
             }
             Err(CreateFailure::NotSent) => {
@@ -1658,7 +1571,7 @@ impl RemoteTaskService {
         } else {
             None
         };
-        let result = self
+        let mut result = self
             .daemon
             .call_classified_before_enqueue::<_, Value, _>(
                 fluxdown_protocol::method::DAEMON_TASK_CREATE,
@@ -1696,12 +1609,15 @@ impl RemoteTaskService {
                     CreateFailure::Uncertain
                 }
             })?;
-        result
-            .get("taskId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or(CreateFailure::Uncertain)
+        // A legacy ID-only reply and an explicit reuse both identify a task,
+        // but neither proves this dispatch created it. Keep the no-replay journal.
+        if result.get("created").and_then(Value::as_bool) != Some(true) {
+            return Err(CreateFailure::Uncertain);
+        }
+        match result.get_mut("taskId").map(Value::take) {
+            Some(Value::String(id)) if !id.trim().is_empty() => Ok(id),
+            _ => Err(CreateFailure::Uncertain),
+        }
     }
 
     /// 接单失败：向云端上报 `failed` + 错误，让发起端看到原因而不是永远 pending。
@@ -1726,6 +1642,7 @@ impl RemoteTaskService {
         {
             Ok(_) => {
                 let _state = match self.cloud.lock_epoch(epoch).await {
+                    Ok(state) if state.remote_bindings.contains_key(&task.id) => return,
                     Ok(state) => state,
                     Err(error) => {
                         tracing::debug!(%error, "discarding stale failure report");
@@ -1761,140 +1678,149 @@ impl RemoteTaskService {
         let bindings = self.cloud.lock_epoch(epoch).await?.remote_bindings.clone();
         let mut progress = Vec::new();
         for (remote_id, local_id) in bindings {
-            let Some(task) = local_tasks.iter().find(|task| task.task_id == local_id) else {
-                let expired = {
-                    let _state = self.cloud.lock_epoch(epoch).await?;
-                    let mut runtime = self.runtime.lock().await;
+            let task = local_tasks.iter().find(|task| task.task_id == local_id);
+            {
+                let state = self.cloud.lock_epoch(epoch).await?;
+                if state.remote_bindings.get(&remote_id) != Some(&local_id) {
+                    continue;
+                }
+                let mut runtime = self.runtime.lock().await;
+                if task.is_some() {
+                    runtime.local_missing_rounds.remove(&remote_id);
+                } else {
                     let count = runtime
                         .local_missing_rounds
                         .entry(remote_id.clone())
                         .or_default();
                     *count = count.saturating_add(1);
-                    *count >= MISSING_GRACE_ROUNDS
-                };
-                if expired {
-                    self.report_status_epoch(
-                        &remote_id,
-                        RemoteTaskStatus::Failed,
-                        Some("local task disappeared"),
-                        None,
-                        epoch,
-                    )
-                    .await?;
-                    self.remove_binding_epoch(&remote_id, epoch).await;
+                    if *count < MISSING_GRACE_ROUNDS {
+                        continue;
+                    }
                 }
+            }
+            let Some(task) = task else {
+                self.report_status_epoch(
+                    &remote_id,
+                    &local_id,
+                    RemoteTaskStatus::Failed,
+                    Some("local task disappeared"),
+                    None,
+                    epoch,
+                )
+                .await?;
                 continue;
             };
-            let state = self.cloud.lock_epoch(epoch).await?;
-            self.runtime
-                .lock()
-                .await
-                .local_missing_rounds
-                .remove(&remote_id);
-            drop(state);
-            let status = local_status(task.status);
             self.report_status_epoch(
                 &remote_id,
-                status,
+                &local_id,
+                local_status(task.status),
                 (!task.error_message.is_empty()).then_some(task.error_message.as_str()),
                 Some(task),
                 epoch,
             )
             .await?;
             if matches!(task.status, 1 | 5) {
-                let speed = self
-                    .runtime
-                    .lock()
-                    .await
-                    .local_speeds
-                    .get(&task.task_id)
-                    .copied()
-                    .unwrap_or(0);
-                progress.push(progress_item(
-                    &remote_id,
-                    task.downloaded_bytes,
-                    task.total_bytes,
-                    speed,
-                ));
+                progress.push((remote_id, task));
             }
         }
         if !progress.is_empty() {
-            self.cloud
-                .at_epoch(epoch)
-                .report_remote_progress(&json!({"items": progress}))
-                .await?;
+            // Other reports in this round may have suspended or retired earlier bindings.
+            let items = {
+                let state = self.cloud.lock_epoch(epoch).await?;
+                let runtime = self.runtime.lock().await;
+                progress
+                    .into_iter()
+                    .filter(|(id, task)| state.remote_bindings.get(id) == Some(&task.task_id))
+                    .map(|(id, task)| {
+                        progress_item(
+                            &id,
+                            task.downloaded_bytes,
+                            task.total_bytes,
+                            runtime
+                                .local_speeds
+                                .get(&task.task_id)
+                                .copied()
+                                .unwrap_or(0),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if !items.is_empty() {
+                self.cloud
+                    .at_epoch(epoch)
+                    .report_remote_progress(&json!({"items": items}))
+                    .await?;
+            }
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    async fn report_status_if_changed(
-        &self,
-        remote_id: &str,
-        status: RemoteTaskStatus,
-        error: Option<&str>,
-        task: Option<&fluxdown_protocol::TaskDto>,
-    ) -> Result<(), RemoteError> {
-        let epoch = self.cloud.request_epoch();
-        self.report_status_epoch(remote_id, status, error, task, epoch)
-            .await
     }
 
     async fn report_status_epoch(
         &self,
         remote_id: &str,
+        local_id: &str,
         status: RemoteTaskStatus,
         error: Option<&str>,
         task: Option<&fluxdown_protocol::TaskDto>,
         epoch: crate::cloud::RequestEpoch,
     ) -> Result<(), RemoteError> {
-        if self.runtime.lock().await.reported_statuses.get(remote_id) == Some(&status) {
-            return Ok(());
+        {
+            let state = self.cloud.lock_epoch(epoch).await?;
+            if state.remote_bindings.get(remote_id).map(String::as_str) != Some(local_id)
+                || self.runtime.lock().await.reported_statuses.get(remote_id) == Some(&status)
+            {
+                return Ok(());
+            }
         }
         // `downloadedBytes`：云端在终态转换时冻结它（进度快照随终态回收），失败 / 取消的任务
         // 在发起端仍显示停在哪里；旧版云端忽略该字段。
-        let body = json!({
-            "status": remote_status_wire(status),
-            "totalBytes": task.map(|task| task.total_bytes),
-            "downloadedBytes": task.map(|task| task.downloaded_bytes.max(0)),
-            "fileName": task.map(|task| task.file_name.clone()),
-            "error": error,
-        });
+        let body = if task.is_none() && status == RemoteTaskStatus::Accepted {
+            json!({"status": "accepted"})
+        } else {
+            json!({
+                "status": remote_status_wire(status),
+                "totalBytes": task.map(|task| task.total_bytes),
+                "downloadedBytes": task.map(|task| task.downloaded_bytes.max(0)),
+                "fileName": task.map(|task| &task.file_name),
+                "error": error,
+            })
+        };
         match self
             .cloud
             .at_epoch(epoch)
             .report_remote_status(remote_id, &body)
             .await
         {
+            Ok(_) if status.is_terminal() => self
+                .remove_binding_epoch(remote_id, local_id, epoch)
+                .await
+                .map(drop),
             Ok(_) => {
-                let _state = self.cloud.lock_epoch(epoch).await?;
-                self.runtime
-                    .lock()
-                    .await
-                    .reported_statuses
-                    .insert(remote_id.to_owned(), status);
-                drop(_state);
-                if status.is_terminal() {
-                    self.remove_binding_epoch(remote_id, epoch).await;
+                let state = self.cloud.lock_epoch(epoch).await?;
+                if state.remote_bindings.get(remote_id).map(String::as_str) == Some(local_id) {
+                    self.runtime
+                        .lock()
+                        .await
+                        .reported_statuses
+                        .insert(remote_id.to_owned(), status);
                 }
                 Ok(())
             }
             Err(error) if error.status == Some(409) => {
-                self.resolve_status_conflict_epoch(remote_id, epoch).await;
-                Ok(())
-            }
-            Err(error) if error.status == Some(404) => {
-                // 云端已删除该任务（离线期间被删除等）：删除本机任务并解除绑定。
-                tracing::info!(task = %remote_id, "remote task no longer exists in FluxCloud");
-                self.discard_local_task_epoch(remote_id, epoch, Discard::Explicit)
+                self.resolve_status_conflict_epoch(remote_id, local_id, epoch)
                     .await;
                 Ok(())
             }
+            Err(error) if error.status == Some(404) => {
+                // 云端已删除该任务（离线期间被删除等）：只处理上报时的本机任务。
+                self.discard_local_task_epoch(remote_id, local_id, epoch, Discard::Explicit)
+                    .await
+            }
             Err(error) if error.status == Some(403) => {
                 // 本设备不是它的目标：解除绑定，不再上报。
-                tracing::info!(task = %remote_id, "remote task no longer accepts reports from this device");
-                self.remove_binding_epoch(remote_id, epoch).await;
-                Ok(())
+                self.remove_binding_epoch(remote_id, local_id, epoch)
+                    .await
+                    .map(drop)
             }
             Err(error) => Err(RemoteError::Cloud(error)),
         }
@@ -1905,36 +1831,17 @@ impl RemoteTaskService {
     async fn resolve_status_conflict_epoch(
         &self,
         remote_id: &str,
+        local_id: &str,
         epoch: crate::cloud::RequestEpoch,
     ) {
-        if let Err(error) = self.refresh_snapshot_epoch(epoch).await {
-            tracing::warn!(task = %remote_id, error = %error, "refreshing tasks after a status conflict failed");
-            return;
-        }
-        let cloud_status = self
-            .tasks()
+        // The snapshot reconciles the original binding once. Never look it up again
+        // by remote ID after the snapshot's daemon cleanup has suspended.
+        if let Err(error) = self
+            .refresh_snapshot_epoch(epoch, Some((remote_id, local_id)))
             .await
-            .into_iter()
-            .find(|task| task.id == remote_id)
-            .map(|task| task.status);
-        if matches!(cloud_status, Some(RemoteTaskStatus::Canceled) | None) {
-            self.discard_local_task_epoch(remote_id, epoch, Discard::Explicit)
-                .await;
-        } else {
-            self.remove_binding_epoch(remote_id, epoch).await;
+        {
+            tracing::warn!(task = %remote_id, error = %error, "refreshing tasks after a status conflict failed");
         }
-        // 之后不再重复上报同一状态。
-        let _state = match self.cloud.lock_epoch(epoch).await {
-            Ok(state) => state,
-            Err(error) => {
-                tracing::debug!(%error, "discarding stale status conflict");
-                return;
-            }
-        };
-        self.runtime.lock().await.reported_statuses.insert(
-            remote_id.to_owned(),
-            cloud_status.unwrap_or(RemoteTaskStatus::Canceled),
-        );
     }
 
     /// 首次或重连后用完整 `/tasks/remote` 快照替换投影。
@@ -1944,23 +1851,34 @@ impl RemoteTaskService {
     /// 任务在重连时收敛，不会继续在后台下载。
     pub async fn refresh_snapshot(&self) -> Result<Vec<RemoteTaskDto>, RemoteError> {
         let epoch = self.cloud.request_epoch();
-        self.refresh_snapshot_epoch(epoch).await
+        self.refresh_snapshot_epoch(epoch, None).await
     }
 
     async fn refresh_snapshot_epoch(
         &self,
         epoch: crate::cloud::RequestEpoch,
+        conflict: Option<(&str, &str)>,
     ) -> Result<Vec<RemoteTaskDto>, RemoteError> {
-        let requested_at = Instant::now();
+        let (requested_at, bindings) = {
+            let state = self.cloud.lock_epoch(epoch).await?;
+            if let Some((remote_id, local_id)) = conflict
+                && state.remote_bindings.get(remote_id).map(String::as_str) != Some(local_id)
+            {
+                return Err(RemoteError::TaskUnavailable(remote_id.to_owned()));
+            }
+            (Instant::now(), state.remote_bindings.clone())
+        };
         let value = self.cloud.at_epoch(epoch).remote_tasks().await?;
         drop(self.cloud.lock_epoch(epoch).await?);
         let local_device = self.local_device_id().await;
         let mut tasks = parse_task_list(&value);
         tasks.retain(|task| involves_device(task, &local_device));
-        let stale = self.stale_bindings(&tasks, requested_at, epoch).await?;
-        for (remote_id, reason) in &stale {
-            self.discard_local_task_epoch(remote_id, epoch, *reason)
-                .await;
+        let stale = self
+            .stale_bindings(&tasks, &bindings, requested_at, epoch)
+            .await?;
+        for &(remote_id, local_id, reason) in &stale {
+            self.discard_local_task_epoch(remote_id, local_id, epoch, reason)
+                .await?;
         }
         let merged = {
             let mut state = self.cloud.lock_epoch(epoch).await?;
@@ -1977,13 +1895,20 @@ impl RemoteTaskService {
             // 已终态 / 已被云端删除的任务不再需要绑定；本机任务删除失败（daemon 暂不可用）的保留重试。
             let live = merged
                 .iter()
-                .filter(|task| !task.status.is_terminal())
+                .filter(|task| {
+                    !task.status.is_terminal() && conflict.is_none_or(|(id, _)| id != task.id)
+                })
                 .map(|task| task.id.as_str())
-                .chain(stale.iter().map(|(remote_id, _)| remote_id.as_str()))
+                .chain(stale.iter().map(|(remote_id, _, _)| *remote_id))
                 .collect::<HashSet<_>>();
-            state
-                .remote_bindings
-                .retain(|remote_id, _| live.contains(remote_id.as_str()));
+            state.remote_bindings.retain(|remote_id, local_id| {
+                bindings.get(remote_id) != Some(local_id)
+                    || runtime
+                        .bound_at
+                        .get(remote_id)
+                        .is_some_and(|at| *at >= requested_at)
+                    || live.contains(remote_id.as_str())
+            });
             let bindings = &state.remote_bindings;
             runtime
                 .bound_at
@@ -2003,12 +1928,13 @@ impl RemoteTaskService {
     /// 快照对照本机绑定：返回需要处理本机任务的绑定及原因。云端已 `canceled` → 明确取消；
     /// 快照请求发出前就已绑定、快照里却没有 → 凭缺失推断（未终态记录不会被快照截断，但离线期间
     /// 已终态的记录可能超出终态条数上限或已过期清理）。快照请求发出之后才建立的绑定不凭缺失判定。
-    async fn stale_bindings(
+    async fn stale_bindings<'a>(
         &self,
         snapshot: &[RemoteTaskDto],
+        bindings: impl IntoIterator<Item = (&'a String, &'a String)>,
         requested_at: Instant,
         epoch: crate::cloud::RequestEpoch,
-    ) -> Result<Vec<(String, Discard)>, RemoteError> {
+    ) -> Result<Vec<(&'a str, &'a str, Discard)>, RemoteError> {
         let state = self.cloud.lock_epoch(epoch).await?;
         let runtime = self.runtime.lock().await;
         let by_id = snapshot
@@ -2016,21 +1942,21 @@ impl RemoteTaskService {
             .map(|task| (task.id.as_str(), task.status))
             .collect::<HashMap<_, _>>();
         let mut stale = Vec::new();
-        for remote_id in state.remote_bindings.keys() {
-            match by_id.get(remote_id.as_str()) {
-                Some(RemoteTaskStatus::Canceled) => {
-                    stale.push((remote_id.clone(), Discard::Explicit));
-                }
-                Some(_) => {}
-                None if runtime
+        for (remote_id, local_id) in bindings {
+            if state.remote_bindings.get(remote_id) != Some(local_id)
+                || runtime
                     .bound_at
                     .get(remote_id)
-                    .is_none_or(|bound_at| *bound_at < requested_at) =>
-                {
-                    stale.push((remote_id.clone(), Discard::SnapshotMissing));
-                }
-                None => {}
+                    .is_some_and(|at| *at >= requested_at)
+            {
+                continue;
             }
+            let reason = match by_id.get(remote_id.as_str()) {
+                Some(RemoteTaskStatus::Canceled) => Discard::Explicit,
+                Some(_) => continue,
+                None => Discard::SnapshotMissing,
+            };
+            stale.push((remote_id.as_str(), local_id.as_str(), reason));
         }
         Ok(stale)
     }
@@ -2301,7 +2227,8 @@ impl RemoteTaskService {
             command.action,
             RemoteCommandAction::Cancel | RemoteCommandAction::Delete
         );
-        match self.resolve_binding(&command.task_id, epoch).await? {
+        let binding = self.binding(&command.task_id, epoch).await?;
+        match binding.as_deref() {
             Some(local_id) => {
                 let (method, delete_files) = match command.action {
                     RemoteCommandAction::Pause => {
@@ -2318,21 +2245,30 @@ impl RemoteTaskService {
                         command.delete_files,
                     ),
                 };
-                self.daemon_task_call(method, &local_id, delete_files, epoch)
+                self.daemon_task_call(method, &command.task_id, local_id, delete_files, epoch)
                     .await
                     .map_err(RemoteError::Daemon)?;
                 if finalizes {
-                    // 先解绑再上报：记录已被删除时上报得到 404，不会再去删一次本机任务。
-                    self.remove_binding_epoch(&command.task_id, epoch).await;
+                    if !self
+                        .remove_binding_epoch(&command.task_id, local_id, epoch)
+                        .await?
+                        || self
+                            .cloud
+                            .lock_epoch(epoch)
+                            .await?
+                            .remote_bindings
+                            .contains_key(&command.task_id)
+                    {
+                        return Err(RemoteError::TaskUnavailable(command.task_id));
+                    }
+                    // This notification no longer owns a binding. Even a 404/409 cannot
+                    // authorize another daemon delete or reconciliation of a replacement.
                     if let Err(error) = self
-                        .report_status_epoch(
-                            &command.task_id,
-                            RemoteTaskStatus::Canceled,
-                            None,
-                            None,
-                            epoch,
-                        )
+                        .cloud
+                        .at_epoch(epoch)
+                        .report_remote_status(&command.task_id, &json!({"status": "canceled"}))
                         .await
+                        && !matches!(error.status, Some(403 | 404 | 409))
                     {
                         tracing::warn!(task = %command.task_id, error = %error, "reporting canceled status failed");
                     }
@@ -2348,7 +2284,11 @@ impl RemoteTaskService {
                 )));
             }
         }
-        let _state = self.cloud.lock_epoch(epoch).await?;
+        let state = self.cloud.lock_epoch(epoch).await?;
+        let expected = if finalizes { None } else { binding.as_ref() };
+        if state.remote_bindings.get(&command.task_id) != expected {
+            return Err(RemoteError::TaskUnavailable(command.task_id));
+        }
         self.runtime
             .lock()
             .await
@@ -2360,41 +2300,32 @@ impl RemoteTaskService {
     async fn daemon_task_call(
         &self,
         method: &str,
+        remote_id: &str,
         local_id: &str,
         delete_files: bool,
         epoch: crate::cloud::RequestEpoch,
     ) -> Result<Value, RpcErrorData> {
-        let _state = self.cloud.lock_epoch(epoch).await.map_err(|error| {
-            tracing::debug!(%error, "discarding stale daemon command");
-            RpcErrorData::new(fluxdown_protocol::ApplicationErrorCode::Unavailable, false)
-        })?;
-        drop(_state);
         let params = if method == fluxdown_protocol::method::DAEMON_TASK_DELETE {
             json!({ "taskId": local_id, "deleteFiles": delete_files })
         } else {
             json!({ "taskId": local_id })
         };
-        self.daemon.call(method, Some(params)).await
-    }
-
-    /// URL 为主键，文件名与保存目录提供稳定加分。
-    #[must_use]
-    pub fn rebind_score(remote: &RemoteTaskDto, local: &fluxdown_protocol::TaskDto) -> i32 {
-        if remote.url != local.url && remote.url != local.origin_url {
-            return -1;
-        }
-        let mut score = 10;
-        if !remote.file_name.is_empty() && remote.file_name == local.file_name {
-            score += 4;
-        }
-        if remote
-            .save_dir
-            .as_deref()
-            .is_some_and(|dir| dir == local.save_dir)
-        {
-            score += 2;
-        }
-        score
+        // Queue capacity can suspend. Keep the current account and exact
+        // binding locked through enqueue, never through the daemon reply.
+        self.daemon
+            .call_classified_before_enqueue(method, Some(params), async {
+                let state = self.cloud.lock_epoch(epoch).await.ok()?;
+                if state.remote_bindings.get(remote_id).map(String::as_str) != Some(local_id) {
+                    return None;
+                }
+                Some(state)
+            })
+            .await
+            .map_err(|failure| {
+                failure.into_object().data.unwrap_or_else(|| {
+                    RpcErrorData::new(fluxdown_protocol::ApplicationErrorCode::Unavailable, false)
+                })
+            })
     }
 }
 
@@ -2833,26 +2764,50 @@ mod tests {
         serde_json::from_value(value).expect("remote task")
     }
 
-    #[test]
-    fn rebind_score_requires_url_and_rewards_filename_and_directory() {
-        let remote = serde_json::from_value::<RemoteTaskDto>(json!({
-            "id": "r1", "url": "https://example.com/a", "fileName": "a.bin",
-            "saveDir": "/tmp", "status": "pending"
-        }))
-        .expect("remote");
-        let local = serde_json::from_value::<TaskDto>(json!({
-            "taskId":"t1","url":"https://example.com/a","fileName":"a.bin",
-            "saveDir":"/tmp","status":1,"downloadedBytes":0,"totalBytes":0,
-            "errorMessage":"","createdAt":"1","proxyUrl":"","queueId":"main","checksum":""
-        }))
-        .expect("local");
-        assert_eq!(RemoteTaskService::rebind_score(&remote, &local), 16);
-        let unrelated = RemoteTaskDto {
-            url: "https://other".to_owned(),
-            status: RemoteTaskStatus::Pending,
-            ..remote
-        };
-        assert_eq!(RemoteTaskService::rebind_score(&unrelated, &local), -1);
+    #[tokio::test]
+    async fn identical_download_metadata_never_grants_remote_control() {
+        let harness = Harness::with_daemon("unbound_match", command_mock).await;
+        seed_daemon_tasks(&harness, vec![local_task("unrelated", 1)]);
+        harness
+            .service
+            .apply_remote_event(json!({
+                "type": "task.status", "id": "r1", "toDevice": "device-1",
+                "fromDevice": "device-2", "status": "downloading",
+                "url": "https://example.com/a", "fileName": "a.bin", "saveDir": "/tmp"
+            }))
+            .await
+            .expect("project remote status");
+        assert!(bound_remote_ids(&harness).await.is_empty());
+
+        let pause = harness
+            .service
+            .command(RemoteCommandParams {
+                task_id: "r1".to_owned(),
+                action: RemoteCommandAction::Pause,
+                command_id: None,
+                delete_files: false,
+            })
+            .await;
+        assert!(matches!(pause, Err(RemoteError::Protocol(_))));
+        harness
+            .service
+            .apply_remote_event(json!({
+                "type": "task.command", "taskId": "r1", "toDevice": "device-1",
+                "action": "delete", "deleteFiles": true
+            }))
+            .await
+            .expect("no local task to delete");
+        assert!(harness.daemon_calls.lock().await.is_empty());
+        assert!(
+            harness
+                .store
+                .load()
+                .await
+                .expect("load bindings")
+                .remote_bindings
+                .is_empty()
+        );
+        harness.finish().await;
     }
 
     #[test]
@@ -2969,7 +2924,7 @@ mod tests {
         let service = Arc::get_mut(&mut harness.service).expect("unshared service");
         service.daemon = Arc::new(crate::daemon_client::DaemonClient::answering(|method| {
             assert_eq!(method, fluxdown_protocol::method::DAEMON_TASK_CREATE);
-            Ok(json!({"taskId": "local-1"}))
+            Ok(json!({"taskId": "local-1", "created": true}))
         }));
         let task = remote_task(json!({
             "id": "r1", "toDevice": "device-1", "fromDevice": "device-2",
@@ -3020,7 +2975,7 @@ mod tests {
                 assert_eq!(method, fluxdown_protocol::method::DAEMON_TASK_CREATE);
                 daemon_attempts.fetch_add(1, Ordering::Relaxed);
                 daemon_received.notify_one();
-                Ok(json!({"taskId": "local-1"}))
+                Ok(json!({"taskId": "local-1", "created": true}))
             },
         ));
         let task = remote_task(json!({
@@ -3047,6 +3002,56 @@ mod tests {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].1["error"], UNCONFIRMED_LOCAL_CREATION);
         drop(statuses);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn unproven_creation_never_binds_reports_acceptance_or_replays() {
+        let mut harness = Harness::new("unproven_creation", command_mock).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        for (index, receipt) in [
+            json!({"taskId": "existing"}),
+            json!({"taskId": "existing", "created": false}),
+            json!({"taskId": "existing", "created": "true"}),
+            json!({"taskId": "  ", "created": true}),
+            json!({"created": true}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let daemon_attempts = attempts.clone();
+            Arc::get_mut(&mut harness.service)
+                .expect("unshared service")
+                .daemon = Arc::new(crate::daemon_client::DaemonClient::answering(
+                move |method| {
+                    assert_eq!(method, fluxdown_protocol::method::DAEMON_TASK_CREATE);
+                    daemon_attempts.fetch_add(1, Ordering::Relaxed);
+                    Ok(receipt.clone())
+                },
+            ));
+            let id = format!("r{index}");
+            harness
+                .state
+                .lock()
+                .await
+                .remote_tasks
+                .push(remote_task(json!({
+                    "id": id, "toDevice": "device-1", "fromDevice": "device-2",
+                    "url": "https://example.com/a", "status": "pending"
+                })));
+            harness.service.accept_pending_dispatches().await;
+            harness.service.accept_pending_dispatches().await;
+            let saved = harness.store.load().await.expect("load receipt journal");
+            assert!(saved.remote_pending_creates.contains(&id));
+            assert!(saved.remote_bindings.is_empty());
+            assert!(bound_remote_ids(&harness).await.is_empty());
+            assert_eq!(attempts.load(Ordering::Relaxed), index + 1);
+            let statuses = harness.mock.statuses.lock().await;
+            assert_eq!(statuses.len(), index + 1);
+            assert_eq!(statuses[index].0, id);
+            assert_eq!(statuses[index].1["status"], "failed");
+            assert_eq!(statuses[index].1["error"], UNCONFIRMED_LOCAL_CREATION);
+        }
         harness.finish().await;
     }
 
@@ -5913,7 +5918,14 @@ mod tests {
         bind(&harness, "r1", "l1").await;
         harness
             .service
-            .report_status_if_changed("r1", RemoteTaskStatus::Downloading, None, None)
+            .report_status_epoch(
+                "r1",
+                "l1",
+                RemoteTaskStatus::Downloading,
+                None,
+                None,
+                harness.service.cloud.request_epoch(),
+            )
             .await
             .expect("a deleted record is not a report failure");
         assert_eq!(daemon_deletes(&harness).await, [("l1".to_owned(), false)]);
@@ -6104,7 +6116,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_persisted_binding_prevents_accepting_the_same_task_twice() {
-        let harness = Harness::new("binding", command_mock).await;
+        let harness = Harness::with_daemon("binding", command_mock).await;
         let task = remote_task(json!({
             "id": "r1", "toDevice": "device-1", "fromDevice": "device-2",
             "url": "https://example.com/a.bin", "status": "pending"
@@ -6116,10 +6128,32 @@ mod tests {
                 .remote_bindings
                 .insert("r1".to_owned(), "local-1".to_owned());
         }
+        harness
+            .store
+            .persist(&harness.state)
+            .await
+            .expect("save old binding");
+        let saved = harness.store.load().await.expect("restore old binding");
+        harness.state.lock().await.remote_bindings = saved.remote_bindings;
         harness.service.accept_pending_dispatches().await;
         assert!(
             harness.mock.statuses.lock().await.is_empty(),
             "an already accepted task must not be created or reported again"
+        );
+        harness
+            .service
+            .apply_remote_event(json!({
+                "type": "task.command", "taskId": "r1", "toDevice": "device-1",
+                "action": "pause"
+            }))
+            .await
+            .expect("control the persisted task");
+        assert_eq!(
+            harness.daemon_calls.lock().await.as_slice(),
+            &[(
+                fluxdown_protocol::method::DAEMON_TASK_PAUSE.to_owned(),
+                Some(json!({"taskId":"local-1"}))
+            )]
         );
         harness.finish().await;
     }
@@ -6360,6 +6394,272 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replaced_binding_cannot_authorize_a_queued_delete_in_the_same_epoch() {
+        let harness = Harness::with_daemon("rebound_delete", |router| router).await;
+        let epoch = harness.service.cloud.request_epoch();
+        harness
+            .state
+            .lock()
+            .await
+            .remote_bindings
+            .insert("remote".into(), "new".into());
+        let error = harness
+            .service
+            .daemon_task_call(
+                fluxdown_protocol::method::DAEMON_TASK_DELETE,
+                "remote",
+                "old",
+                true,
+                epoch,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+        );
+        assert!(harness.daemon_calls.lock().await.is_empty());
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn same_epoch_rebind_rejects_delayed_daemon_delete_and_cancel() {
+        for action in [RemoteCommandAction::Delete, RemoteCommandAction::Cancel] {
+            let harness = Harness::with_daemon("rebound_command", command_mock).await;
+            harness.state.lock().await.remote_tasks.push(remote_task(json!({
+                "id": "r1", "toDevice": "device-1", "fromDevice": "device-2", "status": "downloading"
+            })));
+            bind(&harness, "r1", "old").await;
+            let epoch = harness.service.cloud.request_epoch();
+            {
+                let barrier = harness.daemon_calls.lock().await;
+                let command = harness.service.command(RemoteCommandParams {
+                    action,
+                    ..delete_params(Some("old-command"))
+                });
+                tokio::pin!(command);
+                assert!(futures_util::poll!(&mut command).is_pending());
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    harness.service.set_binding("r1", "new", epoch),
+                )
+                .await
+                .expect("rebind must not wait for daemon")
+                .expect("rebind");
+                drop(barrier);
+                assert!(matches!(
+                    command.await,
+                    Err(RemoteError::TaskUnavailable(_))
+                ));
+            }
+            assert_eq!(
+                daemon_deletes(&harness).await,
+                [("old".to_owned(), action == RemoteCommandAction::Delete)]
+            );
+            assert_eq!(
+                harness
+                    .service
+                    .binding("r1", epoch)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("new")
+            );
+            assert_eq!(
+                harness.service.tasks().await[0].status,
+                RemoteTaskStatus::Downloading
+            );
+            assert!(harness.mock.commands.lock().await.is_empty());
+            assert!(harness.mock.statuses.lock().await.is_empty());
+            let runtime = harness.service.runtime.lock().await;
+            assert!(runtime.bound_at.contains_key("r1"));
+            assert!(!runtime.confirmed_commands.contains("old-command"));
+            drop(runtime);
+            harness.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn same_epoch_rebind_survives_delayed_passive_removal() {
+        let harness = Harness::with_daemon("rebound_removal", command_mock).await;
+        bind(&harness, "r1", "old").await;
+        let epoch = harness.service.cloud.request_epoch();
+        {
+            let barrier = harness.daemon_calls.lock().await;
+            let removal = harness
+                .service
+                .apply_remote_event(json!({"type": "task.removed", "taskId": "r1"}));
+            tokio::pin!(removal);
+            assert!(futures_util::poll!(&mut removal).is_pending());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                harness.service.set_binding("r1", "new", epoch),
+            )
+            .await
+            .expect("rebind must not wait for daemon")
+            .expect("rebind");
+            drop(barrier);
+            removal.await.expect("old event handled");
+        }
+        assert_eq!(daemon_deletes(&harness).await, [("old".to_owned(), false)]);
+        assert_eq!(
+            harness
+                .service
+                .binding("r1", epoch)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
+        assert!(
+            harness
+                .service
+                .runtime
+                .lock()
+                .await
+                .bound_at
+                .contains_key("r1")
+        );
+        harness.finish().await;
+    }
+
+    async fn rebind_during_reply<T>(harness: &Harness, request: impl Future<Output = T>) -> T {
+        let rebind = async {
+            harness.mock.snapshot_ready.notified().await;
+            harness
+                .service
+                .set_binding("r1", "new", harness.service.cloud.request_epoch())
+                .await
+                .expect("rebind during HTTP");
+            harness.mock.presence_ready.notify_one();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(request, rebind).0
+        })
+        .await
+        .expect("HTTP must not hold the binding lock")
+    }
+
+    async fn delayed_status(state: Arc<RemoteMockState>, status: StatusCode) -> impl IntoResponse {
+        state.snapshot_ready.notify_one();
+        state.presence_ready.notified().await;
+        (
+            status,
+            axum::Json(json!({"code": "task_conflict", "message": "old report"})),
+        )
+    }
+
+    #[tokio::test]
+    async fn same_epoch_rebind_during_cancel_report_never_deletes_again_or_confirms() {
+        for status in [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::CONFLICT] {
+            let harness = Harness::with_daemon("rebound_cancel_report", |router| {
+                router
+                    .route("/api/v1/tasks/{id}/command", post(mock_command))
+                    .route("/api/v1/tasks/remote", get(mock_remote_snapshot))
+                    .route(
+                        "/api/v1/tasks/{id}/status",
+                        post(move |State(state)| delayed_status(state, status)),
+                    )
+            })
+            .await;
+            harness.state.lock().await.remote_tasks.push(remote_task(json!({
+                "id": "r1", "toDevice": "device-1", "fromDevice": "device-2", "status": "downloading"
+            })));
+            bind(&harness, "r1", "old").await;
+            let result = rebind_during_reply(
+                &harness,
+                harness.service.command(delete_params(Some("old-command"))),
+            )
+            .await;
+            assert!(matches!(result, Err(RemoteError::TaskUnavailable(_))));
+            assert_eq!(daemon_deletes(&harness).await, [("old".to_owned(), true)]);
+            assert_eq!(harness.state.lock().await.remote_bindings["r1"], "new");
+            assert!(harness.mock.commands.lock().await.is_empty());
+            assert_eq!(harness.mock.snapshots.load(Ordering::Relaxed), 0);
+            let runtime = harness.service.runtime.lock().await;
+            assert!(!runtime.confirmed_commands.contains("old-command"));
+            assert!(!runtime.reported_statuses.contains_key("r1"));
+            drop(runtime);
+            harness.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn same_epoch_rebind_is_not_retired_or_reported_by_old_progress() {
+        for (status, local_status) in [
+            (StatusCode::OK, 1),
+            (StatusCode::OK, 3),
+            (StatusCode::FORBIDDEN, 1),
+            (StatusCode::NOT_FOUND, 1),
+            (StatusCode::CONFLICT, 1),
+        ] {
+            let harness = Harness::with_daemon("rebound_progress", |router| {
+                router
+                    .route("/api/v1/tasks/remote", get(mock_remote_snapshot))
+                    .route(
+                        "/api/v1/tasks/{id}/status",
+                        post(move |State(state)| delayed_status(state, status)),
+                    )
+            })
+            .await;
+            bind(&harness, "r1", "old").await;
+            seed_daemon_tasks(&harness, vec![local_task("old", local_status)]);
+            rebind_during_reply(&harness, harness.service.report_local_progress())
+                .await
+                .expect("stale report");
+            assert!(harness.daemon_calls.lock().await.is_empty());
+            assert_eq!(harness.state.lock().await.remote_bindings["r1"], "new");
+            assert_eq!(harness.mock.snapshots.load(Ordering::Relaxed), 0);
+            assert!(
+                !harness
+                    .service
+                    .runtime
+                    .lock()
+                    .await
+                    .reported_statuses
+                    .contains_key("r1")
+            );
+            harness.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn same_epoch_rebind_during_conflict_snapshot_is_not_discarded() {
+        async fn canceled_snapshot(State(state): State<Arc<RemoteMockState>>) -> impl IntoResponse {
+            state.snapshot_ready.notify_one();
+            state.presence_ready.notified().await;
+            axum::Json(json!({"tasks": [
+                {"id": "r1", "toDevice": "device-1", "fromDevice": "device-2", "status": "canceled"}
+            ]}))
+        }
+        let harness = Harness::with_daemon("rebound_conflict", |router| {
+            router.route("/api/v1/tasks/remote", get(canceled_snapshot))
+        })
+        .await;
+        bind(&harness, "r1", "old").await;
+        let epoch = harness.service.cloud.request_epoch();
+        rebind_during_reply(
+            &harness,
+            harness
+                .service
+                .resolve_status_conflict_epoch("r1", "old", epoch),
+        )
+        .await;
+        assert!(harness.daemon_calls.lock().await.is_empty());
+        assert_eq!(harness.state.lock().await.remote_bindings["r1"], "new");
+        assert!(
+            !harness
+                .service
+                .runtime
+                .lock()
+                .await
+                .reported_statuses
+                .contains_key("r1")
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
     async fn slow_daemon_response_does_not_block_logout_or_commit_to_replacement() {
         let harness = Harness::with_daemon("slow_daemon_epoch", |router| router).await;
         let epoch = harness.service.cloud.request_epoch();
@@ -6496,16 +6796,17 @@ mod tests {
             Ok(Err(_)) | Err(_) => {}
             Ok(Ok(end)) => panic!("unexpected business exit: {end:?}"),
         }
-        harness.service.rebuild_bindings(epoch).await;
+        assert!(harness.service.binding("b-bound", epoch).await.is_err());
         harness.service.accept_pending_dispatches_epoch(epoch).await;
         harness
             .service
-            .resolve_status_conflict_epoch("b-bound", epoch)
+            .resolve_status_conflict_epoch("b-bound", "local-b", epoch)
             .await;
         harness
             .service
-            .discard_local_task_epoch("b-bound", epoch, super::Discard::Explicit)
-            .await;
+            .discard_local_task_epoch("b-bound", "local-b", epoch, super::Discard::Explicit)
+            .await
+            .expect_err("stale discard");
         assert!(
             harness
                 .service

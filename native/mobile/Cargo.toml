@@ -15,6 +15,7 @@ async-trait = "0.1.89"
 fluxdown_agent = { version = "0.1.0", path = "../agent", default-features = false }
 fluxdown_daemon = { version = "0.1.0", path = "../daemon", default-features = false, features = ["components"] }
 fluxdown_protocol = { version = "0.1.0", path = "../protocol" }
+fluxdown_storage_guard = { version = "0.1.0", path = "../storage_guard" }
 futures-util = "0.3.34"
 rand = "0.10.1"
 rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }

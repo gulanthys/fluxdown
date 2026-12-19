@@ -3,7 +3,7 @@
 //! WebSocket。生命周期由 [`crate::FluxCore`] 持有：启动一次，`shutdown_local` 统一停止。
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,33 +11,47 @@ use fluxdown_agent::{
     EmbeddedAgent, EmbeddedConfig, LocalConnection, LocalEventError, start_embedded,
 };
 use fluxdown_daemon::config::DaemonConfig;
-use fluxdown_daemon::runtime::{DaemonReady, run_with};
+use fluxdown_daemon::runtime::DaemonReady;
 use fluxdown_protocol::{RequestId, RpcRequest};
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
-use tokio_util::sync::CancellationToken;
+use tokio::time::timeout;
 
+use crate::driver::Timing;
 use crate::error::{ErrorCodeDto, FluxError, HostErrorDto};
 use crate::link::{
     Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent, call_result,
 };
+use crate::session::{HostSession, open_session};
+
+mod drain;
+use drain::{Daemon, Sessions};
+
+#[cfg(test)]
+mod tests;
 
 /// daemon 首次启动（含数据库迁移）到开始监听的上限。
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(120);
-/// 停止时等待 daemon 优雅退出的上限。
-const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
-/// 停止时等待会话驱动释放连接的上限。
-const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 仅限制调用方等待，不中断实际排空。
+const HOST_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 本机主机启动参数（来自 Kotlin `LocalHostConfig`）。
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LocalHostConfig {
     /// 应用私有数据目录（引擎 DB、agent 状态都在其下）。
     pub data_dir: String,
+    /// Identity of the private directory pinned by the platform bridge during open.
+    pub data_device: u64,
+    /// Object number paired with `data_device`.
+    pub data_object: u64,
     /// Android app-specific external diagnostics root; no effect on data or downloads.
     pub external_log_dir: Option<String>,
+    /// Present only with a pinned app-specific diagnostics directory.
+    pub external_log_device: Option<u64>,
+    /// Object number paired with `external_log_device`.
+    pub external_log_object: Option<u64>,
     /// 默认保存目录（仅在库里尚无 `default_save_dir` 时播种）。
     pub save_dir: String,
     /// 设备平台名：`android` / `ios`。
@@ -47,29 +61,89 @@ pub struct LocalHostConfig {
     pub device_name: Option<String>,
 }
 
-type DaemonTask = JoinHandle<Result<(), String>>;
+/// 由 FluxCore 的互斥锁串行切换。超时后保留同一退出任务，不能把空槽当成退出确认。
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Live {
+        daemon: Daemon,
+        sessions: Sessions,
+    },
+    Draining(JoinHandle<Result<(), FluxError>>),
+    Closed,
+}
 
+#[derive(Default)]
 pub(crate) struct LocalHost {
-    agent: Arc<EmbeddedAgent>,
-    /// daemon 与 agent 的父令牌。
-    host_cancel: CancellationToken,
-    /// 所有本机会话驱动的父令牌：停止主机前先让它们放开连接。
-    sessions_cancel: CancellationToken,
-    sessions: Mutex<Vec<JoinHandle<()>>>,
-    daemon: DaemonTask,
+    phase: Phase,
 }
 
 impl LocalHost {
-    /// 在当前（`FluxCore` 的）runtime 上启动 daemon 与嵌入式 agent。
-    pub(crate) async fn start(config: &LocalHostConfig) -> Result<Self, FluxError> {
-        let data_dir = config.data_dir.trim();
-        if data_dir.is_empty() {
+    pub(crate) async fn open(
+        &mut self,
+        config: &LocalHostConfig,
+    ) -> Result<Arc<HostSession>, FluxError> {
+        if let Phase::Draining(task) = &self.phase {
+            if !task.is_finished() {
+                return Err(FluxError::transport("local host shutdown is still pending"));
+            }
+            self.join().await?;
+        }
+        if let Phase::Live { daemon, .. } = &self.phase
+            && daemon.stopped()
+        {
+            self.shutdown().await?;
+            return Err(FluxError::transport("local daemon stopped unexpectedly"));
+        }
+        let starting = matches!(self.phase, Phase::Idle);
+        if starting {
+            self.start(config).await?;
+        }
+        let Phase::Live { daemon, sessions } = &mut self.phase else {
+            return Err(FluxError::Closed);
+        };
+        if !starting {
+            daemon.verify_root(config)?;
+        }
+        let opened = open_session(
+            &Handle::current(),
+            sessions.connector(),
+            sessions.token(),
+            Timing::default(),
+        )
+        .await;
+        match opened {
+            Ok((session, driver)) => {
+                sessions.track(driver).await;
+                if daemon.stopped() {
+                    self.shutdown().await?;
+                    return Err(FluxError::transport(
+                        "local daemon exited during session startup",
+                    ));
+                }
+                Ok(session)
+            }
+            Err(error) => {
+                // 首个会话未能交接时回收本次启动；后来者失败不能停掉已有会话。
+                if (starting || daemon.stopped())
+                    && let Err(stop) = self.shutdown().await
+                {
+                    tracing::warn!(%stop, "local host cleanup after first session failure");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn start(&mut self, config: &LocalHostConfig) -> Result<(), FluxError> {
+        if config.data_dir.trim().is_empty() {
             return Err(FluxError::invalid_argument("data_dir is empty"));
         }
-        let data_dir = PathBuf::from(data_dir);
+        let data_dir = PathBuf::from(&config.data_dir);
+        let root = drain::HostRoots::acquire(config)?;
         let agent_data_dir = data_dir.join("agent");
         // Install before starting the daemon and read logging.conf from the engine data root.
-        let external_logs = config.external_log_dir.as_deref().map(std::path::Path::new);
         #[cfg(target_os = "android")]
         let engine_sink: Option<fluxdown_agent::logging::EngineLogSink> =
             Some(fluxdown_daemon::write_android_engine_event);
@@ -78,10 +152,9 @@ impl LocalHost {
         fluxdown_agent::logging::init_embedded(
             &agent_data_dir,
             &data_dir,
-            external_logs.map(|dir| dir.join("agent")).as_deref(),
+            root.external_agent_logs(),
             engine_sink,
         );
-        let host_cancel = CancellationToken::new();
 
         let (ready_tx, ready_rx) = oneshot::channel::<DaemonReady>();
         let daemon_config = DaemonConfig::embedded(
@@ -90,31 +163,21 @@ impl LocalHost {
         );
         #[cfg(target_os = "android")]
         let daemon_config = DaemonConfig {
-            log_dir_override: external_logs.map(|dir| dir.join("engine")),
+            log_dir_override: root.external_engine_logs(),
             ..daemon_config
         };
-        let daemon_cancel = host_cancel.child_token();
-        let mut daemon: DaemonTask = tokio::spawn(async move {
-            run_with(daemon_config, daemon_cancel, Some(ready_tx))
-                .await
-                .map_err(|error| format!("{error:#}"))
-        });
-
-        let ready = tokio::select! {
-            ready = ready_rx => match ready {
-                Ok(ready) => ready,
-                Err(_) => return Err(daemon_failure(&mut daemon).await),
-            },
-            exited = &mut daemon => {
-                return Err(match exited {
-                    Ok(Ok(())) => FluxError::transport("local daemon exited before it was ready"),
-                    Ok(Err(message)) => FluxError::transport(format!("local daemon failed: {message}")),
-                    Err(error) => FluxError::transport(format!("local daemon task failed: {error}")),
-                });
-            },
-            () = sleep(DAEMON_START_TIMEOUT) => {
-                host_cancel.cancel();
-                stop_daemon(daemon).await;
+        let daemon = Daemon::spawn(root, daemon_config, ready_tx);
+        let ready = match timeout(DAEMON_START_TIMEOUT, ready_rx).await {
+            Ok(Ok(ready)) if !daemon.stopped() => ready,
+            Ok(_) => {
+                self.phase = daemon.drain(None);
+                self.wait_for_stop().await?;
+                return Err(FluxError::transport(
+                    "local daemon exited before it was ready",
+                ));
+            }
+            Err(_) => {
+                self.failed_start(daemon).await;
                 return Err(FluxError::transport("local daemon did not start in time"));
             }
         };
@@ -130,122 +193,91 @@ impl LocalHost {
                 // 只做出站（发现 + 发起配对）：局域网配对添加远程主机时本机会话调 `agent.link.*`。
                 enable_link: true,
             },
-            host_cancel.child_token(),
+            daemon.agent_token(),
         )
         .await
         {
             Ok(agent) => agent,
             Err(error) => {
-                host_cancel.cancel();
-                stop_daemon(daemon).await;
+                self.failed_start(daemon).await;
                 return Err(FluxError::transport(format!(
                     "local agent failed to start: {error}"
                 )));
             }
         };
 
-        Ok(Self {
-            agent: Arc::new(agent),
-            sessions_cancel: host_cancel.child_token(),
-            host_cancel,
-            sessions: Mutex::new(Vec::new()),
+        let stopped = daemon.stopped();
+        self.phase = Phase::Live {
             daemon,
-        })
-    }
-
-    pub(crate) fn connector(&self) -> Arc<dyn Connector> {
-        Arc::new(LocalConnector {
-            agent: Arc::downgrade(&self.agent),
-        })
-    }
-
-    /// App 自更新的统一出口来源（本机 daemon 的全局代理 / 插件改写方案）。
-    pub(crate) fn egress_source(&self) -> Arc<dyn fluxdown_agent::egress::EgressSource> {
-        self.agent.egress_source()
-    }
-
-    /// App 自更新的会员凭据来源（本机 agent 登录的官方 FluxCloud 会员账号）。
-    pub(crate) fn member_tokens(&self) -> Arc<dyn fluxdown_agent::update::MemberTokenSource> {
-        self.agent.member_tokens()
-    }
-
-    /// 会话驱动的取消令牌（本机会话取其子令牌）。
-    pub(crate) fn session_token(&self) -> CancellationToken {
-        self.sessions_cancel.child_token()
-    }
-
-    pub(crate) fn track_session(&self, driver: JoinHandle<()>) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.retain(|handle| !handle.is_finished());
-        sessions.push(driver);
-    }
-
-    /// 先放开全部会话连接，再停 agent（释放 `agent.lock`），最后停 daemon。
-    pub(crate) async fn shutdown(self) {
-        let Self {
-            agent,
-            host_cancel,
-            sessions_cancel,
-            sessions,
-            daemon,
-        } = self;
-        sessions_cancel.cancel();
-        let drivers = std::mem::take(&mut *sessions.lock().unwrap_or_else(PoisonError::into_inner));
-        for driver in drivers {
-            match timeout(SESSION_STOP_TIMEOUT, driver).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "local session driver ended abnormally"),
-                Err(_) => tracing::warn!("local session driver did not stop in time"),
-            }
+            sessions: Sessions::new(agent),
+        };
+        if stopped {
+            self.shutdown().await?;
+            return Err(FluxError::transport(
+                "local daemon exited during agent startup",
+            ));
         }
+        Ok(())
+    }
 
-        // 连接中的 `connect()` 短暂持有 `Weak` 升级出的引用：等其归还独占所有权。
-        let mut agent = agent;
-        let mut attempts = 0_u32;
-        loop {
-            match Arc::try_unwrap(agent) {
-                Ok(owned) => {
-                    owned.shutdown().await;
-                    break;
-                }
-                Err(shared) if attempts < 50 => {
-                    agent = shared;
-                    attempts += 1;
-                    sleep(Duration::from_millis(100)).await;
-                }
-                Err(shared) => {
-                    tracing::warn!("embedded agent is still shared; stopping it via cancellation");
-                    drop(shared);
-                    break;
-                }
-            }
+    async fn failed_start(&mut self, daemon: Daemon) {
+        self.phase = daemon.drain(None);
+        if let Err(error) = self.wait_for_stop().await {
+            tracing::warn!(%error, "local daemon cleanup after failed startup");
         }
-        host_cancel.cancel();
-        stop_daemon(daemon).await;
     }
-}
 
-/// ready 通道关闭而任务没有产出：取任务结果作为失败原因。
-async fn daemon_failure(daemon: &mut DaemonTask) -> FluxError {
-    match daemon.await {
-        Ok(Ok(())) => FluxError::transport("local daemon exited before it was ready"),
-        Ok(Err(message)) => FluxError::transport(format!("local daemon failed: {message}")),
-        Err(error) => FluxError::transport(format!("local daemon task failed: {error}")),
+    pub(crate) fn agent(&self) -> Option<&EmbeddedAgent> {
+        match &self.phase {
+            Phase::Live { daemon, sessions } if !daemon.stopped() => Some(sessions.agent()),
+            _ => None,
+        }
     }
-}
 
-async fn stop_daemon(daemon: DaemonTask) {
-    match timeout(DAEMON_STOP_TIMEOUT, daemon).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(message))) => tracing::warn!(%message, "local daemon stopped with an error"),
-        Ok(Err(error)) => tracing::warn!(%error, "local daemon task failed"),
-        Err(_) => tracing::warn!("local daemon did not stop in time"),
+    fn begin_stop(&mut self) {
+        self.phase = match std::mem::take(&mut self.phase) {
+            Phase::Live { daemon, sessions } => daemon.drain(Some(sessions)),
+            phase => phase,
+        };
+    }
+
+    async fn join(&mut self) -> Result<(), FluxError> {
+        let Phase::Draining(task) = &mut self.phase else {
+            return Ok(());
+        };
+        let joined = task.await;
+        // 排空任务本身异常退出时无法证明交接完成，不能再次轮询同一个 JoinHandle。
+        self.phase = if joined.is_ok() {
+            Phase::Idle
+        } else {
+            Phase::Closed
+        };
+        joined.map_err(|error| FluxError::internal(format!("local host drain failed: {error}")))?
+    }
+
+    async fn wait_for_stop(&mut self) -> Result<(), FluxError> {
+        timeout(HOST_STOP_TIMEOUT, self.join())
+            .await
+            .map_err(|_| FluxError::transport("local host shutdown is still pending"))?
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> Result<(), FluxError> {
+        self.begin_stop();
+        self.wait_for_stop().await
+    }
+
+    /// runtime 最终所有者不受调用方等待上限约束。关门后拒绝尚在排队的 open。
+    pub(crate) async fn close(&mut self) -> Result<(), FluxError> {
+        self.begin_stop();
+        let result = self.join().await;
+        self.phase = Phase::Closed;
+        result
     }
 }
 
 struct LocalConnector {
-    /// 弱引用：主机停止后 `connect` 立即得到「已停止」而不是复活 agent。
     agent: Weak<EmbeddedAgent>,
+    closing: mpsc::UnboundedSender<LocalConnection>,
 }
 
 #[async_trait]
@@ -262,32 +294,58 @@ impl Connector for LocalConnector {
             .connect(hello)
             .await
             .map_err(|error| ConnectFailure::Fatal(FluxError::from(error).into()))?;
-        let connection = Arc::new(connection);
+        let hello = connection.hello().clone();
+        let connection = Arc::new(Connection {
+            inner: Some(connection),
+            closing: self.closing.clone(),
+        });
         Ok(Established {
-            hello: connection.hello().clone(),
-            caller: Arc::new(LocalCaller(Arc::clone(&connection))),
+            hello,
+            caller: Arc::new(LocalCaller(Arc::downgrade(&connection))),
             events: Box::new(LocalEvents(connection)),
         })
     }
 }
 
-struct LocalCaller(Arc<LocalConnection>);
+/// 事件驱动持有连接；已发请求等到答复，遗留的 caller 不延长会话寿命。
+/// 最后一个使用者可能在任意 FFI 线程离开，显式 close 由宿主 runtime 执行并等待。
+struct Connection {
+    inner: Option<LocalConnection>,
+    closing: mpsc::UnboundedSender<LocalConnection>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.inner.take()
+            && self.closing.send(connection).is_err()
+        {
+            tracing::error!("local connection drain stopped before its last connection");
+        }
+    }
+}
+
+struct LocalCaller(Weak<Connection>);
 
 #[async_trait]
 impl Caller for LocalCaller {
     async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
         // 连接会改写请求 id 并在应答中还原，这里的 id 只是占位。
         let request = RpcRequest::new(RequestId::Integer(0), method, params);
-        call_result(method, self.0.call(request).await)
+        let connection = self.0.upgrade().ok_or(FluxError::Closed)?;
+        let inner = connection.inner.as_ref().ok_or(FluxError::Closed)?;
+        call_result(method, inner.call(request).await)
     }
 }
 
-struct LocalEvents(Arc<LocalConnection>);
+struct LocalEvents(Arc<Connection>);
 
 #[async_trait]
 impl EventSource for LocalEvents {
     async fn next(&mut self) -> LinkEvent {
-        match self.0.next_event().await {
+        let Some(connection) = &self.0.inner else {
+            return LinkEvent::Closed(CloseInfo::ServiceQuit);
+        };
+        match connection.next_event().await {
             Ok(frame) => LinkEvent::Frame(Box::new(frame)),
             Err(LocalEventError::Lagged { .. }) => LinkEvent::Lagged,
             Err(LocalEventError::CapabilitiesChanged) => {

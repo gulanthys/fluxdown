@@ -14,56 +14,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
-
-use fluxdown_engine::bt_config::BtConfig;
+use fluxdown_engine::Engine;
 use fluxdown_engine::download_manager::{FileExistsBehavior, NewTaskSpec};
-use fluxdown_engine::proxy_config::ProxyConfig;
-use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
-fn uniq() -> String {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}-{}", std::process::id(), n)
-}
+use super::managed_store::Work;
 
-/// 引擎 drop 后，后台任务与 sqlite 连接的句柄是异步释放的；Windows 上句柄未放开时
-/// 删除会以 os error 32 失败。限时重试，超时仍失败则带原始错误 panic。
-async fn remove_fixture(work: &std::path::Path) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match tokio::fs::remove_dir_all(work).await {
-            Ok(()) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(error) => {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "cleanup fixture: {error}"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-    }
-}
-
-async fn make_engine(work: &std::path::Path) -> Engine {
-    let cfg = EngineConfig {
-        max_concurrent: 4,
-        speed_limit_bps: 0,
-        upload_limit_bps: 0,
-        default_save_dir: work.to_string_lossy().into_owned(),
-        app_data_dir: work.to_string_lossy().into_owned(),
-        bt_config: BtConfig::default(),
-        proxy_config: ProxyConfig::default(),
-        user_agent: String::new(),
-        data_dir_override: Some(work.to_path_buf()),
-        database_url: None,
-    };
-    let mut engine = Engine::new(cfg, Arc::new(NoopSink), Arc::new(NoopSelection))
-        .await
-        .expect("engine");
+async fn make_engine() -> (Work, Engine) {
+    let store = Work::new();
+    let mut engine = store.engine(["out"], 4).await;
     // 排空进度/完成通道，防止删除路径的合成 TaskProgress 因通道满而阻塞。
     if let Some(mut rx) = engine.manager.take_progress_rx() {
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -71,7 +29,7 @@ async fn make_engine(work: &std::path::Path) -> Engine {
     if let Some(mut done_rx) = engine.manager.take_done_rx() {
         tokio::spawn(async move { while done_rx.recv().await.is_some() {} });
     }
-    engine
+    (store, engine)
 }
 
 /// 建一个「稍后下载」任务（paused 落库，从未启动，file_name 未 dedup）。
@@ -94,8 +52,8 @@ const FOREIGN_CONTENT: &[u8] = b"earlier completed download - must survive";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_files_on_never_started_task_keeps_foreign_file() {
-    let work = std::env::temp_dir().join(format!("fluxdown-delguard-single-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (store, mut engine) = make_engine().await;
+    let work = store.0.join("out");
     let save_dir = work.to_string_lossy().into_owned();
     // 磁盘上已有早前任务留下的同名成品。
     let existing = work.join("a.bin");
@@ -103,7 +61,6 @@ async fn delete_files_on_never_started_task_keeps_foreign_file() {
         .await
         .expect("seed file");
 
-    let mut engine = make_engine(&work).await;
     let id = create_later_task(&mut engine, &save_dir, "a.bin").await;
 
     engine
@@ -119,24 +76,19 @@ async fn delete_files_on_never_started_task_keeps_foreign_file() {
         .expect("foreign file must survive");
     assert_eq!(content, FOREIGN_CONTENT);
 
-    if let Err(error) = tokio::fs::remove_dir_all(&work).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("best-effort test directory cleanup: {error}");
-    }
+    store.finish(engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_files_on_completed_task_removes_its_product() {
-    let work = std::env::temp_dir().join(format!("fluxdown-delguard-done-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (store, mut engine) = make_engine().await;
+    let work = store.0.join("out");
     let save_dir = work.to_string_lossy().into_owned();
     let product = work.join("c.bin");
     tokio::fs::write(&product, b"product of this task")
         .await
         .expect("seed file");
 
-    let mut engine = make_engine(&work).await;
     let id = create_later_task(&mut engine, &save_dir, "c.bin").await;
     // 模拟完成态（产物已 rename 到最终路径的时点）。
     engine
@@ -156,17 +108,13 @@ async fn delete_files_on_completed_task_removes_its_product() {
         "completed task's own product must be removed with delete_files=true"
     );
 
-    if let Err(error) = tokio::fs::remove_dir_all(&work).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("best-effort test directory cleanup: {error}");
-    }
+    store.finish(engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_delete_files_on_never_started_tasks_keeps_foreign_files() {
-    let work = std::env::temp_dir().join(format!("fluxdown-delguard-batch-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (store, mut engine) = make_engine().await;
+    let work = store.0.join("out");
     let save_dir = work.to_string_lossy().into_owned();
     let foreign = work.join("b.bin");
     tokio::fs::write(&foreign, FOREIGN_CONTENT)
@@ -177,7 +125,6 @@ async fn batch_delete_files_on_never_started_tasks_keeps_foreign_files() {
         .await
         .expect("seed file");
 
-    let mut engine = make_engine(&work).await;
     let never_started = create_later_task(&mut engine, &save_dir, "b.bin").await;
     let completed = create_later_task(&mut engine, &save_dir, "d.bin").await;
     engine
@@ -199,24 +146,19 @@ async fn batch_delete_files_on_never_started_tasks_keeps_foreign_files() {
     assert_eq!(content, FOREIGN_CONTENT);
     assert!(!owned.exists(), "completed task's product must be removed");
 
-    if let Err(error) = tokio::fs::remove_dir_all(&work).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("best-effort test directory cleanup: {error}");
-    }
+    store.finish(engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_and_recreating_a_never_started_task_keeps_foreign_file() {
-    let work = std::env::temp_dir().join(format!("fluxdown-delguard-recreate-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (store, mut engine) = make_engine().await;
+    let work = store.0.join("out");
     let save_dir = work.to_string_lossy().into_owned();
     let existing = work.join("r.bin");
     tokio::fs::write(&existing, FOREIGN_CONTENT)
         .await
         .expect("seed file");
 
-    let mut engine = make_engine(&work).await;
     let id = create_later_task(&mut engine, &save_dir, "r.bin").await;
 
     engine
@@ -253,26 +195,21 @@ async fn deleting_and_recreating_a_never_started_task_keeps_foreign_file() {
         .expect("foreign file must survive");
     assert_eq!(content, FOREIGN_CONTENT);
 
-    if let Err(error) = tokio::fs::remove_dir_all(&work).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("best-effort test directory cleanup: {error}");
-    }
+    store.finish(engine).await;
 }
 
 /// 两条任务的 `file_name` 指向同一磁盘名：删除其中已完成的一条（含文件）时，
 /// 不得带走另一条任务登记的同名文件；另一条删除后该文件才归它自己处置。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_files_keeps_file_named_by_another_task() {
-    let work = std::env::temp_dir().join(format!("fluxdown-delguard-shared-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (store, mut engine) = make_engine().await;
+    let work = store.0.join("out");
     let save_dir = work.to_string_lossy().into_owned();
     let shared = work.join("e.bin");
     tokio::fs::write(&shared, b"claimed by two tasks")
         .await
         .expect("seed file");
 
-    let mut engine = make_engine(&work).await;
     let completed = create_later_task(&mut engine, &save_dir, "e.bin").await;
     let other = create_later_task(&mut engine, &save_dir, "e.bin").await;
     for id in [&completed, &other] {
@@ -318,19 +255,15 @@ async fn delete_files_keeps_file_named_by_another_task() {
         "file named only by deleted tasks is removed with delete_files=true"
     );
 
-    if let Err(error) = tokio::fs::remove_dir_all(&work).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("best-effort test directory cleanup: {error}");
-    }
+    store.finish(engine).await;
 }
 
 /// A legacy checkpoint alone gives no proof of a completed sidecar's ownership.
 /// Delete the task and its checkpoints, but preserve unregistered audio.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_files_keeps_unregistered_hls_audio_and_removes_checkpoints() {
-    let work = std::env::temp_dir().join(format!("fluxdown-delguard-hls-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (store, mut engine) = make_engine().await;
+    let work = store.0.join("out");
     let save_dir = work.to_string_lossy().into_owned();
     let video = work.join("show.ts");
     let audio = work.join("show.audio.m4a");
@@ -339,7 +272,6 @@ async fn delete_files_keeps_unregistered_hls_audio_and_removes_checkpoints() {
         tokio::fs::write(path, b"x").await.expect("seed file");
     }
 
-    let mut engine = make_engine(&work).await;
     let id = engine
         .manager
         .create_task(NewTaskSpec {
@@ -391,19 +323,14 @@ async fn delete_files_keeps_unregistered_hls_audio_and_removes_checkpoints() {
         );
     }
 
-    if let Err(error) = tokio::fs::remove_dir_all(&work).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("best-effort test directory cleanup: {error}");
-    }
+    store.finish(engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unfinished_cleanup_keeps_outputs_and_rejects_active_and_completed_tasks() {
-    let work = std::env::temp_dir().join(format!("fluxdown-unfinished-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (store, mut engine) = make_engine().await;
+    let work = store.0.join("out");
     let save_dir = work.to_string_lossy().into_owned();
-    let mut engine = make_engine(&work).await;
     let mut ids = Vec::new();
     for (name, status) in [
         ("paused", 2),
@@ -463,7 +390,5 @@ async fn unfinished_cleanup_keeps_outputs_and_rejects_active_and_completed_tasks
             FOREIGN_CONTENT
         );
     }
-    engine.manager.shutdown().await;
-    drop(engine);
-    remove_fixture(&work).await;
+    store.finish(engine).await;
 }

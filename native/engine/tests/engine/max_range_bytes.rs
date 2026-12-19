@@ -7,8 +7,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,8 +63,8 @@ struct Served {
 
 struct ServerState {
     body: Arc<Vec<u8>>,
-    /// 第 N 个数据请求（跨度 > 1）之后把 ETag 换成 v2（模拟文件被替换）。
-    flip_after: Option<usize>,
+    /// 第 N 个数据请求（跨度 > 1）之后换成新版本，同时替换 ETag 和正文。
+    previous: Option<(usize, Vec<u8>)>,
     /// 违规请求数：无 Range、开放式 Range、跨度超过 [`CAP`]。
     violations: AtomicUsize,
     data_gets: AtomicUsize,
@@ -103,7 +103,7 @@ async fn start_server(body: &Arc<Vec<u8>>, flip_after: Option<usize>) -> TestSer
     let port = listener.local_addr().expect("local_addr").port();
     let state = Arc::new(ServerState {
         body: body.clone(),
-        flip_after,
+        previous: flip_after.map(|n| (n, gen_body(body.len(), 0xA1))),
         violations: AtomicUsize::new(0),
         data_gets: AtomicUsize::new(0),
         served: Mutex::new(Vec::new()),
@@ -147,20 +147,27 @@ async fn reject(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.shutdown().await
 }
 
-async fn serve_conn(mut stream: TcpStream, state: Arc<ServerState>) -> std::io::Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    Head,
+    Invalid,
+    Range(usize, usize),
+}
+
+async fn read_range(stream: &mut TcpStream) -> std::io::Result<Request> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     loop {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Ok(());
+            return Ok(Request::Invalid);
         }
         buf.extend_from_slice(&tmp[..n]);
         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if buf.len() > 64 * 1024 {
-            return Ok(());
+            return Ok(Request::Invalid);
         }
     }
     let text = String::from_utf8_lossy(&buf);
@@ -182,14 +189,22 @@ async fn serve_conn(mut stream: TcpStream, state: Arc<ServerState>) -> std::io::
         }
     }
 
-    if is_head {
-        return reject(&mut stream).await;
-    }
+    Ok(match range {
+        _ if is_head => Request::Head,
+        Some((start, Some(end))) if start <= end => Request::Range(start, end),
+        _ => Request::Invalid,
+    })
+}
+
+async fn serve_conn(mut stream: TcpStream, state: Arc<ServerState>) -> std::io::Result<()> {
     let total = state.body.len();
-    let Some((start, Some(end))) = range else {
-        // 无 Range 或开放式 Range。
-        state.violations.fetch_add(1, Ordering::SeqCst);
-        return reject(&mut stream).await;
+    let (start, end) = match read_range(&mut stream).await? {
+        Request::Head => return reject(&mut stream).await,
+        Request::Invalid => {
+            state.violations.fetch_add(1, Ordering::SeqCst);
+            return reject(&mut stream).await;
+        }
+        Request::Range(start, end) => (start, end),
     };
     if start >= total {
         let head = format!(
@@ -205,15 +220,12 @@ async fn serve_conn(mut stream: TcpStream, state: Arc<ServerState>) -> std::io::
     }
     let end = end.min(total - 1);
     let len = end - start + 1;
-    let version = if span > 1 {
-        let seen = state.data_gets.fetch_add(1, Ordering::SeqCst);
-        if state.flip_after.is_some_and(|n| seen >= n) {
-            2
-        } else {
-            1
+    let (version, body) = match &state.previous {
+        Some((n, _)) if span > 1 && state.data_gets.fetch_add(1, Ordering::SeqCst) >= *n => {
+            (2, state.body.as_slice())
         }
-    } else {
-        1
+        Some((_, old)) => (1, old.as_slice()),
+        None => (1, state.body.as_slice()),
     };
     state.served.lock().expect("served").push(Served {
         start,
@@ -224,7 +236,7 @@ async fn serve_conn(mut stream: TcpStream, state: Arc<ServerState>) -> std::io::
         "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nETag: \"max-range-v{version}\"\r\nLast-Modified: {LAST_MODIFIED}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&state.body[start..=end]).await?;
+    stream.write_all(&body[start..=end]).await?;
     stream.flush().await?;
     stream.shutdown().await
 }
@@ -233,17 +245,25 @@ async fn serve_conn(mut stream: TcpStream, state: Arc<ServerState>) -> std::io::
 // run_download 驱动
 // ===========================================================================
 
-fn work_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("fluxdown_maxrange_{}_{}", tag, std::process::id()));
-    if let Err(error) = std::fs::remove_dir_all(&d) {
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::NotFound,
-            "clean test path: {error}"
-        );
-    }
-    std::fs::create_dir_all(&d).expect("create work dir");
-    d
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restart {
+    Unsatisfiable,
+    Changed,
+    ChangedAgain,
+    MissingEtag,
+    WrongTotal,
+    DuplicateRange,
+    ShortBody,
+    LongBody,
+    Repeated416,
+    Cancel,
+    BadChecksum,
+}
+
+struct Script<'a> {
+    listener: TcpListener,
+    body: &'a [u8],
+    case: Restart,
 }
 
 #[derive(Clone, Copy)]
@@ -256,16 +276,38 @@ struct Scenario {
 
 struct RunOutcome {
     status: i32,
+    staged_bytes: i64,
     dest: PathBuf,
+    _temp: tempfile::TempDir,
 }
 
 async fn run(tag: &str, server: &TestServer, sc: Scenario) -> RunOutcome {
-    let dir = work_dir(tag);
-    let db = Db::open(&dir).await.expect("Db::open");
+    run_at(tag, server.port, server.state.body.len(), sc, None).await
+}
+
+async fn run_at(
+    tag: &str,
+    port: u16,
+    total: usize,
+    sc: Scenario,
+    script: Option<Script<'_>>,
+) -> RunOutcome {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let base = PathBuf::from(base.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let dir = base.join("out");
+    std::fs::create_dir(&dir).unwrap();
+    let index = super::realtest::restart_registry(&base, &dir).await;
+    let data = base.join("data");
+    let scope = index
+        .acquire(&data, fluxdown_storage_guard::Role::Engine)
+        .unwrap();
+    let (db, _owner) = Db::open_registered(&data, None, scope).await.unwrap();
     let task_id = format!("maxrange-{tag}");
-    let url = format!("http://127.0.0.1:{}/file.bin", server.port);
+    let url = format!("http://127.0.0.1:{port}/file.bin");
     let file_name = "file.bin";
-    let total = server.state.body.len() as i64;
+    let total = total as i64;
     db.insert_task(
         &task_id,
         &url,
@@ -282,14 +324,18 @@ async fn run(tag: &str, server: &TestServer, sc: Scenario) -> RunOutcome {
     .expect("insert_task");
 
     let (tx, mut rx) = mpsc::channel::<ProgressUpdate>(256);
-    let last_status = Arc::new(AtomicI32::new(0));
-    let ls = last_status.clone();
     let collector = tokio::spawn(async move {
+        let mut status = 0;
+        let mut staged_bytes = 0;
         while let Some(u) = rx.recv().await {
-            if u.status >= 3 {
-                ls.store(u.status, Ordering::SeqCst);
+            if matches!(u.status, 3 | 4) {
+                status = u.status;
+            }
+            if u.staged_download {
+                staged_bytes = staged_bytes.max(u.downloaded_bytes);
             }
         }
+        (status, staged_bytes)
     });
 
     let params = DownloadParams {
@@ -320,7 +366,14 @@ async fn run(tag: &str, server: &TestServer, sc: Scenario) -> RunOutcome {
         proxy_config: ProxyConfig::default(),
         sink: Arc::new(NoopTestSink),
         selector: Arc::new(fluxdown_engine::NoopSelection),
-        checksum: String::new(),
+        checksum: if script
+            .as_ref()
+            .is_some_and(|s| s.case == Restart::BadChecksum)
+        {
+            format!("sha256={}", "0".repeat(64))
+        } else {
+            String::new()
+        },
         extra_headers: std::collections::HashMap::new(),
         spec: RequestSpec {
             max_range_bytes: sc.cap,
@@ -333,16 +386,247 @@ async fn run(tag: &str, server: &TestServer, sc: Scenario) -> RunOutcome {
         cdn: fluxdown_engine::cdn::CdnTaskInput::default(),
     };
 
-    tokio::time::timeout(Duration::from_secs(60), run_download(params))
-        .await
-        .expect("run_download must finish within 60s");
-    collector
+    tokio::time::timeout(Duration::from_secs(60), async {
+        if let Some(script) = script {
+            script.drive(params, &dir, &data).await;
+        } else {
+            run_download(params).await;
+        }
+    })
+    .await
+    .expect("run_download must finish within 60s");
+    let (status, staged_bytes) = collector
         .await
         .expect("test background task must not panic");
 
+    db.close().await;
     RunOutcome {
-        status: last_status.load(Ordering::SeqCst),
+        status,
+        staged_bytes,
         dest: dir.join(file_name),
+        _temp: temp,
+    }
+}
+
+impl Script<'_> {
+    async fn drive(&self, params: DownloadParams, dir: &Path, data: &Path) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(data.join("flux_down.db"))
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+        let old = gen_body(CAP, 0xA7);
+        let checkpoint = dir.join("file.bin.fdownloading");
+        let cancel = params.cancel_token.clone();
+        let total = self.body.len();
+        let assert_original = async || {
+            assert!(tokio::fs::read(&checkpoint).await.unwrap() == old);
+            let row: (i64, i64, i64, String, String, String) = sqlx::query_as(
+                "SELECT http_single_resume_bytes, downloaded_bytes, total_bytes,
+                        orig_etag, orig_last_modified, http_partial_name FROM tasks",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                row,
+                (
+                    CAP as i64,
+                    CAP as i64,
+                    total as i64,
+                    "\"v1\"".into(),
+                    LAST_MODIFIED.into(),
+                    "file.bin.fdownloading".into()
+                )
+            );
+        };
+        // Every request is a barrier: the previous window must already be durable.
+        // The first v2 response is deliberately shorter than the requested range.
+        let starts = [0, CAP, 0, CAP / 2, CAP + CAP / 2];
+        let mut seen = 0;
+        let serve = async {
+            loop {
+                let (mut stream, _) = self.listener.accept().await.unwrap();
+                let i = seen;
+                seen += 1;
+                let start = starts[i];
+                let end = (start + CAP).min(total) - 1;
+                assert_eq!(
+                    read_range(&mut stream).await.unwrap(),
+                    Request::Range(start, end),
+                    "{:?} request {i}",
+                    self.case
+                );
+                if i > 0 {
+                    assert_original().await;
+                }
+                if i >= 3 {
+                    let mut stages = restart_dirs(dir);
+                    let stage = stages.next().expect("missing independent restart");
+                    assert!(stages.next().is_none());
+                    assert!(
+                        tokio::fs::read(stage.join("download")).await.unwrap()
+                            == self.body[..start]
+                    );
+                }
+                if i == 3 && self.case == Restart::Cancel {
+                    cancel.cancel();
+                    std::future::pending::<()>().await;
+                }
+                let reply = self.reply(&mut stream, i, start, end, &old).await;
+                if let Err(error) = reply {
+                    // The rejected response may be dropped immediately after its headers.
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ),
+                        "{error}"
+                    );
+                }
+            }
+        };
+        tokio::select! {
+            () = run_download(params) => {}
+            _ = serve => unreachable!(),
+        }
+        let success = matches!(self.case, Restart::Changed | Restart::Unsatisfiable);
+        let complete_body = success || self.case == Restart::BadChecksum;
+        assert_eq!(seen, if complete_body { 5 } else { 4 }, "{:?}", self.case);
+        if success {
+            assert!(!checkpoint.try_exists().unwrap());
+        } else {
+            assert_original().await;
+        }
+        assert!(restart_dirs(dir).next().is_none(), "{:?}", self.case);
+        pool.close().await;
+    }
+
+    async fn reply(
+        &self,
+        stream: &mut TcpStream,
+        i: usize,
+        start: usize,
+        end: usize,
+        old: &[u8],
+    ) -> std::io::Result<()> {
+        let mut total = self.body.len();
+        if (i == 1 && self.case != Restart::Changed)
+            || (i == 3 && self.case == Restart::Repeated416)
+        {
+            let head = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await?;
+            return stream.shutdown().await;
+        }
+        let end = if i == 2 { CAP / 2 - 1 } else { end };
+        let mut etag = if i == 0 {
+            "ETag: \"v1\"\r\n"
+        } else {
+            "ETag: \"v2\"\r\n"
+        };
+        let mut last = end;
+        if i == 3 {
+            match self.case {
+                Restart::ChangedAgain => etag = "ETag: \"v3\"\r\n",
+                Restart::MissingEtag => etag = "",
+                Restart::WrongTotal => total += 1,
+                Restart::ShortBody => last -= 1,
+                Restart::LongBody => last += 1,
+                _ => {}
+            }
+        }
+        let range = format!("Content-Range: bytes {start}-{end}/{total}\r\n");
+        let extra = if i == 3 && self.case == Restart::DuplicateRange {
+            range.as_str()
+        } else {
+            ""
+        };
+        // EOF-delimited malformed bodies test actual bytes, not just Content-Length.
+        let length = if last == end {
+            format!("Content-Length: {}\r\n", end - start + 1)
+        } else {
+            String::new()
+        };
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\n{range}{extra}{length}{etag}Last-Modified: {LAST_MODIFIED}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await?;
+        let bytes = if i == 0 { old } else { self.body };
+        stream.write_all(&bytes[start..=last]).await?;
+        stream.shutdown().await
+    }
+}
+
+fn restart_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir).unwrap().filter_map(|entry| {
+        let entry = entry.unwrap();
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".fluxdown-restart-")
+            .then(|| entry.path())
+    })
+}
+
+async fn exercise_restart(case: Restart) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = gen_body(2 * CAP + 777, 0xB7);
+    let script = Script {
+        listener,
+        body: &body,
+        case,
+    };
+    let out = run_at("restart", port, body.len(), capped(1, true), Some(script)).await;
+    assert!(out.staged_bytes >= (CAP / 2) as i64, "{case:?}");
+    match case {
+        Restart::Unsatisfiable | Restart::Changed => {
+            assert_eq!(out.status, 3, "{case:?}");
+            assert_eq!(out.staged_bytes, body.len() as i64);
+            assert!(tokio::fs::read(out.dest).await.unwrap() == body);
+        }
+        _ => {
+            assert_eq!(
+                out.status,
+                if case == Restart::Cancel { 0 } else { 4 },
+                "{case:?}"
+            );
+            assert!(!out.dest.try_exists().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn capped_416_stages_contiguous_windows_without_repeating_the_first() {
+    exercise_restart(Restart::Unsatisfiable).await;
+}
+
+#[tokio::test]
+async fn capped_validator_change_stages_only_the_new_version() {
+    exercise_restart(Restart::Changed).await;
+}
+
+#[tokio::test]
+async fn capped_restart_preserves_the_checkpoint_on_failure() {
+    for case in [
+        Restart::ChangedAgain,
+        Restart::MissingEtag,
+        Restart::WrongTotal,
+        Restart::DuplicateRange,
+        Restart::ShortBody,
+        Restart::LongBody,
+        Restart::Repeated416,
+        Restart::Cancel,
+        Restart::BadChecksum,
+    ] {
+        exercise_restart(case).await;
     }
 }
 
@@ -419,7 +703,7 @@ async fn capped_hint_single_stream_sends_bounded_ranges() {
     assert_complete_and_capped(&out, &server, &body).await;
 }
 
-/// 文件在多段下载中途被替换（ETag 变化）→ 清盘并回退单流；回退单流同样只发有界 Range，
+/// 文件在多段下载中途被替换（ETag 变化）→ 独立暂存并回退单流；回退单流同样只发有界 Range，
 /// 并以新版本完整下完。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn capped_version_change_fallback_single_keeps_window_limit() {

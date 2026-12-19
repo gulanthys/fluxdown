@@ -10,5 +10,8 @@ workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target."cfg(windows)".dependencies]
+fluxdown_storage_guard = { path = "../storage_guard" }
+
 [target."cfg(windows)".build-dependencies]
 winresource.workspace = true

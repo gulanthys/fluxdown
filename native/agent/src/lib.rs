@@ -55,6 +55,9 @@ pub mod sniff_rules;
 mod sound;
 mod startup_failure;
 pub mod state;
+#[cfg(test)]
+#[path = "../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
 pub mod supervisor;
 pub mod sync;
 mod system_proxy;

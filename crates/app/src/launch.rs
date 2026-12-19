@@ -4,8 +4,12 @@
 //! 直链交给本进程时，统一经 `agent.capture.submit` 交由 agent 建任务：
 //! 主实例自己提交，后续实例经本机激活通道交给主实例后退出。
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fluxdown_storage_guard::{Registry, Role, ScopeLease, open_directory, try_lock, verify_lock};
 
 use fluxdown_protocol::{
     AgentSnapshot,
@@ -117,62 +121,91 @@ fn torrent_path(value: &str) -> Option<PathBuf> {
 
 /// 单实例锁：持有期间文件锁不释放；第二个进程 `try_acquire` 失败。
 pub struct InstanceLock {
-    _file: File,
+    scope: ScopeLease,
+    file: File,
+    path: PathBuf,
 }
 
 impl InstanceLock {
-    /// 尝试成为主实例。`None` 表示已有实例在运行。
-    pub fn try_acquire(dir: &Path) -> Result<Option<Self>, std::io::Error> {
-        std::fs::create_dir_all(dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join("desktop.lock"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(error),
-        }
+    pub fn try_acquire(registry: &Arc<Registry>, dir: &Path) -> io::Result<Option<Arc<Self>>> {
+        let scope = match registry.acquire(dir, Role::DesktopInstance) {
+            Ok(scope) => scope,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let path = dir.join("desktop.lock");
+        let Some(file) = try_lock(&path)? else {
+            return Ok(None);
+        };
+        let lock = Self { scope, file, path };
+        lock.verify()?;
+        Ok(Some(Arc::new(lock)))
+    }
+
+    pub fn verify(&self) -> io::Result<()> {
+        self.scope.verify()?;
+        verify_lock(&self.file, &self.path)
+    }
+
+    #[cfg(unix)]
+    pub fn socket_path(&self) -> PathBuf {
+        self.path.with_file_name("activate.sock")
     }
 }
 
-/// 锁与队列文件所在目录：与 agent 数据目录同级。该目录不可访问时（例如 Windows 上目录 ACL 只授权
-/// 给重装系统前的旧账户 SID）改用 `local_service::local_fallback_dir` 的确定性回退目录：各桌面
-/// 实例推导出同一位置，单实例与激活转发照常工作，界面得以启动并展示 agent 报告的数据目录错误，
-/// 而不是静默退出。没有回退目录的平台仍用原目录（错误照常上报）。
-#[must_use]
-pub fn instance_dir(agent_token_path: &Path) -> PathBuf {
+/// 只在实际 token 父目录缺失或无法访问时选择回退目录。选定后始终在同一处申请授权和锁。
+pub fn instance_dir(agent_token_path: &Path) -> io::Result<PathBuf> {
     let primary = agent_token_path
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::temp_dir().join("fluxdown"));
-    if let Err(error) = probe_instance_dir(&primary) {
-        if let Some(fallback) = fluxdown_protocol::local_service::local_fallback_dir(&primary) {
-            log::warn!(
-                "desktop instance directory {} is not usable ({error}); using {}",
-                primary.display(),
-                fallback.display()
-            );
-            return fallback;
+        .ok_or_else(|| io::Error::other("agent token has no parent directory"))?;
+    match open_directory(primary) {
+        Ok(_) => Ok(primary.to_owned()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            fluxdown_protocol::local_service::local_fallback_dir(primary).ok_or(error)
         }
-        log::warn!(
-            "desktop instance directory {} is not usable: {error}",
-            primary.display()
-        );
+        Err(error) => Err(error),
     }
-    primary
 }
 
-/// 目录可建、锁文件可打开（不加锁）即可用。
-fn probe_instance_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join("desktop.lock"))
-        .map(drop)
+#[cfg(test)]
+pub(crate) fn instance_test_dir(label: &str) -> PathBuf {
+    // The activation retry path attempts a real connect, even without a listener.
+    // The runner's TMPDIR can itself exceed Darwin's sockaddr_un.sun_path.
+    #[cfg(unix)]
+    let base = Path::new("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    base.join(format!("fd-{label}-{}-{nonce}", std::process::id()))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(base: &Path) -> (Arc<Registry>, PathBuf) {
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut private = builder;
+        private.mode(0o700);
+        private
+    };
+    builder.create(base).expect("create fixture");
+    let root = base.join("data");
+    std::fs::create_dir(&root).expect("create desktop root");
+    let registry = crate::storage_fixture::provision(
+        &base.join("control"),
+        &[(&root, &["desktopInstance", "desktopLog", "agent"])],
+    )
+    .expect("register desktop root");
+    (registry, root)
 }
 
 #[cfg(test)]
@@ -274,14 +307,16 @@ mod tests {
     #[test]
     fn lock_is_exclusive() {
         let dir = std::env::temp_dir().join(format!("fluxdown-lock-{}", std::process::id()));
-        let first = InstanceLock::try_acquire(&dir).expect("lock");
+        let (registry, root) = fixture(&dir);
+        let first = InstanceLock::try_acquire(&registry, &root).expect("lock");
         assert!(first.is_some());
-        let second = InstanceLock::try_acquire(&dir).expect("lock");
+        let second = InstanceLock::try_acquire(&registry, &root).expect("lock");
         assert!(second.is_none());
         drop(first);
-        let replacement = InstanceLock::try_acquire(&dir).expect("replacement lock");
+        let replacement = InstanceLock::try_acquire(&registry, &root).expect("replacement lock");
         assert!(replacement.is_some());
         drop(replacement);
+        drop(registry);
         if let Err(error) = std::fs::remove_dir_all(dir) {
             log::warn!("could not remove instance lock fixture: {error}");
         }

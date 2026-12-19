@@ -404,43 +404,81 @@ pub fn with_renames(
 /// 目录，并清掉 `from` 留下的空目录。`to` 处已有文件时返回 `AlreadyExists`，原文件不动；
 /// 只改大小写的改名在不区分大小写的文件系统上照常生效。阻塞调用。
 pub fn rename_staged_file(stage: &Path, from: &str, to: &str) -> std::io::Result<bool> {
+    let parked = stage
+        .join(from)
+        .with_file_name(format!(".fxrename-{}", uuid::Uuid::new_v4()));
+    let moved = rename_bound_member(stage, from, to, &parked)?;
+    if moved {
+        prune_staged_parents(stage, from);
+    }
+    Ok(moved)
+}
+
+pub(crate) fn rename_bound_member(
+    stage: &Path,
+    from: &str,
+    to: &str,
+    parked: &Path,
+) -> std::io::Result<bool> {
+    use crate::rename::{exclusive, sync_parent};
+    use fluxdown_storage_guard::{open_regular, single_identity};
+    use std::io::{Error, ErrorKind};
+
     let src = stage.join(from);
     let dst = stage.join(to);
-    match std::fs::symlink_metadata(&src) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // 先把源挪到同目录的临时名：此后 `to` 若还存在，就一定是另一个文件，而不是源自己
-    // 换了大小写的名字（不区分大小写的文件系统上两者是同一个目录项）。
-    let parked = src.with_file_name(format!(".fxrename-{}", uuid::Uuid::new_v4()));
-    std::fs::rename(&src, &parked)?;
-    let moved = match std::fs::symlink_metadata(&dst) {
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "a file already exists at the new path",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::rename(&parked, &dst)
+    let source = match staged_parent(stage, from, false).and_then(|()| open_regular(&src)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            match staged_parent(stage, to, false).and_then(|()| dst.symlink_metadata()) {
+                Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            }
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
     };
-    if let Err(error) = moved {
-        // 放回原处；放不回去时把临时名报出来，文件内容仍在。
-        return Err(match std::fs::rename(&parked, &src) {
-            Ok(()) => error,
-            Err(restore) => std::io::Error::new(
-                error.kind(),
-                format!(
-                    "{error}; the file was left at '{}' ({restore})",
-                    parked.display()
-                ),
-            ),
-        });
+    let original = single_identity(&source)?;
+    let verify = |path: &Path| {
+        if single_identity(&open_regular(path)?)? != original {
+            return Err(Error::other("staged member changed during rename"));
+        }
+        Ok(())
+    };
+    staged_parent(stage, to, true)?;
+    // Only case aliases need an intermediate name. Never park an unrelated target.
+    match dst.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => exclusive(&src, &dst)?,
+        Err(error) => return Err(error),
+        Ok(_) if from == to => return Ok(false),
+        Ok(metadata) => {
+            if !metadata.is_file() || single_identity(&open_regular(&dst)?)? != original {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            exclusive(&src, parked)?;
+            verify(parked)?;
+            if let Err(error) = exclusive(parked, &dst) {
+                return Err(
+                    match verify(parked).and_then(|()| exclusive(parked, &src)) {
+                        Ok(()) => error,
+                        Err(restore) => Error::new(
+                            error.kind(),
+                            format!("{error}; file left at '{}' ({restore})", parked.display()),
+                        ),
+                    },
+                );
+            }
+        }
     }
+    verify(&dst)?;
+    sync_parent(&dst)?;
+    if src.parent() != dst.parent() {
+        sync_parent(&src)?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn prune_staged_parents(stage: &Path, from: &str) {
+    let src = stage.join(from);
     // 清掉旧路径留下的空目录，到 staging 根为止；非空目录删不掉，正好停下。
     let mut dir = src.parent();
     while let Some(current) = dir {
@@ -449,7 +487,34 @@ pub fn rename_staged_file(stage: &Path, from: &str, to: &str) -> std::io::Result
         }
         dir = current.parent();
     }
-    Ok(true)
+}
+
+pub(crate) fn staged_parent(stage: &Path, relative: &str, create: bool) -> std::io::Result<()> {
+    use fluxdown_storage_guard::open_directory;
+    use std::io::ErrorKind;
+    let path = Path::new(relative);
+    if path.file_name().is_none()
+        || !path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut dir = stage.to_owned();
+    open_directory(&dir)?;
+    for part in path.parent().ok_or(ErrorKind::InvalidInput)? {
+        dir.push(part);
+        match open_directory(&dir) {
+            Ok(_) => {}
+            Err(error) if create && error.kind() == ErrorKind::NotFound => {
+                std::fs::create_dir(&dir)?;
+                open_directory(&dir)?;
+                crate::rename::sync_parent(&dir)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// 组装「文件」页的行：跳过 padding 文件；`downloaded` 不超过文件大小，缺进度记 0。
@@ -701,6 +766,61 @@ mod tests {
         assert!(!all);
         let table = parse_priority_table(&format_priority_table(&levels));
         assert_eq!(file_levels(&files, Some(&indices), &table), levels);
+    }
+
+    #[test]
+    fn padding_gap_preserves_file_identity_across_edits_and_reload() {
+        // 第一片是 a.bin + padding，第二片只有 b.bin；页面第二行的种子下标是 2。
+        let torrent = b"d4:infod5:filesld6:lengthi5e4:pathl5:a.binee\
+            d4:attr1:p6:lengthi16379e4:pathl4:.pad5:16379ee\
+            d6:lengthi7e4:pathl5:b.bineee4:name1:t12:piece lengthi16384e\
+            6:pieces40:AAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBee";
+        let layout = layout_from_torrent_bytes(torrent).expect("padded torrent");
+        let files = &layout.files;
+        let levels = file_levels(files, None, &parse_priority_table("0:6,1:7,2:8"));
+        let rows = build_rows(files, &levels, &[]);
+        let target = rows[1].index;
+        assert_eq!(
+            (target, rows[1].path.as_str(), rows[1].priority),
+            (2, "b.bin", 1)
+        );
+        assert_eq!(
+            apply_priority_changes(files, &levels, &[(target, 7), (1, 0)]),
+            Err(FileChangeError::UnknownFile(1))
+        );
+
+        let next = apply_priority_changes(files, &levels, &[(0, 0), (target, 7)])
+            .expect("select only b.bin");
+        let (indices, all) = selection_from_levels(files, &next);
+        assert!(!all);
+        assert_eq!(indices, [2]);
+        let priorities = format_priority_table(&next);
+        assert_eq!(priorities, "2:7");
+        let path = normalize_rename(files, target, r"sub\new.bin", false).expect("rename b.bin");
+        let renames = format_rename_table(&BTreeMap::from([(target, path)]));
+
+        let current = with_renames(files, &parse_rename_table(&renames));
+        let restored = file_levels(&current, Some(&indices), &parse_priority_table(&priorities));
+        let progress = progress_from_bitfield(&current, layout.piece_length, &[0b0100_0000]);
+        assert_eq!(
+            build_rows(&current, &restored, &progress),
+            [
+                BtTaskFile {
+                    index: 0,
+                    path: "a.bin".to_owned(),
+                    size: 5,
+                    downloaded: 0,
+                    priority: 0,
+                },
+                BtTaskFile {
+                    index: 2,
+                    path: "sub/new.bin".to_owned(),
+                    size: 7,
+                    downloaded: 7,
+                    priority: 7,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -966,6 +1086,38 @@ mod tests {
             b"theirs"
         );
         std::fs::remove_dir_all(&stage).expect("cleanup");
+    }
+
+    #[test]
+    fn staged_rename_rejects_missing_source_with_occupied_target_and_shared_source() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path();
+        std::fs::write(stage.join("taken"), b"outside").unwrap();
+        assert_eq!(
+            rename_staged_file(stage, "missing", "taken")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        std::fs::hard_link(stage.join("taken"), stage.join("shared")).unwrap();
+        assert!(rename_staged_file(stage, "shared", "new").is_err());
+        assert_eq!(tree(stage), ["shared", "taken"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_rename_rejects_redirected_ancestors_on_both_sides() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("mine"), b"mine").unwrap();
+        std::fs::write(root.path().join("foreign"), b"foreign").unwrap();
+        std::os::unix::fs::symlink(root.path(), stage.join("alias")).unwrap();
+        assert!(rename_staged_file(&stage, "mine", "alias/sub/new").is_err());
+        assert!(rename_staged_file(&stage, "alias/foreign", "new").is_err());
+        assert!(!root.path().join("sub").exists());
+        assert!(root.path().join("foreign").exists());
+        assert!(stage.join("mine").exists());
     }
 
     #[test]

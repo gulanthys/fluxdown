@@ -1,16 +1,15 @@
 use std::collections::HashMap;
-use std::io::{ErrorKind, SeekFrom};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use tokio::fs::{File, OpenOptions};
-use tokio::io::AsyncSeekExt as _;
 
 use super::{
     DownloadError, HlsKeyMethod, HlsSegment, MapKey, SegmentShared, format_resume_checkpoint,
     parse_resume_checkpoint, prefetch_init_segments, resume_is_usable,
 };
 use crate::db::Db;
+use crate::temp_file_guard::media::{MediaFile, MediaWriter};
 
 const VERSION: &str = "vod1|";
 
@@ -223,7 +222,6 @@ pub(super) struct VodResume {
     pub(super) bytes: i64,
     pub(super) proof: Option<VodProof>,
     pub(super) maps: HashMap<MapKey, Vec<u8>>,
-    file_size: i64,
     filter_changed: bool,
 }
 
@@ -242,7 +240,6 @@ impl VodResume {
             bytes: 0,
             proof: Some(VodProof::default()),
             maps: HashMap::new(),
-            file_size: 0,
             filter_changed,
         };
         let Some(saved) = saved else {
@@ -296,31 +293,22 @@ impl VodResume {
         }
         resume.first_idx = idx;
         resume.bytes = bytes;
-        resume.file_size = file_size;
         Ok(resume)
     }
 
-    pub(super) async fn open(
+    pub(super) async fn start(
         &mut self,
         db: &Db,
         track: &ResumeTrack<'_>,
-    ) -> Result<File, DownloadError> {
-        let file = if self.first_idx == 0 {
+        partial: MediaFile,
+    ) -> Result<MediaWriter, DownloadError> {
+        if self.first_idx == 0 {
             // Invalidate the old offset before overwriting bytes. A failed DB update
             // must leave both the original checkpoint and its file intact.
             let checkpoint = format_vod_checkpoint(&mut self.proof, track, &self.maps, 0, 0);
             db.set_config(track.resume_key, &checkpoint).await?;
-            File::create(track.path).await?
-        } else {
-            // Windows append-only handles cannot truncate a partial segment or roll back a write.
-            let mut file = OpenOptions::new().write(true).open(track.path).await?;
-            let offset = self.bytes as u64;
-            if self.bytes < self.file_size {
-                file.set_len(offset).await?;
-            }
-            file.seek(SeekFrom::Start(offset)).await?;
-            file
-        };
+        }
+        let file = partial.start(self.bytes as u64).await?;
         if self.filter_changed {
             if track.filter.is_empty() {
                 db.delete_config(track.filter_key).await?;

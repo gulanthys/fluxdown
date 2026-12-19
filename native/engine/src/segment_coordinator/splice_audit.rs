@@ -82,8 +82,7 @@ async fn fetch_window(
 ) -> Option<Vec<u8>> {
     let want = usize::try_from(len).ok()?;
     let range = format!("bytes={}-{}", start, start + len - 1);
-    let routed = spec.route_url(url);
-    let used = spec.current();
+    let (used, routed, _) = spec.snapshot(url);
     let request = build_request(
         client,
         routed.as_deref().unwrap_or(url),

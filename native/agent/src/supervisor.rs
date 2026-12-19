@@ -48,10 +48,8 @@ pub struct DaemonSupervisor {
     stopped: AtomicBool,
     /// 追加给 daemon 子进程的环境变量（如 server 模式生效的演示 URL）。
     extra_env: Vec<(String, String)>,
-    /// daemon 子进程 stderr 的落盘文件；未设置或打开失败时丢弃。
-    stderr_log: Option<PathBuf>,
-    /// stderr 日志打开失败只告警一次。
-    stderr_log_warned: AtomicBool,
+    /// 子进程只继承管道，不继承父进程私有文件的写权限。
+    stderr_log: Option<std::sync::Weak<crate::state::StateStore>>,
     /// 连续快速异常退出次数（崩溃循环判定）。
     crash_streak: Arc<std::sync::atomic::AtomicU32>,
 }
@@ -65,7 +63,6 @@ impl DaemonSupervisor {
             stopped: AtomicBool::new(false),
             extra_env: Vec::new(),
             stderr_log: None,
-            stderr_log_warned: AtomicBool::new(false),
             crash_streak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
@@ -77,10 +74,9 @@ impl DaemonSupervisor {
         self
     }
 
-    /// 把 daemon 的 stderr 追加到该文件（启动失败、panic 的唯一证据）；已超过 1 MiB 则截断重写。
     #[must_use]
-    pub fn with_stderr_log(mut self, path: PathBuf) -> Self {
-        self.stderr_log = Some(path);
+    pub(crate) fn with_stderr_log(mut self, store: &Arc<crate::state::StateStore>) -> Self {
+        self.stderr_log = Some(Arc::downgrade(store));
         self
     }
 
@@ -112,7 +108,11 @@ impl DaemonSupervisor {
             .envs(self.extra_env.iter().cloned())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(self.open_stderr_log());
+            .stderr(if self.stderr_log.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         detach_background_process(&mut command);
         let mut child = tokio::process::Command::from(command)
             .spawn()
@@ -127,11 +127,28 @@ impl DaemonSupervisor {
             "spawned fluxdownd"
         );
         state.running = true;
+        let stderr = child.stderr.take().zip(self.stderr_log.clone());
         let supervisor_state = self.state.clone();
         let streak = self.crash_streak.clone();
         state.reapers.push(tokio::spawn(async move {
+            let pump = async move {
+                if let Some((reader, store)) = stderr {
+                    Self::drain_stderr(reader, store).await;
+                }
+            };
+            tokio::pin!(pump);
             let mut success = false;
-            match child.wait().await {
+            let status = tokio::select! {
+                () = &mut pump => child.wait().await,
+                status = child.wait() => {
+                    // An inherited pipe held by a grandchild must not block reaping.
+                    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut pump).await.is_err() {
+                        tracing::warn!("daemon stderr remained open after child exit");
+                    }
+                    status
+                }
+            };
+            match status {
                 Ok(status) if status.success() => {
                     success = true;
                     tracing::info!(%status, generation, "supervised fluxdownd exited");
@@ -199,39 +216,67 @@ fn next_crash_streak(previous: u32, success: bool, uptime: std::time::Duration) 
 }
 
 impl DaemonSupervisor {
-    fn open_stderr_log(&self) -> Stdio {
-        let Some(path) = &self.stderr_log else {
-            return Stdio::null();
-        };
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true);
-        let oversized = std::fs::metadata(path).is_ok_and(|meta| meta.len() > STDERR_LOG_MAX_BYTES);
-        if oversized {
-            options.write(true).truncate(true);
-        } else {
-            options.append(true);
-        }
-        if let Some(dir) = path.parent()
-            && let Err(error) = std::fs::create_dir_all(dir)
-        {
-            if !self.stderr_log_warned.swap(true, Ordering::AcqRel) {
-                tracing::warn!(path = %dir.display(), %error, "cannot create fluxdownd stderr log directory; discarding daemon stderr");
-            }
-            return Stdio::null();
-        }
-        match options.open(path) {
-            Ok(file) => Stdio::from(file),
-            Err(error) => {
-                if !self.stderr_log_warned.swap(true, Ordering::AcqRel) {
-                    tracing::warn!(path = %path.display(), error = %error, "cannot open fluxdownd stderr log; discarding daemon stderr");
+    async fn drain_stderr(
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+        store: std::sync::Weak<crate::state::StateStore>,
+    ) {
+        use tokio::io::AsyncReadExt as _;
+        let mut buffer = [0u8; 8192];
+        let mut failed = false;
+        loop {
+            let size = match reader.read(&mut buffer).await {
+                Ok(0) => return,
+                Ok(size) => size,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read daemon stderr");
+                    return;
                 }
-                Stdio::null()
+            };
+            if failed {
+                continue;
+            }
+            if let Some(owner) = store.upgrade()
+                && let Err(error) = Self::append_stderr(&owner, &buffer[..size])
+            {
+                tracing::warn!(%error, "cannot write daemon stderr; discarding further diagnostics");
+                failed = true;
             }
         }
     }
+
+    fn append_stderr(store: &crate::state::StateStore, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        store.verify_directory(store.data_dir())?;
+        let dir = crate::log_export::agent_log_dir(store.data_dir());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let _directory = fluxdown_storage_guard::open_directory(&dir)?;
+        let path = dir.join("fluxdownd.stderr.log");
+        let mut options = std::fs::OpenOptions::new();
+        options.append(true);
+        let mut file = match fluxdown_storage_guard::open_regular(&path) {
+            Ok(previous) => {
+                let file = options.open(&path)?;
+                fluxdown_storage_guard::verify_lock(&previous, &path)?;
+                file
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                options.create_new(true).open(&path)?
+            }
+            Err(error) => return Err(error),
+        };
+        fluxdown_storage_guard::verify_lock(&file, &path)?;
+        if file.metadata()?.len() > STDERR_LOG_MAX_BYTES {
+            file.set_len(0)?;
+        }
+        file.write_all(bytes)
+    }
 }
 
-/// daemon stderr 日志超过该大小时在下次拉起前截断。
+/// daemon stderr 日志超过该大小时在下次写入前截断。
 const STDERR_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 fn daemon_executable() -> Result<PathBuf, std::io::Error> {
@@ -401,6 +446,24 @@ fn no_console_window(_command: &mut std::process::Command) {}
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn stderr_cannot_follow_a_link_or_outlive_the_agent() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Arc::new(crate::state::StateStore::open(dir.clone()).await.unwrap());
+        let owner = Arc::downgrade(&store);
+        DaemonSupervisor::drain_stderr(&b"first"[..], owner.clone()).await;
+        let log = dir.join("logs/fluxdownd.stderr.log");
+        assert_eq!(std::fs::read(&log)?, b"first");
+        std::fs::hard_link(&log, dir.join("other"))?;
+        DaemonSupervisor::drain_stderr(&b"second"[..], owner.clone()).await;
+        assert_eq!(std::fs::read(&log)?, b"first");
+        std::fs::remove_file(dir.join("other"))?;
+        drop(store);
+        DaemonSupervisor::drain_stderr(&b"late"[..], owner).await;
+        assert_eq!(std::fs::read(&log)?, b"first");
+        std::fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn fast_failures_accumulate_and_healthy_run_resets() {

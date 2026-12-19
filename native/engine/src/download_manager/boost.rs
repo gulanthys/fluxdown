@@ -10,7 +10,7 @@
 //!   [`DownloadManager::resume_on_start`] 按 `auto_resume_on_start` 恢复 Boost 或将让位任务
 //!   视作被中断任务处理，避免它们永久停在暂停态。
 
-use serde::{Deserialize, Serialize};
+use crate::db::{PersistedBoost, StartupClaim};
 
 use super::{DownloadManager, QueuedTask};
 use crate::db::DbError;
@@ -29,23 +29,17 @@ pub enum BoostError {
     Completed,
     #[error("task has ended with an error")]
     Ended,
+    #[error("task belongs to a stopped queue")]
+    QueueStopped,
     #[error("load task for boost: {0}")]
     Db(#[from] DbError),
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedBoost {
-    priority: String,
-    #[serde(default)]
-    auto_paused: Vec<String>,
 }
 
 impl DownloadManager {
     /// Set or toggle the priority (Boost) download task.
     ///
     /// - If `task_id` is empty, or equals the current priority task → cancel boost.
-    /// - Completed / failed tasks are rejected without touching other tasks.
+    /// - Completed, failed or blocked-by-queue targets leave other tasks untouched.
     /// - Otherwise: auto-pause all other active/queued tasks, ensure the target
     ///   task is downloading, and broadcast the new state to the host.
     pub async fn set_priority_task(&mut self, task_id: String) -> Result<(), BoostError> {
@@ -53,12 +47,22 @@ impl DownloadManager {
             self.clear_priority().await;
             return Ok(());
         }
-        match self.db.load_task_by_id(&task_id).await?.map(|t| t.status) {
-            None => return Err(BoostError::NotFound),
-            Some(3) => return Err(BoostError::Completed),
-            Some(4) => return Err(BoostError::Ended),
-            Some(_) => {}
+        let task = self
+            .db
+            .load_task_by_id(&task_id)
+            .await?
+            .ok_or(BoostError::NotFound)?;
+        match task.status {
+            3 => return Err(BoostError::Completed),
+            4 => return Err(BoostError::Ended),
+            _ => {}
         }
+        // A waiting target in a stopped queue cannot take over. Leave the
+        // current priority and all its workers intact, as on a failed launch.
+        if !self.runs.active(&task_id) && !super::admission::running(&self.queues, &task.queue_id) {
+            return Err(BoostError::QueueStopped);
+        }
+        drop(task);
 
         // 切换 boost 目标时，保留上一轮 boost 自动暂停的任务 ID，
         // 使它们在新 boost 结束时也能一并被恢复，避免永久卡在暂停状态。
@@ -66,97 +70,35 @@ impl DownloadManager {
         self.auto_paused_ids.retain(|id| id != &task_id);
         self.priority_task_id = None;
 
-        // Step 1: If the target task is currently waiting in pending_queue, extract it
-        // before we start pausing others.  This is critical: without this, two problems occur:
-        //   a) resume_task() has an early-return guard for tasks already in pending_queue,
-        //      so the target would never actually start.
-        //   b) drain_queue() called inside each pause_task() call below could promote
-        //      a different queued task to active, causing it to immediately get paused again.
-        // By removing the target first we guarantee it won't be touched by drain_queue.
+        // Keep the original request, including any one-shot body, through handoff.
         let target_queued: Option<QueuedTask> = self
             .pending_queue
             .iter()
             .position(|q| q.task_id == task_id)
             .and_then(|pos| self.pending_queue.remove(pos));
 
-        // Step 2: Auto-pause all currently active tasks (except the target itself,
-        // which may already be downloading).
-        // Note: each pause invokes drain_queue(), which could promote a
-        // queued task to active.  We collect active IDs first, then pause them.
-        // 重建连接 flush 窗口内的任务（`pending_resume_task_ids`）同样算活跃：不让位的话旧
-        // writer 收尾后会自动恢复，与优先任务并行下载。
-        let mut active_ids: Vec<String> = self
-            .active_tasks
-            .keys()
-            .filter(|id| id.as_str() != task_id.as_str())
+        // 让位过程不调度新任务。恢复时现有运行和待重连任务优先，等待项保留 FIFO。
+        let yielding: Vec<_> = self
+            .runs
+            .active_ids()
+            .chain(self.runs.resuming_ids())
+            .chain(self.pending_queue.iter().map(|task| &task.task_id))
+            .filter(|id| **id != task_id)
             .cloned()
             .collect();
-        active_ids.extend(
-            self.pending_resume_task_ids()
-                .into_iter()
-                .filter(|id| id.as_str() != task_id.as_str()),
-        );
-        // 先按恢复优先级登记暂停顺序：先前活跃的任务在前，排队任务按原 FIFO 在后。
-        // （暂停活跃任务时 drain_queue 会提拔排队头部，必须在此之前固定顺序。）
-        let queued_before: Vec<String> = self
-            .pending_queue
-            .iter()
-            .filter(|t| t.task_id != task_id.as_str())
-            .map(|t| t.task_id.clone())
-            .collect();
-        for id in active_ids.iter().chain(queued_before.iter()) {
-            self.record_auto_paused(id);
-        }
-        for id in active_ids {
-            self.pause_task_silent(&id).await;
-        }
-
-        // Step 3: Pause all remaining tasks in the pending queue (excluding the target).
-        let queued_ids: Vec<String> = self
-            .pending_queue
-            .iter()
-            .filter(|t| t.task_id != task_id.as_str())
-            .map(|t| t.task_id.clone())
-            .collect();
-        for id in queued_ids {
+        for id in yielding {
             self.record_auto_paused(&id);
-            self.pause_task_silent(&id).await;
-        }
-
-        // Step 4: Mop up — drain_queue() calls in step 2/3 may have promoted additional
-        // tasks to active.  Pause anything that slipped through.
-        let stray_active: Vec<String> = self
-            .active_tasks
-            .keys()
-            .filter(|id| id.as_str() != task_id.as_str())
-            .cloned()
-            .collect();
-        for id in stray_active {
-            self.record_auto_paused(&id);
-            self.pause_task_silent(&id).await;
+            self.edit_jobs.cancel(&id);
+            self.pause_task_inner(&id, false, false, false).await;
         }
 
         self.priority_task_id = Some(task_id.clone());
 
-        // Step 5: Ensure the target task is downloading.
-        // For a previously-queued target: it was removed from pending_queue in step 1
-        // so resume_task() will proceed normally (no early-return guard).
-        // For an already-active target: nothing to do.
-        if !self.active_tasks.contains_key(&task_id) {
-            // Remove from auto_paused_ids so clear_priority won't try to resume
-            // the task that's already running as priority.
-            self.auto_paused_ids.retain(|id| id != &task_id);
+        if !self.runs.active(&task_id) {
             if let Some(queued) = target_queued {
-                // Task was queued but never actually started (pending_queue slot) —
-                // start it with its original request (method/body, webhook, plugin
-                // hooks) since all other tasks were paused above.
-                if queued.is_resume {
-                    self.do_resume_task(&task_id).await;
-                } else {
-                    self.do_start_task(queued).await;
-                }
+                self.pending_queue.push_front(queued);
+                self.drain_queue().await;
             } else {
-                // Task was paused — use the full resume path.
                 self.resume_task(&task_id).await;
             }
         }
@@ -165,7 +107,10 @@ impl DownloadManager {
         // 若 do_resume_task / resume_task 内部出错（DB 读取失败、BT 初始化失败等），
         // 任务不会出现在 active_tokens 中。此时必须取消 boost 并恢复已暂停的任务，
         // 否则客户端会显示 boost 激活但实际无任务下载，产生莫名其妙的结果。
-        if !self.active_tasks.contains_key(&task_id) && !self.has_pending_resume(&task_id) {
+        if !self.runs.active(&task_id)
+            && !self.has_pending_resume(&task_id)
+            && !self.pending_queue.iter().any(|q| q.task_id == task_id)
+        {
             log_info!(
                 "[manager] boost: target task {} failed to start — cancelling boost mode",
                 task_id
@@ -207,26 +152,8 @@ impl DownloadManager {
             "[manager] boost cancelled, resuming {} tasks",
             to_resume.len()
         );
-        for id in &to_resume {
-            // 跳过已完成的任务，避免 clear_priority 误重启已完成下载。
-            // 场景：boost 激活期间某任务恰好完成，clear_priority 时不应再 resume 它。
-            let is_completed = match self.db.load_task_by_id(id).await {
-                Ok(task) => task.is_some_and(|t| t.status == 3),
-                Err(error) => {
-                    crate::logger::report_error(
-                        "download-manager",
-                        "check boosted task completion",
-                        &error,
-                    );
-                    continue;
-                }
-            };
-            if is_completed {
-                log_info!("[manager] clear_priority: skipping completed task {}", id);
-                continue;
-            }
-            self.resume_task(id).await;
-        }
+        self.restore_boost_paused(to_resume, &std::collections::HashSet::new())
+            .await;
         // 在发出 PriorityTaskChanged 之前广播最新队列位置。
         // resume_task 对于无空余槽的任务只是将其入队，不会主动广播。
         // 此次广播确保宿主在收到 PriorityTaskChanged 时已知道哪些任务在队列中
@@ -248,13 +175,10 @@ impl DownloadManager {
         };
         // 内部重建连接（改线程数 / 换全局出口）暂停后挂起的恢复：旧 writer 收尾即重新起飞，
         // 仍算在途。
-        let in_flight = self.active_tasks.contains_key(priority)
+        let in_flight = self.runs.active(priority)
             || self.has_pending_resolve(priority)
             || self.pending_queue.iter().any(|q| q.task_id == priority)
-            || self
-                .pending_pauses
-                .get(priority)
-                .is_some_and(|pending| pending.resume_requested);
+            || self.runs.resuming(priority);
         if in_flight {
             return;
         }
@@ -301,66 +225,68 @@ impl DownloadManager {
         }
     }
 
-    /// 读取并删除上次运行遗留的 Boost 状态。
-    async fn take_persisted_boost(&self) -> Option<PersistedBoost> {
-        let raw = match self.db.get_config(BOOST_STATE_KEY).await {
-            Ok(Some(raw)) => raw,
-            Ok(None) => return None,
-            Err(error) => {
-                crate::logger::report_error("download-manager", "load boost state", &error);
-                return None;
-            }
-        };
-        if let Err(error) = self.db.delete_config(BOOST_STATE_KEY).await {
-            crate::logger::report_error("download-manager", "clear boost state", &error);
-        }
-        match serde_json::from_str::<PersistedBoost>(&raw) {
-            Ok(state) if !state.priority.is_empty() => Some(state),
-            Ok(_) => None,
-            Err(error) => {
-                crate::logger::report_warning("download-manager", "decode boost state", &error);
-                None
-            }
-        }
+    pub(super) fn startup_eligible(&self, row: &crate::model::TaskInfo) -> bool {
+        row.properties.scheduled_at == 0
+            && !self.browser_owns_source(row)
+            && row.request_method.is_empty()
+            && (!super::is_bt_url(&row.url) || (cfg!(feature = "bt") && self.bt_config.enabled))
+            && (!super::is_ed2k_url(&row.url) || cfg!(feature = "ed2k"))
+            && self
+                .queues
+                .get(&row.queue_id)
+                .is_some_and(|queue| queue.is_running)
     }
 
-    /// 启动恢复（进程启动首次加载时调用），在 `auto_resume_on_start` 之上处理上次的 Boost：
-    /// - 开关开启且优先任务属于被中断的任务 → 恢复 Boost：其余被中断任务与原让位任务
-    ///   一起登记为让位暂停，Boost 结束时按序恢复；
-    /// - 否则 Boost 随重启结束，原让位任务与被中断任务同等对待（开关开则恢复，关则保持暂停）。
-    pub(super) async fn resume_on_start(&mut self, reset_ids: Vec<String>) {
-        let Some(state) = self.take_persisted_boost().await else {
-            self.auto_resume_on_start(reset_ids).await;
-            return;
-        };
-        let restore = reset_ids.contains(&state.priority) && self.auto_resume_enabled().await;
-        if !restore {
-            let mut ids = reset_ids;
-            for id in state.auto_paused {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            self.auto_resume_on_start(ids).await;
-            return;
-        }
-        let mut yielded = state.auto_paused;
-        for id in reset_ids {
-            if id != state.priority && !yielded.contains(&id) {
-                yielded.push(id);
+    pub(super) async fn resume_on_start(&mut self, claim: &StartupClaim) -> Result<(), DbError> {
+        self.db.validate_startup(claim).await?;
+        let mut rows = self.prepare_batch_resume(&claim.ids).await?;
+        rows.retain(|_, row| matches!(row.status, 0 | 1 | 2 | 5) && self.startup_eligible(row));
+        // A spent budget is a known refusal. An unreadable budget must not
+        // release the remaining reservation as if the target had been refused.
+        for id in &claim.ids {
+            if rows.contains_key(id)
+                && (self.db.retry_budget(id).await?.blocked || self.retries.is_blocked(id))
+            {
+                rows.remove(id);
             }
         }
-        for id in self.startup_resume_candidates(&yielded).await {
-            self.record_auto_paused(&id);
+        let mut ids: Vec<_> = claim
+            .ids
+            .iter()
+            .filter(|id| rows.contains_key(*id))
+            .cloned()
+            .collect();
+        if let Some(target) = claim.priority.as_ref().filter(|p| rows.contains_key(*p)) {
+            let target_rows = rows.remove_entry(target).into_iter().collect();
+            self.priority_task_id = Some(target.clone());
+            self.dispatch_batch_resume(std::slice::from_ref(target), target_rows, false)
+                .await;
+            if self.runs.active(target)
+                || self.has_pending_resume(target)
+                || self.pending_queue.iter().any(|q| &q.task_id == target)
+            {
+                ids.retain(|id| id != target);
+                self.auto_paused_ids.clone_from(&ids);
+                let state = PersistedBoost {
+                    priority: target.clone(),
+                    auto_paused: ids,
+                };
+                self.db
+                    .finish_startup(claim, std::slice::from_ref(target), Some(&state))
+                    .await?;
+                self.sink.emit(EngineEvent::PriorityTaskChanged {
+                    priority_task_id: target.clone(),
+                    auto_paused_count: self.auto_paused_ids.len() as i32,
+                });
+                return Ok(());
+            }
+            self.priority_task_id = None;
+            self.db
+                .confirm_startup_dispatch(std::iter::once(target))
+                .await?;
+            ids.retain(|id| id != target);
         }
-        log_info!(
-            "[manager] restoring boost for {} after restart ({} yielded)",
-            state.priority,
-            self.auto_paused_ids.len()
-        );
-        if let Err(error) = self.set_priority_task(state.priority).await {
-            log_info!("[manager] boost restore rejected: {:#}", error);
-            self.clear_priority().await;
-        }
+        self.dispatch_batch_resume(&ids, rows, false).await;
+        self.db.finish_startup(claim, &ids, None).await
     }
 }

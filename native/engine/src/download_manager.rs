@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::{FutureExt, StreamExt};
@@ -16,15 +16,13 @@ use crate::bt_config::BtConfig;
 use crate::bt_downloader::{self, BtDownloadParams, SharedBtSession, TorrentSource};
 #[cfg(feature = "bt")]
 use crate::bt_seeding::{
-    SEED_TIME_FALLBACK_PERSIST_INTERVAL, SEEDING_QUEUED_MESSAGE, SeedLimitOverrides,
-    SeedingLimitConfig, SeedingRegistration, SeedingUploadSnapshot, seed_times_persist_due,
+    SEEDING_QUEUED_MESSAGE, SeedLimitOverrides, SeedingLimitConfig, SeedingRegistration,
+    SeedingUploadSnapshot,
 };
 use crate::bt_seeding::{SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED, SeedingStopReason};
 use crate::dash_downloader;
 use crate::db::{CreateBatchRecord, Db, DbError, DeletionFileOwners, NewTaskRow};
-use crate::downloader::{
-    self, ActiveRequestIdentity, DownloadParams, ProgressUpdate, SegmentProgressInfo,
-};
+use crate::downloader::{self, ActiveRequestIdentity, DownloadParams, ProgressUpdate};
 use crate::events::{EngineEvent, EventSink, TaskDirectoryUpdate};
 use crate::ftp_downloader;
 use crate::hls_downloader;
@@ -40,24 +38,44 @@ use crate::queue_order::{QueueOrderDelta, QueueOrderPublisher};
 use crate::segment_coordinator::is_single_conn_domain;
 use crate::selection::HostSelection;
 use crate::speed_limiter::SpeedLimiter;
-use crate::speed_meter::{
-    CounterRate, EMA_ALPHA, SPEED_DECAY_FACTOR, SPEED_SAMPLE_INTERVAL_MS, SPEED_SEED_INTERVAL_MS,
-    SPEED_ZERO_FLOOR,
-};
+#[cfg(test)]
 use crate::transfer_activity::TaskRuntime;
+use stop_intent::StopIntent;
+use waiting::PendingQueue;
 
+mod admission;
 mod boost;
 #[cfg(all(feature = "bt", feature = "plugins"))]
 mod bt_archive;
 #[cfg(feature = "bt")]
 mod bt_storage_ops;
+pub(crate) mod cleanup_permit;
+use cleanup_permit::{Target as DeleteTarget, Window as DeleteWindow};
 pub(crate) mod content_reuse;
+pub(crate) mod creation;
+pub(crate) mod creation_receipt;
+mod fission_limit;
 mod group_dirs;
-mod rename;
+mod progress;
+pub(crate) use progress::Received;
+pub use progress::{OrderedProgress, Receipt, progress_reporter};
+pub mod removal;
+mod reservation;
+use reservation::{Reservations, ReservedTempPath};
 #[cfg(feature = "plugins")]
 mod resolve_route;
+#[cfg(feature = "plugins")]
+mod resolver_retry;
 mod retention_grace;
+mod retries;
+mod retry_cycle;
+use crate::db::retry_cycle::{Budget, Charge};
+mod run_registry;
+#[cfg(feature = "bt")]
+mod seeding;
+mod stop_intent;
 mod task_properties;
+mod waiting;
 pub use boost::BoostError;
 #[cfg(feature = "bt")]
 pub use bt_storage_ops::{BtMoveJob, BtMoveOutcome, BtMoveStart};
@@ -208,6 +226,7 @@ async fn persist_task_failure(
 ) {
     if let Err(db_error) = db.update_task_status(task_id, 4, &msg).await {
         crate::logger::report_error("download", "persist task error status", &db_error);
+        return;
     }
     publish_task_failure(task_id, msg, progress_tx).await;
 }
@@ -267,9 +286,7 @@ async fn handle_bt_worker_error(
                 &db_error,
             );
             crate::logger::report_error("download-manager", "run BT download worker", error);
-            // 终态无法查明时保留持久化记录，避免误覆盖完成态/重复种子哨兵；
-            // 同时仍向当前消费者报告真实故障，不返回虚假成功。
-            publish_task_failure(task_id, error.to_string(), progress_tx).await;
+            // 读取失败不能证明本代仍持有写权，也不能推翻已提交的完成决定。
         }
     }
 }
@@ -332,7 +349,6 @@ const CANCELLED_ERROR_MESSAGE: &str = "cancelled";
 const DEFAULT_MAX_TASK_AUTO_RETRIES: i32 = 3;
 
 /// failed 阶段插件重试的独立额度（每个手动周期），不占用 `max_auto_retries`。
-#[cfg(feature = "plugins")]
 const INTERCEPT_RETRY_LIMIT: u32 = 5;
 
 /// Auto 模式最大连接数上限的默认值（config `auto_max_connections`，经
@@ -716,6 +732,16 @@ struct AutoFailoverAttempts {
 }
 
 impl AutoFailoverAttempts {
+    fn merge(&mut self, routes: u8) {
+        self.direct |= routes & 1 != 0;
+        self.manual |= routes & 2 != 0;
+        self.system |= routes & 4 != 0;
+    }
+
+    fn mask(&self) -> u8 {
+        u8::from(self.direct) | (u8::from(self.manual) << 1) | (u8::from(self.system) << 2)
+    }
+
     fn mark_source(&mut self, source: crate::auto_proxy::CandidateSource) {
         match source {
             crate::auto_proxy::CandidateSource::ManualFields => self.manual = true,
@@ -792,13 +818,6 @@ fn auto_failover_target(
         return Some(AutoFailoverTarget::Direct);
     }
     None
-}
-
-/// Determine if a URL uses the FTP protocol (case-insensitive).
-pub(crate) fn is_ftp_url(url: &str) -> bool {
-    url.get(..6)
-        .map(|prefix| prefix.eq_ignore_ascii_case("ftp://"))
-        .unwrap_or(false)
 }
 
 /// Determine if a URL is a magnet link.
@@ -956,9 +975,9 @@ pub async fn preflight_create(
         .filter(|_| directory == save_dir)
         .and_then(|route| route.save_dir_for(output.as_deref().unwrap_or(&file_name), url, url))
         .unwrap_or(&directory);
-    let file_name = if hls_downloader::is_hls_url(url) {
-        hls_downloader::force_ts_extension(&file_name)
-    } else if dash_downloader::is_dash_url(url)
+    let file_name = if crate::source_kind::is_hls_url(url) {
+        crate::media::force_ts_extension(&file_name)
+    } else if crate::source_kind::is_dash_url(url)
         && let Some((stem, suffix)) = file_name.rsplit_once('.')
         && suffix.eq_ignore_ascii_case("mpd")
     {
@@ -1013,61 +1032,22 @@ const FILE_SCAN_CONCURRENCY: usize = 64;
 /// 重试时长。
 const FILE_SCAN_STAT_TIMEOUT_SECS: u64 = 5;
 
-/// 文件丢失自动清理批次上限：`missing_cleanup_tx` 容量只有 8，一次投递几万
-/// 个 id 会让宿主 actor 在一个命令周期里删空整张表。分块投递让删除按轮摊开。
+/// Fetch bounded pages; blocked candidates never prevent checking later pages.
 const MISSING_CLEANUP_BATCH: usize = 500;
 
 /// 文件跟踪：构造 completed 任务的目标磁盘路径。`file_name` 为空或不安全
 /// （未命名 magnet、路径穿越等）时返回 `None`——无法可靠判定存在性，跳过。
 pub(crate) fn task_target_path(save_dir: &str, file_name: &str) -> Option<PathBuf> {
-    if file_name.is_empty() || !is_safe_file_name(file_name) {
+    crate::category_route::validate_directory(save_dir).ok()?;
+    protected_reference(save_dir, file_name)
+}
+
+// Historical spellings still block conflicting writes, but grant no file operation.
+pub(crate) fn protected_reference(save_dir: &str, file_name: &str) -> Option<PathBuf> {
+    if !Path::new(save_dir).is_absolute() || file_name.is_empty() || !is_safe_file_name(file_name) {
         return None;
     }
     Some(PathBuf::from(save_dir).join(file_name))
-}
-
-/// BT 启动清理：目录中是否仍有任一非空文件。无法确定内容时保守视为有数据，
-/// 防止临时权限/设备错误被误当成空目录而删除可恢复的下载数据。
-#[cfg(feature = "bt")]
-async fn directory_has_real_data(path: &Path) -> bool {
-    let mut entries = match tokio::fs::read_dir(path).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(error) => {
-            crate::logger::report_warning(
-                "download-manager",
-                "inspect startup staging directory",
-                &error,
-            );
-            return true;
-        }
-    };
-    loop {
-        match entries.next_entry().await {
-            Ok(Some(entry)) => match entry.metadata().await {
-                Ok(metadata) if metadata.len() > 0 => return true,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    crate::logger::report_warning(
-                        "download-manager",
-                        "inspect startup staging entry",
-                        &error,
-                    );
-                    return true;
-                }
-            },
-            Ok(None) => return false,
-            Err(error) => {
-                crate::logger::report_warning(
-                    "download-manager",
-                    "enumerate startup staging contents",
-                    &error,
-                );
-                return true;
-            }
-        }
-    }
 }
 
 /// 文件跟踪：返回（已丢失，是否为目录），`None` 表示本次无法判断。
@@ -1087,18 +1067,15 @@ async fn probe_artifact(path: &Path) -> Option<(bool, bool)> {
     }
 }
 
-// Run before the first task snapshot. Recovery only observes the path; it never
-// unlinks a file that may have been replaced while the engine was stopped.
+// Recovery never dispatches an unlink. A mixed or inaccessible set remains pending.
 pub(crate) async fn recover_pending_file_clears(db: &Db) -> Result<(), DbError> {
-    for (id, save_dir, file_name) in db.pending_task_file_clears().await? {
-        if let Some(removed) = probe_pending_file_clear(&save_dir, &file_name).await {
-            db.finish_task_file_clear(&id, removed).await?;
-        }
+    for id in db.pending_task_file_clears().await? {
+        cleanup_permit::observe(db, &id).await?;
     }
     Ok(())
 }
 
-async fn probe_pending_file_clear(save_dir: &str, file_name: &str) -> Option<bool> {
+async fn probe_legacy_file_clear(save_dir: &str, file_name: &str) -> Option<bool> {
     let path = task_target_path(save_dir, file_name)?;
     let probe = async {
         match tokio::fs::symlink_metadata(&path).await {
@@ -1127,12 +1104,12 @@ async fn probe_pending_file_clear(save_dir: &str, file_name: &str) -> Option<boo
 /// A timed-out wait cannot stop a running unlink. Move the publication guard
 /// into the blocking work, not just the async future waiting for it.
 fn spawn_file_clear_worker<T: Send + 'static>(
-    publication: OwnedMutexGuard<()>,
+    publication: Arc<OwnedMutexGuard<()>>,
     work: impl FnOnce() -> T + Send + 'static,
-) -> JoinHandle<(OwnedMutexGuard<()>, T)> {
+) -> JoinHandle<T> {
     tokio::task::spawn_blocking(move || {
-        let result = work();
-        (publication, result)
+        let _publication = publication;
+        work()
     })
 }
 
@@ -1144,27 +1121,80 @@ fn spawn_file_clear_worker<T: Send + 'static>(
 async fn scan_missing_files(
     db: Db,
     sink: Arc<dyn EventSink>,
-    scanning: Arc<AtomicBool>,
+    scanning: Arc<AtomicUsize>,
     auto_delete: bool,
-    cleanup_tx: mpsc::Sender<Vec<String>>,
+    cleanup_tx: mpsc::Sender<()>,
 ) {
-    // 防重叠：已有扫描在跑就直接返回。
-    if scanning.swap(true, Ordering::SeqCst) {
+    const IDLE: usize = 0;
+    const RUNNING: usize = 1;
+    const KEEP: usize = 2;
+    const DELETE: usize = 3;
+    let previous = scanning.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        Some(if state == IDLE {
+            RUNNING
+        } else if auto_delete {
+            DELETE
+        } else {
+            KEEP
+        })
+    });
+    if previous != Ok(IDLE) {
         return;
     }
-    // RAII 复位守卫：无论正常返回还是 panic 都把标志清回 false。
-    struct ScanGuard(Arc<AtomicBool>);
+    struct ScanGuard(Arc<AtomicUsize>, bool);
     impl Drop for ScanGuard {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            if self.1 {
+                self.0.store(IDLE, Ordering::Release);
+            }
         }
     }
-    let _guard = ScanGuard(scanning);
+    let mut guard = ScanGuard(scanning, true);
+    let mut enabled = auto_delete;
+    loop {
+        scan_file_page(&db, sink.as_ref(), enabled, &cleanup_tx).await;
+        if guard
+            .0
+            .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            guard.1 = false;
+            return;
+        }
+        enabled = guard.0.swap(RUNNING, Ordering::AcqRel) == DELETE;
+    }
+}
+
+async fn scan_file_page(
+    db: &Db,
+    sink: &dyn EventSink,
+    auto_delete: bool,
+    cleanup_tx: &mpsc::Sender<()>,
+) {
+    let policy = if auto_delete {
+        match db.missing_policy().await {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::warn!(%error, "missing-file cleanup policy unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let rows = match db.load_file_tracking_rows().await {
         Ok(r) => r,
         Err(e) => {
             log_info!("[file-scan] load_file_tracking_rows error: {}", e);
+            return;
+        }
+    };
+
+    let relocating = match crate::task_edit::storage::pending_ids(db).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            crate::logger::report_error("file-scan", "load pending relocations", &error);
             return;
         }
     };
@@ -1180,18 +1210,43 @@ async fn scan_missing_files(
     // 只让固定数量的 stat future 同时存活。旧实现先为全部 completed 行构造
     // future，再用信号量限制实际探测；历史任务很多时，等待中的 future 本身
     // 会造成与任务数线性相关的瞬时分配。`buffered` 仍保持输入顺序。
+    let product_gate = db.scan_product_gate();
     let probe_futures = rows
         .into_iter()
-        .filter(|t| t.status == 3)
-        .filter_map(move |t| {
+        .filter(|t| t.status == 3 && !relocating.contains(&t.task_id))
+        .filter_map(|t| {
             let path = task_target_path(&t.save_dir, &t.file_name)?;
             if active_paths.contains(&path) {
                 return None;
             }
+            let product_gate = &product_gate;
             Some(async move {
                 let (missing, is_directory) = probe_artifact(&path).await?;
+                if !t.evidence.is_empty() || (policy.is_some() && !missing && !is_directory) {
+                    let limit = std::time::Duration::from_secs(FILE_SCAN_STAT_TIMEOUT_SECS);
+                    match tokio::time::timeout(
+                        limit,
+                        cleanup_permit::scan_delivery(db, &t, product_gate.as_ref()),
+                    )
+                    .await
+                    {
+                        Ok(Ok((incomplete, observed))) => {
+                            return (t.evidence.is_empty()
+                                || incomplete != t.file_missing
+                                || observed.all_absent != t.all_absent)
+                                .then_some((t, incomplete, false, Some(observed)));
+                        }
+                        Ok(Err(error)) => {
+                            tracing::debug!(%error, "delivery observation unavailable")
+                        }
+                        Err(error) => tracing::debug!(%error, "delivery observation timed out"),
+                    }
+                    if !t.evidence.is_empty() {
+                        return None;
+                    }
+                }
                 (missing != t.file_missing || (!missing && is_directory != t.is_directory))
-                    .then_some((t, missing, is_directory))
+                    .then_some((t, missing, is_directory, None))
             })
         });
 
@@ -1203,31 +1258,28 @@ async fn scan_missing_files(
     tokio::pin!(probes);
     let mut directory_updates = Vec::new();
     let mut missing_updates = Vec::new();
-    while let Some((task, missing, is_directory)) = probes.next().await {
-        let missing_changed = task.file_missing != missing;
+    while let Some((task, missing, is_directory, parents)) = probes.next().await {
         if !missing && task.is_directory != is_directory {
-            if missing_changed {
-                missing_updates.push((task.task_id.clone(), missing));
-            }
             directory_updates.push(TaskDirectoryUpdate {
-                task_id: task.task_id,
-                save_dir: task.save_dir,
-                file_name: task.file_name,
+                task_id: task.task_id.clone(),
+                save_dir: task.save_dir.clone(),
+                file_name: task.file_name.clone(),
                 is_directory,
             });
-        } else if missing_changed {
-            missing_updates.push((task.task_id, missing));
+        }
+        if task.file_missing != missing || parents.is_some() {
+            missing_updates.push((task, missing, parents));
         }
     }
     match db.update_tasks_directory(directory_updates).await {
         Ok(updates) if !updates.is_empty() => {
-            emit_directory_updates(&db, sink.as_ref(), updates).await;
+            emit_directory_updates(db, sink, updates).await;
         }
         Ok(_) => {}
         Err(error) => log_info!("[file-scan] directory update error: {error:#}"),
     }
     // 已离开 status=3 的行（扫描期间被删/重下）在库层被跳过，不进 changes。
-    let changes = match db.update_tasks_file_missing(&missing_updates).await {
+    let changes = match db.commit_file_scan(missing_updates, policy).await {
         Ok(c) => c,
         Err(e) => {
             log_info!("[file-scan] batch update error: {}", e);
@@ -1236,24 +1288,12 @@ async fn scan_missing_files(
     };
 
     if !changes.is_empty() {
-        // `file_missing_action == "delete"`：把本轮新判定为丢失的任务回流给
-        // 宿主 actor 删除记录。通道满 = 上一批还没被消费，剩余分块直接丢弃，
-        // 下一轮扫描会重新报告（无棘轮，不阻塞扫描）。
-        if auto_delete {
-            let gone: Vec<&str> = changes
-                .iter()
-                .filter(|(_, missing)| *missing)
-                .map(|(id, _)| id.as_str())
-                .collect();
-            for batch in gone.chunks(MISSING_CLEANUP_BATCH) {
-                if let Err(e) = cleanup_tx.try_send(batch.iter().map(|s| s.to_string()).collect()) {
-                    log_info!("[file-scan] missing cleanup channel send failed: {}", e);
-                    break;
-                }
-            }
-        }
-        // 事件照常发：UI 先看到 file_missing 状态变化，随后收到删除确认。
         sink.emit(EngineEvent::FileMissingChanged(changes));
+    }
+    if policy.is_some()
+        && let Err(mpsc::error::TrySendError::Closed(())) = cleanup_tx.try_send(())
+    {
+        tracing::debug!("missing cleanup consumer detached; work retained");
     }
 }
 
@@ -1442,13 +1482,13 @@ async fn finish_checksum_claim(claim: &ChecksumClaim, worker_ended: bool) -> std
             ChecksumPartial::PendingIdentity {
                 reservation,
                 hls_http_fallback,
-            } => (reservation.path.clone(), *hls_http_fallback),
+            } => (reservation.path().to_owned(), *hls_http_fallback),
             _ => return Ok(()),
         }
     };
     let file = open_checksum_partial(path.clone()).await?;
     let mut claim = claim.lock().unwrap_or_else(|error| error.into_inner());
-    if matches!(&*claim, ChecksumPartial::PendingIdentity { reservation, .. } if reservation.path == path)
+    if matches!(&*claim, ChecksumPartial::PendingIdentity { reservation, .. } if reservation.path() == path)
     {
         *claim = match file {
             Some(file) => ChecksumPartial::Retained {
@@ -1492,8 +1532,8 @@ async fn check_checksum_partial(claim: &ChecksumClaim, path: &Path) -> std::io::
     let file = {
         let claim = claim.lock().unwrap_or_else(|error| error.into_inner());
         match &*claim {
-            ChecksumPartial::Reserved { reservation, .. } => return Ok(reservation.path == path),
-            ChecksumPartial::PendingIdentity { reservation, .. } if reservation.path == path => {
+            ChecksumPartial::Reserved { reservation, .. } => return Ok(reservation.path() == path),
+            ChecksumPartial::PendingIdentity { reservation, .. } if reservation.path() == path => {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
             ChecksumPartial::Retained {
@@ -1548,41 +1588,11 @@ async fn file_name_claimed_by_others(
     }
 }
 
-/// 删除任务已登记的衍生产物文件（插件 onDone 经 `flux.task.recordArtifact`
-/// 登记，如转码 mp4）。仅在「删除任务并删除文件」时调用；文件名经
-/// `is_safe_file_name` 二次校验后限定在 `save_dir` 内 best-effort 删除，
-/// 同时是其它任务（`exclude` 之外）`file_name` 的名字跳过。
-async fn delete_task_artifact_files(
-    db: &crate::db::Db,
-    names: Vec<String>,
-    save_dir: &str,
-    exclude: &[String],
-) -> Result<(), downloader::DownloadError> {
-    let mut first_error = None;
-    for name in names {
-        if is_safe_file_name(&name)
-            && !file_name_claimed_by_others(db, save_dir, &name, exclude).await
-            && let Err(error) = tokio::fs::remove_file(PathBuf::from(save_dir).join(&name)).await
-            && !path_is_absent(&error)
-        {
-            crate::logger::report_warning("download-manager", "remove task artifacts", &error);
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-    }
-    if let Some(error) = first_error {
-        Err(error.into())
-    } else {
-        Ok(())
-    }
-}
-
-/// 批量删除时等待单个被删下载退出的上限；超时后 abort 并安排延迟二次清理。
+/// A worker that misses the stop deadline keeps the task and its files.
 const DELETE_HANDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-/// 批量删除中单个任务磁盘清理的上限：挂死的网络盘不能让整批永远卡在 actor 上，
-/// 超时的任务按清理失败保留。
-const DELETE_FILE_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 整批共用一次清理期限，等待停写及规划占用同一预算；超时保留未清理项。
+pub(crate) const DELETE_FILE_CLEANUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
 /// 批量删除同时清理磁盘文件的任务数。
 const DELETE_FILE_CONCURRENCY: usize = 64;
 /// 已完成记录保留期清理的最短间隔：被动触发（任务完成 / 重扫）在此窗口内只执行一次；
@@ -1621,6 +1631,9 @@ fn request_retention_purge(tx: &mpsc::Sender<()>) {
     }
 }
 
+/// Stable refusal code for the string-based task edit interface.
+pub const PRODUCT_AUTHORITY_REQUIRED: &str = "product-authority-required";
+
 /// [`DownloadManager::delete_tasks_batch`] 的结果。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -1633,6 +1646,8 @@ pub struct BatchDeleteOutcome {
     pub skipped: usize,
     /// 保留的任务里至少有一个是因为文件正被其他程序占用。
     pub files_in_use: bool,
+    /// At least one retained member needs exclusive product authority.
+    pub product_authority_required: bool,
     /// Shared outputs that could not be cleaned up after deleting their last records.
     pub shared_outputs_failed: usize,
 }
@@ -1649,6 +1664,12 @@ pub enum DeleteTaskError {
 }
 
 impl DeleteTaskError {
+    /// Whether removing the file requires authority the host does not hold.
+    #[must_use]
+    pub fn product_authority_required(&self) -> bool {
+        matches!(self, Self::Cleanup(error) if requires_product_authority(error))
+    }
+
     /// 清理失败是因为文件正被其他程序占用。
     #[must_use]
     pub fn is_file_in_use(&self) -> bool {
@@ -1666,6 +1687,11 @@ pub enum OfflineRenewalOutcome {
     PublicationBusy,
     /// The retained video changed before the new addresses could be installed.
     TargetChanged,
+}
+
+fn requires_product_authority(error: &downloader::DownloadError) -> bool {
+    matches!(error, downloader::DownloadError::Io(io)
+        if io.get_ref().is_some_and(|cause| cause.is::<crate::db::ProductAuthorityRequired>()))
 }
 
 /// 文件正被其他程序占用：Windows 共享 / 锁冲突（`ERROR_SHARING_VIOLATION` = 32、
@@ -1691,6 +1717,16 @@ enum BatchDeleteMode {
     KeepOutputs,
     Files,
     Unfinished,
+}
+
+impl BatchDeleteMode {
+    fn for_removal(delete_files: bool) -> Self {
+        if delete_files {
+            Self::Files
+        } else {
+            Self::KeepOutputs
+        }
+    }
 }
 
 #[cfg(feature = "bt")]
@@ -1734,6 +1770,7 @@ struct DeleteFiles {
         crate::db::DbError,
     >,
     mode: BatchDeleteMode,
+    pending_clear: bool,
     /// 最终产物归本任务所有（已完成、未被批外任务登记、非「采纳」既有文件）。
     owns_final: bool,
     audio_paths: [Option<PathBuf>; 2],
@@ -1792,39 +1829,146 @@ struct BatchDeletePlan {
 
 struct BatchDeleteClaims {
     owners: DeletionFileOwners,
-    reused: Vec<(String, String, String)>,
-}
-
-struct DeferredDeleteOutputs {
-    save_dir: String,
-    names: Vec<(String, DeferredDeleteFile)>,
+    reused: content_reuse::protection::References,
+    aliases: DeletionScopes,
 }
 
 #[derive(Default)]
-struct DeferredDeleteFile {
-    allow_directory: bool,
-    partial: bool,
-    checksum_claim: Option<ChecksumClaim>,
+struct DeletionScopes {
+    claims: Vec<(String, content_reuse::protection::Scope)>,
+    names: HashSet<PathBuf>,
 }
 
-impl DeferredDeleteFile {
-    fn merge(&mut self, other: Self) {
-        self.allow_directory |= other.allow_directory;
-        self.partial |= other.partial;
-        if self.checksum_claim.is_none() {
-            self.checksum_claim = other.checksum_claim;
+impl DeletionScopes {
+    async fn load(db: &Db, for_transfer: bool) -> Result<Self, DbError> {
+        let paths = db.deletion_paths().await?;
+        tokio::task::spawn_blocking(move || {
+            let mut scopes = Vec::with_capacity(paths.len());
+            let mut names = HashSet::new();
+            for (id, dir, name) in paths {
+                let path = protected_reference(&dir, &name)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                let scope = match content_reuse::protection::Scope::read(&path) {
+                    Ok(scope) => scope,
+                    // Only an impossible leaf has no claim. Never skip a real
+                    // entry whose symlink target or ancestor failed to resolve.
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidFilename
+                        && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::InvalidFilename) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                scopes.push((id, scope));
+                if for_transfer {
+                    names.insert(path);
+                }
+            }
+            Ok(Self {
+                claims: scopes,
+                names,
+            })
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    async fn overlaps(&self, path: &Path, exclude: Option<&str>) -> std::io::Result<bool> {
+        if self.claims.is_empty() {
+            return Ok(false);
+        }
+        let path = path.to_owned();
+        let candidate =
+            tokio::task::spawn_blocking(move || content_reuse::protection::Scope::read(&path))
+                .await
+                .map_err(std::io::Error::other)??;
+        Ok(self
+            .claims
+            .iter()
+            .any(|(id, scope)| Some(id.as_str()) != exclude && scope.overlaps(&candidate)))
+    }
+}
+
+pub(crate) enum SharedOutcome {
+    Transferred,
+    Retained,
+    Removed,
+}
+
+impl SharedOutcome {
+    pub(crate) fn phase(&self) -> &'static str {
+        match self {
+            Self::Transferred => "transferred",
+            Self::Retained => "retained",
+            Self::Removed => "removed",
         }
     }
 }
 
-/// 一个被删任务的清理作业。
+// Legacy true records only established that a claim existed, not that
+// the captured object was the one held by the checksum worker.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum ClaimEvidence {
+    Bound,
+    #[serde(untagged)]
+    Legacy(bool),
+}
+
+struct DeferredDeleteFile {
+    target: DeleteTarget,
+    partial: bool,
+    checksum_claim: Option<ChecksumClaim>,
+}
+
+type DeferredOutputs = HashMap<(String, String), Option<DeferredDeleteFile>>;
+
+fn shared_evidence(
+    outputs: &DeferredOutputs,
+) -> impl ExactSizeIterator<Item = (&str, &str, Result<String, serde_json::Error>)> {
+    outputs.iter().map(|((dir, name), file)| {
+        let evidence = file.as_ref().map(|file| {
+            let proof = if file.checksum_claim.is_some() {
+                ClaimEvidence::Bound
+            } else {
+                ClaimEvidence::Legacy(false)
+            };
+            (&file.target, file.partial, proof)
+        });
+        (
+            dir.as_str(),
+            name.as_str(),
+            serde_json::to_string(&evidence),
+        )
+    })
+}
+
+fn merge_deferred(
+    into: &mut DeferredOutputs,
+    outputs: impl IntoIterator<Item = ((String, String), Option<DeferredDeleteFile>)>,
+) {
+    for (key, file) in outputs {
+        match into.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(file);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                match (entry.get_mut(), file) {
+                    (Some(first), Some(other)) if first.target == other.target => {
+                        first.partial |= other.partial;
+                        first.checksum_claim = first.checksum_claim.take().or(other.checksum_claim);
+                    }
+                    // Disagreement never upgrades one owner's authority to the
+                    // object observed by the last worker.
+                    (existing, _) => *existing = None,
+                }
+            }
+        }
+    }
+}
+
 struct DeleteCleanup {
-    claims: Option<Arc<BatchDeleteClaims>>,
+    operation: uuid::Uuid,
+    claims: Arc<BatchDeleteClaims>,
     task_id: String,
-    /// `None` = 库里已无此任务，不清盘。
     files: Option<DeleteFiles>,
-    publication: Option<Arc<OwnedMutexGuard<()>>>,
-    #[cfg(feature = "bt")]
+    window: DeleteWindow,
     db: Db,
     #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
@@ -1833,298 +1977,272 @@ struct DeleteCleanup {
     file_permits: Arc<Semaphore>,
 }
 
-/// 按停写后读取的清理计划移除文件。
+impl BatchDeleteClaims {
+    async fn shared(
+        &self,
+        dir: &str,
+        path: &Path,
+        id: &String,
+        partial: bool,
+    ) -> std::io::Result<bool> {
+        let name = path
+            .strip_prefix(dir)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let other = |key: &str| {
+            self.owners
+                .get(dir)
+                .and_then(|names| names.get(key))
+                .is_some_and(|ids| ids.iter().any(|owner| owner != id))
+        };
+        if other(name) || (partial && other(cleanup_base_name(name))) {
+            return Ok(true);
+        }
+        if self.aliases.overlaps(path, Some(id)).await?
+            || (partial
+                && self
+                    .aliases
+                    .overlaps(&Path::new(dir).join(cleanup_base_name(name)), Some(id))
+                    .await?)
+        {
+            return Ok(true);
+        }
+        self.reused.check(path, std::slice::from_ref(id)).await
+    }
+}
+
 async fn run_delete_cleanup(
     job: DeleteCleanup,
-) -> Result<Option<DeferredDeleteOutputs>, downloader::DownloadError> {
+) -> Result<DeferredOutputs, downloader::DownloadError> {
+    let window = job.window.clone();
+    window.until(clean_stopped_files(job)).await?
+}
+
+async fn clean_stopped_files(
+    job: DeleteCleanup,
+) -> Result<DeferredOutputs, downloader::DownloadError> {
     let DeleteCleanup {
+        operation,
         claims,
         task_id,
         files,
-        publication,
-        #[cfg(feature = "bt")]
+        window,
         db,
+        file_permits,
         #[cfg(feature = "bt")]
         bt_session,
         #[cfg(feature = "bt")]
         app_data_dir,
-        file_permits,
     } = job;
-    let Some(mut files) = files else {
-        return Ok(None);
+    let mut deferred = HashMap::new();
+    let Some(files) = files else {
+        return Ok(deferred);
     };
-    let deferred = if let (Some(claims), BatchDeleteMode::Files) = (&claims, files.mode) {
-        tokio::time::timeout(
-            DELETE_FILE_CLEANUP_TIMEOUT,
-            defer_shared_outputs(&mut files, claims, std::slice::from_ref(&task_id)),
-        )
-        .await
-        .map_err(|error| {
-            downloader::DownloadError::Other(format!(
-                "checking shared outputs for deleted task {task_id}: {error}"
-            ))
-        })??
-    } else {
-        Vec::new()
-    };
-    #[cfg(feature = "bt")]
-    let (flat_deletion, files) = {
-        let mut files = files;
-        let flat_deletion = std::mem::replace(&mut files.flat_deletion, Ok(None))?;
-        files.cleanup_bt_stage &= flat_deletion.is_none();
-        (flat_deletion, files)
-    };
-    #[cfg(feature = "bt")]
-    if files.is_bt {
-        remove_from_bt_session(&task_id, bt_session.as_deref(), &app_data_dir, false).await?;
-    }
-    if files.mode == BatchDeleteMode::Records {
-        return Ok(None);
-    }
-    let deferred = (!deferred.is_empty()).then(|| DeferredDeleteOutputs {
-        save_dir: files.save_dir.clone(),
-        names: deferred,
-    });
-    let id = task_id.clone();
-    run_batch_file_cleanup(
-        &task_id,
-        publication,
-        file_permits,
-        move |deadline| async move {
-            #[cfg(feature = "bt")]
-            if let Some((paths, disposition)) = flat_deletion {
-                paths
-                    .cleanup_for_deletion(&db, &id, &files.save_dir, disposition)
-                    .await?;
-            }
-            remove_deleted_task_files(&id, &files, Some(deadline)).await
-        },
-    )
-    .await?;
-    Ok(deferred)
-}
-
-async fn run_batch_file_cleanup<F>(
-    task_id: &str,
-    publication: Option<Arc<OwnedMutexGuard<()>>>,
-    file_permits: Arc<Semaphore>,
-    cleanup: impl FnOnce(tokio::time::Instant) -> F,
-) -> Result<(), downloader::DownloadError>
-where
-    F: Future<Output = Result<(), downloader::DownloadError>> + Send + 'static,
-{
-    // A slow unlink keeps its permit after timing out. Other tasks must not
-    // wait forever for permits taken by those detached workers.
-    let permit = tokio::time::timeout(DELETE_FILE_CLEANUP_TIMEOUT, file_permits.acquire_owned())
-        .await
-        .map_err(|error| {
-            downloader::DownloadError::Other(format!(
-                "waiting for file cleanup slot for deleted task {task_id}: {error}"
-            ))
-        })?
-        .map_err(|error| {
-            downloader::DownloadError::Other(format!("file cleanup semaphore closed: {error}"))
-        })?;
-    let deadline = tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT;
-    let cleanup = cleanup(deadline);
-    await_batch_file_cleanup(task_id, publication, deadline, async move {
-        let _permit = permit;
-        cleanup.await
-    })
-    .await
-}
-
-fn cleanup_relative_name<'a>(dir: &Path, path: &'a Path) -> std::io::Result<&'a str> {
-    path.strip_prefix(dir)
-        .ok()
-        .and_then(Path::to_str)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "cleanup path {} is not a UTF-8 name relative to {}",
-                    path.display(),
-                    dir.display()
-                ),
-            )
-        })
-}
-
-/// Keep shared paths out of workers that run before the record transaction commits.
-async fn defer_shared_outputs(
-    files: &mut DeleteFiles,
-    claims: &BatchDeleteClaims,
-    own_id: &[String],
-) -> std::io::Result<Vec<(String, DeferredDeleteFile)>> {
-    let owners = claims.owners.get(&files.save_dir);
-    let other_claim = |name: &str| {
-        owners
-            .and_then(|names| names.get(name))
-            .is_some_and(|ids| ids.iter().any(|id| !own_id.contains(id)))
-    };
-    let dir = Path::new(&files.save_dir);
-    let mut deferred = Vec::new();
-    #[cfg(feature = "bt")]
-    if let Ok(Some((_, bt_downloader::FlatDeletionDisposition::Files(names)))) =
-        &mut files.flat_deletion
-    {
-        for name in std::mem::take(names) {
-            if !other_claim(&name)
-                && !content_reuse::linked_path_in(&claims.reused, &dir.join(&name), own_id).await
-            {
-                names.insert(name);
-            }
-        }
-    }
-    if files.owns_final
-        && (other_claim(&files.file_name)
-            || content_reuse::linked_path_in(&claims.reused, &dir.join(&files.file_name), own_id)
-                .await)
-    {
-        files.owns_final = false;
-        deferred.push((
-            files.file_name.clone(),
-            DeferredDeleteFile {
-                allow_directory: files.is_bt,
-                ..Default::default()
-            },
+    if files.pending_clear {
+        return Err(downloader::DownloadError::Other(
+            "output cleanup is unresolved".into(),
         ));
     }
-    if files.owns_partial {
-        let path = download_temp_path(&files.save_dir, &files.file_name);
-        let name = cleanup_relative_name(dir, &path)?;
-        if other_claim(&files.file_name)
-            || other_claim(name)
-            || content_reuse::linked_path_in(&claims.reused, &path, own_id).await
+    #[cfg(feature = "bt")]
+    if files.is_bt {
+        remove_from_bt_session(&task_id, bt_session.as_deref(), &app_data_dir).await?;
+    }
+    #[cfg(feature = "bt")]
+    let mut flat = files.flat_deletion?;
+    if files.mode == BatchDeleteMode::Records {
+        return Ok(deferred);
+    }
+    let dir = Path::new(&files.save_dir);
+    let mut candidates = files.artifacts;
+    let [audio_partial, audio] = files.audio_paths;
+    candidates.extend(audio);
+    let mut partials = Vec::new();
+    let mut intent = None;
+    if files.is_bt {
+        #[cfg(feature = "bt")]
+        if let Some((_, bt_downloader::FlatDeletionDisposition::Files(names))) = &mut flat {
+            for name in std::mem::take(names) {
+                if !claims
+                    .shared(&files.save_dir, &dir.join(&name), &task_id, false)
+                    .await?
+                {
+                    names.insert(name);
+                }
+            }
+        } else if flat.is_none() && files.cleanup_bt_stage {
+            let published = files.owns_final.then_some(files.file_name.as_str());
+            candidates.extend(
+                bt_downloader::deletion_members(
+                    &db,
+                    &task_id,
+                    &files.save_dir,
+                    published,
+                    &app_data_dir,
+                )
+                .await?,
+            );
+        }
+        #[cfg(not(feature = "bt"))]
+        return Err(downloader::DownloadError::Other(
+            "BT cleanup requires BT support".into(),
+        ));
+    } else {
+        if files.owns_final {
+            candidates.push(dir.join(&files.file_name));
+        }
+        if let Some(path) = audio_partial {
+            partials.push((db.stage_path(&task_id, path)?, None));
+        }
+        if files.owns_partial {
+            let path = db.stage_path(
+                &task_id,
+                download_temp_path(&files.save_dir, &files.file_name),
+            )?;
+            if partial_owned_for_cleanup(files.checksum_claim.as_ref(), &path).await? {
+                if let Some((seal, version)) =
+                    hls_downloader::recording_intent_for_cleanup(&db, &task_id, &path).await?
+                {
+                    partials.push((seal.clone(), None));
+                    intent = Some((seal, version));
+                }
+                partials.push((path, files.checksum_claim));
+            }
+        }
+    }
+
+    let mut immediate = Vec::new();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let outputs = candidates.into_iter().map(|path| (path, false, None));
+    let partials = partials
+        .into_iter()
+        .map(|(path, claim)| (path, true, claim));
+    for (path, partial, checksum_claim) in partials.chain(outputs) {
+        let Some(target) =
+            DeleteTarget::capture_bound(path, &window, checksum_claim.as_ref()).await?
+        else {
+            continue;
+        };
+        let shared = !(partial && db.staging().is_some())
+            && claims
+                .shared(&files.save_dir, target.path(), &task_id, partial)
+                .await?;
+        if shared && files.mode != BatchDeleteMode::Files {
+            continue;
+        }
+        if let Some((seal, version)) = &intent
+            && target.path() == seal
+            && !target.matches(version)
         {
-            deferred.push((
-                name.to_owned(),
-                DeferredDeleteFile {
-                    partial: true,
-                    checksum_claim: files.checksum_claim.take(),
-                    ..Default::default()
-                },
-            ));
-            files.owns_partial = false;
+            return Err(downloader::DownloadError::UnverifiedSource);
         }
-    }
-    if let Some(path) = &files.audio_paths[0] {
-        let name = cleanup_relative_name(dir, path)?;
-        if other_claim(name)
-            || other_claim(cleanup_base_name(name))
-            || content_reuse::linked_path_in(&claims.reused, path, own_id).await
+        if shared {
+            let name = target
+                .path()
+                .strip_prefix(dir)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or(downloader::DownloadError::UnverifiedSource)?
+                .to_owned();
+            merge_deferred(
+                &mut deferred,
+                [(
+                    (files.save_dir.clone(), name),
+                    Some(DeferredDeleteFile {
+                        target,
+                        partial,
+                        checksum_claim,
+                    }),
+                )],
+            );
+        } else if immediate
+            .last()
+            .is_none_or(|entry: &DeleteTarget| entry.path() != target.path())
         {
-            deferred.push((
-                name.to_owned(),
-                DeferredDeleteFile {
-                    partial: true,
-                    ..Default::default()
-                },
-            ));
-            files.audio_paths[0] = None;
+            immediate.push(target);
         }
     }
-    if let Some(path) = &files.audio_paths[1] {
-        let name = cleanup_relative_name(dir, path)?;
-        if other_claim(name) || content_reuse::linked_path_in(&claims.reused, path, own_id).await {
-            deferred.push((name.to_owned(), DeferredDeleteFile::default()));
-            files.audio_paths[1] = None;
-        }
+    // A rejected request must not leave a deletion fence on a task whose
+    // files we never controlled. Repeat the check at the actual unlink.
+    for target in immediate
+        .iter()
+        .chain(deferred.values().flatten().map(|file| &file.target))
+    {
+        window.check()?;
+        let path = target.path();
+        db.cleanup_owner(path)
+            .await?
+            .check_replacement(path, path)?;
     }
-    let mut index = 0;
-    while let Some(path) = files.artifacts.get(index) {
-        let name = cleanup_relative_name(dir, path)?;
-        if other_claim(name) || content_reuse::linked_path_in(&claims.reused, path, own_id).await {
-            deferred.push((name.to_owned(), DeferredDeleteFile::default()));
-            files.artifacts.swap_remove(index);
-        } else {
-            index += 1;
-        }
+    let operation = operation.to_string();
+    if !immediate.is_empty() {
+        let mode = match files.mode {
+            BatchDeleteMode::Files => "files",
+            BatchDeleteMode::KeepOutputs => "keep_outputs",
+            BatchDeleteMode::Unfinished => "unfinished",
+            BatchDeleteMode::Records => return Err(downloader::DownloadError::UnverifiedSource),
+        };
+        db.prepare_removal(
+            &operation,
+            &task_id,
+            mode,
+            (&files.save_dir, &files.file_name),
+            &immediate,
+            shared_evidence(&deferred),
+        )
+        .await?;
+    }
+    let slot = Arc::new(
+        file_permits
+            .acquire_owned()
+            .await
+            .map_err(std::io::Error::other)?,
+    );
+    #[cfg(feature = "bt")]
+    if let Some((paths, disposition)) = flat {
+        paths
+            .cleanup_for_deletion(
+                &db,
+                &task_id,
+                &files.save_dir,
+                disposition,
+                window.clone(),
+                slot.clone(),
+            )
+            .await?;
+    }
+    if immediate.is_empty() {
+        return Ok(deferred);
+    }
+    let residuals = cleanup_permit::Residuals::load(&db).await?;
+    for (ordinal, target) in immediate.into_iter().enumerate() {
+        window.check()?;
+        let lease = crate::temp_file_guard::TempFileGuard::acquire(target.path(), "delete").await?;
+        window.check()?;
+        db.advance_removal(&operation, &task_id, ordinal, false)
+            .await?;
+        target
+            .remove_planned(
+                &db,
+                &window,
+                Some(slot.clone()),
+                &residuals,
+                &operation,
+                (Some(lease), files.is_bt.then_some(dir)),
+            )
+            .await?;
+        db.advance_removal(&operation, &task_id, ordinal, true)
+            .await?;
     }
     Ok(deferred)
-}
-
-async fn unlink_batch_output(
-    path: &Path,
-    allow_directory: bool,
-    deadline: tokio::time::Instant,
-) -> Result<(), downloader::DownloadError> {
-    let is_directory = allow_directory
-        && tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|meta| meta.is_dir());
-    if tokio::time::Instant::now() >= deadline {
-        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-    }
-    let result = if is_directory {
-        tokio::fs::remove_dir_all(path).await
-    } else {
-        tokio::fs::remove_file(path).await
-    };
-    match result {
-        Err(error) if !path_is_absent(&error) => Err(error.into()),
-        _ => Ok(()),
-    }
-}
-
-async fn await_batch_file_cleanup(
-    task_id: &str,
-    publication: Option<Arc<OwnedMutexGuard<()>>>,
-    deadline: tokio::time::Instant,
-    cleanup: impl Future<Output = Result<(), downloader::DownloadError>> + Send + 'static,
-) -> Result<(), downloader::DownloadError> {
-    // Dropping a Tokio filesystem future does not stop its blocking syscall.
-    // Detach the cleanup on timeout so any running unlink retains the guard
-    // (and its concurrency permit) without blocking the actor.
-    let worker = tokio::spawn(async move {
-        let _publication = publication;
-        cleanup.await
-    });
-    match tokio::time::timeout_at(deadline, worker).await {
-        Ok(result) => result.map_err(|error| {
-            downloader::DownloadError::Other(format!(
-                "file cleanup worker for deleted task {task_id}: {error}"
-            ))
-        })?,
-        Err(elapsed) => Err(downloader::DownloadError::Other(format!(
-            "removing files of deleted task {task_id}: {elapsed}"
-        ))),
-    }
-}
-
-async fn protect_reused_outputs(db: &Db, files: &mut DeleteFiles, exclude: &[String]) {
-    if files.mode != BatchDeleteMode::Files {
-        return;
-    }
-    let primary = Path::new(&files.save_dir).join(&files.file_name);
-    if files.owns_final && content_reuse::is_linked_path(db, &primary, exclude).await {
-        files.owns_final = false;
-    }
-    let mut index = 0;
-    while let Some(path) = files.artifacts.get(index) {
-        if content_reuse::is_linked_path(db, path, exclude).await {
-            files.artifacts.swap_remove(index);
-        } else {
-            index += 1;
-        }
-    }
-    for path in &mut files.audio_paths {
-        if let Some(output) = path.as_ref()
-            && content_reuse::is_linked_path(db, output, exclude).await
-        {
-            *path = None;
-        }
-    }
 }
 
 #[cfg(feature = "bt")]
-/// 把 BT 任务移出 librqbit 会话（会话持久化与可选的文件一并清理）。句柄尚未落位
-/// （磁力解析中 / 重新做种校验中）时登记待删，由落位方清理；无会话时直接删 parts 边车。
 async fn remove_from_bt_session(
     task_id: &str,
     bt_session: Option<&SharedBtSession>,
     app_data_dir: &str,
-    delete_files: bool,
 ) -> Result<(), downloader::DownloadError> {
     let Some(bt) = bt_session else {
         crate::bt_partfile::remove_sidecar(&crate::bt_partfile::sidecar_path(
@@ -2133,13 +2251,11 @@ async fn remove_from_bt_session(
         ));
         return Ok(());
     };
-    if !bt.delete_task(task_id, delete_files).await? {
-        bt.register_pending_delete(task_id, delete_files).await;
-        // 二次检查（同单任务删除路径）：miss 与 pending 写入之间句柄可能落位，
-        // 消费自己的 pending 走正常删除，防幽灵做种条目。
+    if !bt.detach_task(task_id).await? {
+        bt.register_pending_delete(task_id).await;
         if bt.cached_handle(task_id).await.is_some()
-            && let Some(pending_delete_files) = bt.take_pending_delete(task_id).await
-            && !bt.delete_task(task_id, pending_delete_files).await?
+            && bt.take_pending_delete(task_id).await
+            && !bt.detach_task(task_id).await?
         {
             tracing::debug!("late BT handle already removed");
         }
@@ -2147,27 +2263,11 @@ async fn remove_from_bt_session(
     Ok(())
 }
 
-/// 这次删除碰到的路径不可能指向已有文件：缺失，或名字本身非法 / 组件超长
-/// （`InvalidFilename`）。失败任务从未写出文件，但 `remove_file` 对这类路径
-/// 不返回 `NotFound`；当成清理失败会留下任务记录。权限、占用、目录冲突仍是
-/// 真实清理失败。
 fn path_is_absent(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
     )
-}
-
-/// 记录首个「路径并非不存在」的清理错误（其余只记日志），清理继续进行。
-fn keep_first_cleanup_error(first: &mut Option<std::io::Error>, result: std::io::Result<()>) {
-    if let Err(error) = result
-        && !path_is_absent(&error)
-    {
-        crate::logger::report_warning("download-manager", "remove task files", &error);
-        if first.is_none() {
-            *first = Some(error);
-        }
-    }
 }
 
 async fn recover_offline_audio(db: &Db, id: &str) -> Result<(), downloader::DownloadError> {
@@ -2180,103 +2280,25 @@ async fn recover_offline_audio(db: &Db, id: &str) -> Result<(), downloader::Down
     }
     let (path, expected): (PathBuf, PersistentFileVersion) =
         serde_json::from_str(&intent).map_err(|_| DownloadError::UnverifiedSource)?;
-    match crate::temp_file_guard::TempFileGuard::acquire(&path, id).await {
-        Ok(_lease) => match tokio::fs::symlink_metadata(&path).await {
-            Ok(meta) if meta.is_file() => {
-                if PersistentFileVersion::capture(&path).await?.as_ref() != Some(&expected) {
+    let caller = Arc::new(());
+    let window = DeleteWindow::new(
+        tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT,
+        &caller,
+        db.try_lock_reuse_publication()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))?,
+    );
+    window
+        .until(async {
+            if let Some(target) = DeleteTarget::capture(path, &window).await? {
+                if !target.matches(&expected) {
                     return Err(DownloadError::UnverifiedSource);
                 }
-                tokio::fs::remove_file(&path).await?;
+                target.remove(db, &window, None, None, None).await?;
             }
-            Ok(_) => return Err(DownloadError::UnverifiedSource),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        },
-        Err(DownloadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    db.finish_offline_audio_cleanup(id, &intent).await?;
-    Ok(())
-}
-
-/// 删除一个被删任务的磁盘文件：BT 的最终产物与 staging 目录；其余协议的临时文件、
-/// 独立音轨与最终产物；以及登记的衍生产物。
-async fn remove_deleted_task_files(
-    task_id: &str,
-    files: &DeleteFiles,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<(), downloader::DownloadError> {
-    let check_deadline = || {
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return Err(downloader::DownloadError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "file cleanup deadline elapsed",
-            )));
-        }
-        Ok(())
-    };
-    let mut first_error = None;
-    if !files.is_bt {
-        check_deadline()?;
-        downloader::clean_http_restart_for_task(Path::new(&files.save_dir), task_id).await;
-    }
-    let path = PathBuf::from(&files.save_dir).join(&files.file_name);
-    let removes_final = files.owns_final && is_safe_file_name(&files.file_name);
-    if files.is_bt {
-        // 跨会话（重启后句柄不在会话里）时 librqbit 删不到最终产物，这里按路径兜底。
-        if removes_final {
-            let is_dir = tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|meta| meta.is_dir());
-            check_deadline()?;
-            let result = if is_dir {
-                tokio::fs::remove_dir_all(&path).await
-            } else {
-                tokio::fs::remove_file(&path).await
-            };
-            keep_first_cleanup_error(&mut first_error, result);
-        }
-        #[cfg(feature = "bt")]
-        if files.cleanup_bt_stage {
-            let stage_dir = bt_downloader::bt_stage_dir(&files.save_dir, task_id);
-            check_deadline()?;
-            keep_first_cleanup_error(
-                &mut first_error,
-                tokio::fs::remove_dir_all(&stage_dir).await,
-            );
-        }
-    } else {
-        if files.owns_partial && is_safe_file_name(&files.file_name) {
-            let temp_path = download_temp_path(&files.save_dir, &files.file_name);
-            // A live checksum claim overrides any persisted checkpoint: the object at
-            // a retained name may have been replaced since this download stopped.
-            let owned =
-                partial_owned_for_cleanup(files.checksum_claim.as_ref(), &temp_path).await?;
-            if owned {
-                check_deadline()?;
-                keep_first_cleanup_error(
-                    &mut first_error,
-                    tokio::fs::remove_file(&temp_path).await,
-                );
-            }
-        }
-        if removes_final {
-            check_deadline()?;
-            keep_first_cleanup_error(&mut first_error, tokio::fs::remove_file(&path).await);
-        }
-        for audio in files.audio_paths.iter().flatten() {
-            check_deadline()?;
-            keep_first_cleanup_error(&mut first_error, tokio::fs::remove_file(audio).await);
-        }
-    }
-    for artifact in &files.artifacts {
-        check_deadline()?;
-        keep_first_cleanup_error(&mut first_error, tokio::fs::remove_file(artifact).await);
-    }
-    match first_error {
-        Some(error) => Err(error.into()),
-        None => Ok(()),
-    }
+            db.finish_offline_audio_cleanup(id, &intent).await?;
+            Ok(())
+        })
+        .await?
 }
 
 async fn partial_owned_for_cleanup(
@@ -2322,7 +2344,7 @@ fn dedup_filename_sync(
     let rules = downloader::DedupRules {
         reserved: Some(reserved),
         avoid: None,
-        allow_overwrite: overwrite.permits(name),
+        allow_overwrite: overwrite.candidate(dir, name),
         companion_mp4,
         companion_audio,
     };
@@ -2335,51 +2357,18 @@ fn dedup_filename_sync(
     }
 }
 
-/// 预订随下载 future（或还在执行的占名探测）释放，不按数据库路径猜测。
-struct ReservedTempPath {
-    set: Arc<Mutex<HashSet<PathBuf>>>,
-    path: PathBuf,
-}
-
-impl ReservedTempPath {
-    fn try_new(set: &Arc<Mutex<HashSet<PathBuf>>>, path: PathBuf) -> Option<Self> {
-        if !lock_reserved(set).insert(path.clone()) {
-            return None;
-        }
-        Some(Self {
-            set: Arc::clone(set),
-            path,
-        })
-    }
-}
-
-impl Drop for ReservedTempPath {
-    fn drop(&mut self) {
-        lock_reserved(&self.set).remove(&self.path);
-    }
-}
-
-/// 选出不冲突的名字并在 `reserved` 里预订其 `.fdownloading` 路径（同步，须在阻塞
-/// 线程上调用）。
-///
-/// **锁内无任何文件 I/O**，只做 `HashSet::insert` / `remove`：
-///   1. 锁外用 [`downloader::DedupCursor`] 按编号升序探测磁盘，取下一个磁盘空闲候选；
-///   2. 锁内 `insert`——已被兄弟任务抢先预订（`insert` 返回 false）就在同一游标上
-///      继续取下一个候选，不从头重探，因此任意并发度下都线性收敛；
-///   3. 预订公开后锁外复核磁盘：兄弟任务在「探测 → 预订」窗口内完成并释放预订
-///      时其最终文件已在磁盘上，复核命中则撤销预订、继续取下一个候选。
-///
-/// 编号耗尽或磁盘探测出错时用 UUID 后缀名（不可能与任何条目冲突）兜底。
+/// 在阻塞池中逐候选预订整组名称。锁外探测、锁内一次占用，再复核磁盘，
+/// 避免另一任务刚完成并交还票据。身份或磁盘探测失败不能用换名绕过。
 fn reserve_deduped_name_blocking(
-    reserved: &Arc<Mutex<HashSet<PathBuf>>>,
+    reserved: &Arc<Reservations>,
     dir: &std::path::Path,
     name: &str,
     overwrite: &crate::file_exists::OverwritePolicy,
     companion_mp4: bool,
     companion_audio: bool,
-) -> (String, ReservedTempPath) {
+) -> std::io::Result<(String, ReservedTempPath)> {
     let temp_of = |chosen: &str| dir.join(format!("{chosen}{}", downloader::TEMP_EXT));
-    let allow_overwrite = overwrite.permits(name);
+    let allow_overwrite = overwrite.candidate(dir, name);
     let rules = downloader::DedupRules {
         reserved: None,
         avoid: None,
@@ -2389,40 +2378,24 @@ fn reserve_deduped_name_blocking(
     };
     let mut cursor = downloader::DedupCursor::new(dir, name, rules);
     loop {
-        let chosen = match cursor.next_free() {
-            Ok(Some(chosen)) => chosen,
-            Ok(None) => break,
-            Err(error) => {
-                crate::logger::report_warning(
-                    "download-manager",
-                    "probe filename collisions",
-                    &error,
-                );
-                break;
-            }
-        };
-        let Some(reservation) = ReservedTempPath::try_new(reserved, temp_of(&chosen)) else {
-            continue;
-        };
-        let overwrite_final = allow_overwrite && chosen == name;
-        match downloader::name_free_on_disk(dir, &chosen, &rules, overwrite_final) {
-            Ok(true) => return (chosen, reservation),
-            Ok(false) => {}
-            Err(error) => {
-                // 刚刚探测成功过，复核失败属瞬时故障：保守地改选 UUID 名。
-                crate::logger::report_warning(
-                    "download-manager",
-                    "recheck reserved filename",
-                    &error,
-                );
-                break;
-            }
+        let next = cursor.next_free()?;
+        let last = next.is_none();
+        let chosen = next.unwrap_or_else(|| downloader::uuid_suffixed_name(name));
+        if let Some(reservation) = ReservedTempPath::claim_blocking(
+            reserved,
+            temp_of(&chosen),
+            companion_mp4,
+            companion_audio,
+        )? && downloader::name_free_on_disk(
+            dir,
+            &chosen,
+            &rules,
+            allow_overwrite && chosen == name,
+        )? {
+            return Ok((chosen, reservation));
         }
-    }
-    loop {
-        let unique = downloader::uuid_suffixed_name(name);
-        if let Some(reservation) = ReservedTempPath::try_new(reserved, temp_of(&unique)) {
-            return (unique, reservation);
+        if last {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
         }
     }
 }
@@ -2430,13 +2403,13 @@ fn reserve_deduped_name_blocking(
 /// [`reserve_deduped_name_blocking`] 的 async 包装：放进阻塞池执行，磁盘探测
 /// 不占 async 工作线程，也不在持锁状态下做任何 I/O。
 async fn reserve_deduped_name(
-    reserved: &Arc<Mutex<HashSet<std::path::PathBuf>>>,
+    reserved: &Arc<Reservations>,
     dir: &std::path::Path,
     name: &str,
     overwrite: &crate::file_exists::OverwritePolicy,
     companion_mp4: bool,
     companion_audio: bool,
-) -> Result<(String, ReservedTempPath), tokio::task::JoinError> {
+) -> std::io::Result<(String, ReservedTempPath)> {
     let reserved = Arc::clone(reserved);
     let dir = dir.to_path_buf();
     let name = name.to_string();
@@ -2452,20 +2425,7 @@ async fn reserve_deduped_name(
         )
     })
     .await
-}
-
-/// 取出文件名预订集合的快照（只读判定与选名探测用；锁内仅克隆）。
-fn reserved_snapshot(set: &Mutex<HashSet<std::path::PathBuf>>) -> HashSet<std::path::PathBuf> {
-    lock_reserved(set).clone()
-}
-
-/// 取出文件名预订集合的互斥锁；锁中毒时恢复内层数据继续（集合仅存
-/// 路径，无跨条目不变式，中毒后继续使用是安全的）。
-fn lock_reserved(
-    set: &Mutex<HashSet<std::path::PathBuf>>,
-) -> std::sync::MutexGuard<'_, HashSet<std::path::PathBuf>> {
-    set.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .map_err(std::io::Error::other)?
 }
 
 /// HLS 分类误判恢复：`hls_downloader::run_hls_download` 返回
@@ -2479,8 +2439,8 @@ fn lock_reserved(
 /// Reserve the actual HTTP path before releasing the abandoned HLS reservation.
 async fn reserve_non_hls_file_name(
     params: &mut DownloadParams,
-    reserved: &Arc<Mutex<HashSet<PathBuf>>>,
-) -> Result<ReservedTempPath, tokio::task::JoinError> {
+    reserved: &Arc<Reservations>,
+) -> std::io::Result<ReservedTempPath> {
     let restored =
         naming::extract_from_url(&params.url).unwrap_or_else(|| "download.m3u8".to_string());
     let (deduped, temp) = reserve_deduped_name(
@@ -2492,6 +2452,7 @@ async fn reserve_non_hls_file_name(
         false,
     )
     .await?;
+    ReservedTempPath::check_moves(&params.db, temp.partials()).await?;
     log_info!(
         "[download] task {} not an HLS playlist, falling back to plain HTTP download as {}",
         params.task_id,
@@ -2501,7 +2462,7 @@ async fn reserve_non_hls_file_name(
     Ok(temp)
 }
 
-async fn existing_temp_conflict(temp_path: &Path, reserved: &Mutex<HashSet<PathBuf>>) -> bool {
+async fn existing_temp_conflict(temp_path: &Path, reserved: &Reservations) -> bool {
     let on_disk = match tokio::fs::try_exists(temp_path).await {
         Ok(found) => found,
         Err(error) => {
@@ -2509,7 +2470,7 @@ async fn existing_temp_conflict(temp_path: &Path, reserved: &Mutex<HashSet<PathB
             true
         }
     };
-    on_disk || lock_reserved(reserved).contains(temp_path)
+    on_disk || reserved.contains(temp_path).await
 }
 
 /// [`finalize_start_file_name`] 的结果：调用方据此决定是否继续启动下载器。
@@ -2517,15 +2478,10 @@ enum StartPrelude {
     /// The task was cancelled before claiming a download path.
     Cancelled,
     /// 文件名持久化失败：不启动下载器，也不发布完成态。
-    Failed {
-        error: downloader::DownloadError,
-    },
+    Failed { error: downloader::DownloadError },
     /// 继续启动下载器；`Some` 持有 `.fdownloading` 路径的预订。
     Proceed(Option<ReservedTempPath>),
     /// Adopt a same-name final file without downloading the body or taking ownership.
-    SkipExisting {
-        size: i64,
-    },
     AdoptedExisting(content_reuse::ReusedOutput),
     /// 需要询问用户：未预订任何临时路径，调用方让出并发槽后等待答复。
     AwaitDecision(crate::selection::FileConflict),
@@ -2629,6 +2585,7 @@ async fn probe_start_meta(
     }
     if !prelude_shares_downloader_probe(params) {
         return tokio::select! {
+            biased;
             _ = params.cancel_token.cancelled() => crate::meta_prober::ProbedMeta::default(),
             r = crate::meta_prober::probe_task_meta(
                 &params.url,
@@ -2659,6 +2616,7 @@ async fn probe_start_meta(
         }
     } else {
         tokio::select! {
+            biased;
             _ = params.cancel_token.cancelled() => return crate::meta_prober::ProbedMeta::default(),
             r = downloader::resolve_file_info_held(
                 &params.client,
@@ -2679,7 +2637,13 @@ async fn probe_start_meta(
                 if let Some(identity) = active_identity {
                     identity.publish_spec(adapted_spec, None);
                 }
-                downloader::persist_adapted_spec(&params.db, &params.task_id, adapted_spec).await;
+                downloader::persist_adapted_spec(
+                    &params.db,
+                    &params.task_id,
+                    &params.spec,
+                    adapted_spec,
+                )
+                .await;
             }
             let meta = crate::meta_prober::ProbedMeta::from_file_info(&info);
             params.preprobed = Some(Ok(downloader::PreprobedInfo {
@@ -2719,7 +2683,7 @@ async fn probe_start_meta(
 ///      一致，否则不同前缀名会在下载器内塌缩为同一路径，绕过 dedup
 ///      导致两个任务静默覆盖同一文件）
 ///   4. `skip_if_exists` 命中且磁盘上已有同名最终文件 → 直接返回
-///      `SkipExisting`，不进入 dedup（调用方据此把任务标记为已完成）
+///      `AdoptedExisting`，采用事务已提交，调用方只发布进度
 ///   5. 临界区（锁内无 `.await`）：dedup → 预订 insert。共享互斥锁把各
 ///      任务序幕与删除路径的释放串行化，等价于旧 actor 同步段的原子性；
 ///      每任务 dedup 恰好一次，预订集合此刻只含兄弟任务，无自我冲突
@@ -2730,7 +2694,7 @@ async fn probe_start_meta(
 /// claim captures the partial's identity). An unknown name has no reservation.
 async fn finalize_start_file_name(
     params: &mut DownloadParams,
-    reserved: &Arc<Mutex<HashSet<std::path::PathBuf>>>,
+    reserved: &Arc<Reservations>,
     ctx: PreludeCtx,
     reuse: (bool, &mut bool),
     active_identity: Option<&ActiveRequestIdentity>,
@@ -2823,17 +2787,17 @@ async fn finalize_start_file_name(
     if is_hls {
         let (ts_name, provisional) = if params.file_name.is_empty() {
             match hls_root.prepare_name(params).await {
-                Some(name) => (hls_downloader::force_ts_extension(name), false),
+                Some(name) => (crate::media::force_ts_extension(name), false),
                 None => {
                     // 失败仍由 HLS 下载器执行原有的报错 / HTTP 回退流程。重试可重新定名。
                     let name = naming::name_from_url(&params.url)
                         .map(|resolved| resolved.name)
                         .unwrap_or_else(|| "download.ts".to_string());
-                    (hls_downloader::force_ts_extension(&name), true)
+                    (crate::media::force_ts_extension(&name), true)
                 }
             }
         } else {
-            (hls_downloader::force_ts_extension(&params.file_name), false)
+            (crate::media::force_ts_extension(&params.file_name), false)
         };
         if ts_name != params.file_name {
             params.file_name = ts_name;
@@ -2853,7 +2817,7 @@ async fn finalize_start_file_name(
     // 的 manifest 名（`manifest.mpd`）同样要把 .mpd 换成 .mp4，否则成品是
     // .mpd 后缀的 MP4。其余扩展名的非空名原样使用。必须在 dedup/预订之前完成。
     let is_dash =
-        ctx.protocol == DownloadProtocol::Dash && dash_downloader::is_dash_url(&params.url);
+        ctx.protocol == DownloadProtocol::Dash && crate::source_kind::is_dash_url(&params.url);
     if is_dash {
         let is_mpd = params.file_name.to_ascii_lowercase().ends_with(".mpd");
         if params.file_name.is_empty() || is_mpd {
@@ -2944,9 +2908,9 @@ async fn finalize_start_file_name(
         };
         use crate::file_exists::{AskSupport, ExistsDecision};
         let requires_checksum = !fresh_download && !params.checksum.is_empty();
-        let mut decision = if existing.is_some() || requires_checksum {
-            match params.db.get_exists_decision(&params.task_id).await {
-                Ok(value) => ExistsDecision::from_db(&value),
+        let binding = if existing.is_some() || requires_checksum {
+            match params.db.adoption_binding(&params.task_id).await {
+                Ok(binding) => Some(binding),
                 Err(error) => {
                     return StartPrelude::Failed {
                         error: error.into(),
@@ -2954,8 +2918,13 @@ async fn finalize_start_file_name(
                 }
             }
         } else {
-            ExistsDecision::None
+            None
         };
+        let value = binding.as_ref().map_or("", |b| b.decision());
+        let mut decision = ExistsDecision::from_db(value);
+        if decision == ExistsDecision::Overwrite && value != decision.as_db() {
+            params.overwrite = crate::file_exists::OverwritePolicy::from_record(value);
+        }
         let mut temp_conflict = false;
         if existing.is_some() {
             let temp_path = save_path.join(format!("{}{}", params.file_name, downloader::TEMP_EXT));
@@ -2982,12 +2951,12 @@ async fn finalize_start_file_name(
                         if params.cancel_token.is_cancelled() {
                             return StartPrelude::Cancelled;
                         }
-                        if !temp_conflict {
-                            match content_reuse::adopt_verified_existing(
+                        if !temp_conflict && let Some(binding) = binding.as_ref() {
+                            match content_reuse::adopt_existing(
                                 params,
                                 hashed_file,
                                 checksum,
-                                decision,
+                                binding.clone(),
                                 completion,
                             )
                             .await
@@ -3073,17 +3042,42 @@ async fn finalize_start_file_name(
             }
             match action {
                 crate::file_exists::ExistsAction::Skip => {
-                    return StartPrelude::SkipExisting {
-                        size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+                    let adopted = async {
+                        let file = crate::file_hash::VerifiedFile::pin_stage(&candidate).await?;
+                        let binding = binding
+                            .ok_or_else(|| std::io::Error::other("missing adoption binding"))?;
+                        content_reuse::adopt_existing(
+                            params,
+                            file,
+                            String::new(),
+                            binding,
+                            completion,
+                        )
+                        .await
+                    }
+                    .await;
+                    return match adopted {
+                        Ok(Some(output)) => StartPrelude::AdoptedExisting(output),
+                        Ok(None) if params.cancel_token.is_cancelled() => StartPrelude::Cancelled,
+                        Ok(None) => StartPrelude::Failed {
+                            error: downloader::DownloadError::Other("file adoption refused".into()),
+                        },
+                        Err(error) => StartPrelude::Failed {
+                            error: error.into(),
+                        },
                     };
                 }
-                crate::file_exists::ExistsAction::Overwrite => {
-                    if params.overwrite == crate::file_exists::OverwritePolicy::Never {
-                        params.overwrite =
-                            crate::file_exists::OverwritePolicy::Only(params.file_name.clone());
-                    }
-                }
+                crate::file_exists::ExistsAction::Overwrite => {}
                 crate::file_exists::ExistsAction::Ask { allow_skip } => {
+                    // Answering a conflict restarts the worker. Never surrender a submitted
+                    // form to that path, even if only the first error was received.
+                    if !params.spec.is_get_like() && params.preprobed.is_some() {
+                        return StartPrelude::Failed {
+                            error: downloader::DownloadError::Other(
+                                "output already exists after form submission; a new request is required".into(),
+                            ),
+                        };
+                    }
                     // 来源优先级：hint（扩展 / 插件给的大小）> 本次序幕探测 > 库内已知大小
                     // > 现场补一次探测（仅非 hint 任务：一次性 URL 由 hint 承诺不探测）。
                     let mut incoming_size = if params.hint_file_size > 0 {
@@ -3103,6 +3097,8 @@ async fn finalize_start_file_name(
                     };
                     if incoming_size.is_none()
                         && params.hint_file_size == 0
+                        && params.spec.is_get_like()
+                        && params.preprobed.is_none()
                         && probed_total.is_none()
                     {
                         let probed = tokio::select! {
@@ -3122,7 +3118,7 @@ async fn finalize_start_file_name(
                         }
                     }
                     let rename_preview = {
-                        let snapshot = reserved_snapshot(reserved);
+                        let snapshot = reserved.snapshot();
                         let preview_dir = save_path.clone();
                         let preview_name = params.file_name.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -3145,6 +3141,29 @@ async fn finalize_start_file_name(
                                     )),
                                 };
                             }
+                        }
+                    };
+                    // Bind after the network probe. An unidentifiable target still permits
+                    // a rename or skip, but never authorizes a destructive replacement.
+                    let metadata = match crate::file_exists::OverwriteTarget::capture(&candidate)
+                        .await
+                    {
+                        Ok((target, observed)) => {
+                            if let Err(error) = params.db.stage_overwrite(&params.task_id, &target)
+                            {
+                                return StartPrelude::Failed {
+                                    error: error.into(),
+                                };
+                            }
+                            observed
+                        }
+                        Err(error) => {
+                            crate::logger::report_warning(
+                                "download-manager",
+                                "disable unverified replacement",
+                                &error,
+                            );
+                            metadata
                         }
                     };
                     let existing_modified_unix_ms = metadata
@@ -3189,6 +3208,11 @@ async fn finalize_start_file_name(
             };
         }
     };
+    if let Err(error) = ReservedTempPath::check_moves(&params.db, temp.partials()).await {
+        return StartPrelude::Failed {
+            error: error.into(),
+        };
+    }
     if params.cancel_token.is_cancelled() {
         return StartPrelude::Cancelled;
     }
@@ -3291,7 +3315,7 @@ struct HttpFamilyRun {
     /// `Some` = 从未起跑过：先跑启动序幕（探测/命名/文件已存在决策/dedup 预订）；
     /// `None` = 续传，名字已定，直接交给下载器。
     prelude: Option<PreludeCtx>,
-    reserved_set: Arc<Mutex<HashSet<std::path::PathBuf>>>,
+    reserved_set: Arc<Reservations>,
     checksum_prelude: Option<ChecksumClaim>,
     hls_http_fallback: bool,
     done_tx: mpsc::Sender<TaskDone>,
@@ -3341,45 +3365,7 @@ pub(crate) async fn publish_adopted_progress(
     }
 }
 
-/// 序幕判定跳过：记下逐任务「跳过」决定（任务采纳已有文件而不拥有它），再标记完成。
-async fn complete_skipped_task(params: &DownloadParams, size: i64) {
-    log_info!(
-        "[download] task {} skipped: file already exists ({})",
-        params.task_id,
-        params.file_name
-    );
-    let persisted = async {
-        params
-            .db
-            .set_exists_decision(
-                &params.task_id,
-                crate::file_exists::ExistsDecision::Skip.as_db(),
-            )
-            .await?;
-        params.db.update_task_status(&params.task_id, 3, "").await
-    }
-    .await;
-    match persisted {
-        Ok(()) => publish_adopted_progress(params, size, String::new(), String::new(), false).await,
-        Err(db_error) => {
-            crate::logger::report_error(
-                "download-manager",
-                "persist skip-existing completion status",
-                &db_error,
-            );
-            persist_task_failure(
-                &params.task_id,
-                format!("persist completion status: {db_error}"),
-                &params.db,
-                &params.progress_tx,
-            )
-            .await;
-        }
-    }
-}
-
-/// 起跑前的请求改写：resolver 补丁（失败即任务失败）→ `prepare` 阶段 → 镜像字段回填。
-/// 有启动序幕（尚未定名）时允许改写文件名。
+/// 在启动序幕内应用解析器与插件的请求改写。
 async fn prepare_request(
     params: &mut DownloadParams,
     prelude: Option<PreludeCtx>,
@@ -3490,7 +3476,83 @@ async fn prepare_request(
     Ok(())
 }
 
-async fn run_http_family_task(run: HttpFamilyRun) {
+// No resolver, client, probe or transfer parameters are available to this worker.
+async fn finish_installed(
+    task: &TaskInfo,
+    route: &crate::category_route::LocalRoute<'_>,
+) -> Result<(), downloader::DownloadError> {
+    use crate::intercept::{ActivityNotes, ctx, drive, protocol_kind};
+    let db = route.db;
+    let id = route.task_id;
+    let mut lease = Some(
+        content_reuse::ReusePublication::lock(db)
+            .await
+            .protect_intermediate(std::path::Path::new(&task.save_dir).join(&task.file_name)),
+    );
+    let members = db.delivery_members(id).await?;
+    db.prior_installation(id).await?;
+    let context = ctx::task_ctx_from_row(
+        task,
+        route.interceptor.source_url(),
+        protocol_kind(&task.url, false),
+    );
+    let notes = ActivityNotes::new(db.clone(), route.sink.clone(), id.to_owned());
+    let mut proof = drive::run_finalize(
+        route.interceptor,
+        &notes,
+        route.cancel_token,
+        drive::FinalizeInput {
+            landed: members.primary,
+            task: &context,
+            db,
+            task_id: id,
+            save_dir: task.save_dir.clone().into(),
+            file_name: task.file_name.clone(),
+            total_bytes: task.total_bytes,
+            audio_path: None,
+        },
+        &mut lease,
+    )
+    .await?;
+    if route.interceptor.has_archivers() {
+        db.begin_local_route(id).await?;
+    }
+    crate::category_route::finish_local_route(route, lease, &mut proof.primary).await;
+    db.seal_delivery(id, &proof).await?;
+    db.complete_transfer(id, task.total_bytes).await?;
+    Ok(())
+}
+
+async fn run_http_family_task(run: HttpFamilyRun, receipt: mpsc::OwnedPermit<TaskDone>) {
+    let task_id = run.params.task_id.clone();
+    let generation = run.spawn_gen;
+    let db = run.params.db.clone();
+    let progress = run.params.progress_tx.clone();
+    // Drop the transfer future and its file reservations before releasing a successor.
+    let phase =
+        match std::panic::AssertUnwindSafe(execute_http_family(run, &task_id, &db, &progress))
+            .catch_unwind()
+            .await
+        {
+            Ok(phase) => phase,
+            Err(panic) => {
+                handle_task_panic(&task_id, panic_message(&panic), &db, &progress).await;
+                TaskDonePhase::Finished
+            }
+        };
+    receipt.send(TaskDone {
+        task_id,
+        generation,
+        phase,
+    });
+}
+
+async fn execute_http_family(
+    run: HttpFamilyRun,
+    task_id: &str,
+    panic_db: &Db,
+    panic_progress_tx: &mpsc::Sender<ProgressUpdate>,
+) -> TaskDonePhase {
     let HttpFamilyRun {
         params,
         active_identity,
@@ -3511,15 +3573,12 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         resolver_patch,
         pac_routing,
     } = run;
-    let task_id = params.task_id.clone();
     let use_ed2k = protocol == DownloadProtocol::Ed2k;
-    let panic_db = params.db.clone();
-    let panic_progress_tx = params.progress_tx.clone();
     let mut params = params;
     if params.unattended {
         let delivery = async {
-            recover_offline_audio(&params.db, &task_id).await?;
-            Ok::<_, downloader::DownloadError>(params.db.load_offline_delivery(&task_id).await?)
+            recover_offline_audio(&params.db, task_id).await?;
+            Ok::<_, downloader::DownloadError>(params.db.load_offline_delivery(task_id).await?)
         }
         .await;
         match delivery {
@@ -3527,11 +3586,9 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 params.spec.offline_delivery = (!sources.is_empty()).then(|| Arc::from(sources));
             }
             Err(error) => {
-                persist_task_failure(&task_id, error.to_string(), &panic_db, &panic_progress_tx)
-                    .await;
+                persist_task_failure(task_id, error.to_string(), panic_db, panic_progress_tx).await;
                 finish_worker_reservation(checksum_prelude.as_ref()).await;
-                send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-                return;
+                return TaskDonePhase::Finished;
             }
         }
     }
@@ -3549,10 +3606,9 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         )
         .await
     {
-        persist_task_failure(&task_id, message, &panic_db, &panic_progress_tx).await;
+        persist_task_failure(task_id, message, panic_db, panic_progress_tx).await;
         finish_worker_reservation(checksum_prelude.as_ref()).await;
-        send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-        return;
+        return TaskDonePhase::Finished;
     }
     if html_only {
         if !reqwest::Url::parse(&params.url)
@@ -3560,9 +3616,8 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             || !downloader::filename_looks_like_html(&params.file_name)
         {
             let message = "saving a web page requires an HTTP(S) URL and an HTML file name";
-            persist_task_failure(&task_id, message.into(), &panic_db, &panic_progress_tx).await;
-            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-            return;
+            persist_task_failure(task_id, message.into(), panic_db, panic_progress_tx).await;
+            return TaskDonePhase::Finished;
         }
         // Fetch a fresh, full response. Old sizes and ranges do not describe this page.
         params.hint_file_size = -1;
@@ -3597,7 +3652,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             crate::intercept::InterceptStage::Finalize,
         );
     if allow_reuse {
-        allow_reuse = match params.db.can_search_reuse(&task_id).await {
+        allow_reuse = match params.db.can_search_reuse(task_id).await {
             Ok(eligible) => eligible,
             Err(error) => {
                 tracing::warn!(%error, "could not read file-exists decision for SHA-256 reuse");
@@ -3637,6 +3692,49 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 )
                 .await
             }
+            None if !params.file_name.is_empty() => {
+                // The actor retains checksum partials until their identity is
+                // captured. Never hold its synchronous mutex across DB waits.
+                let held = checksum_prelude.as_ref().and_then(|claim| {
+                    let state = claim.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*state {
+                        ChecksumPartial::Reserved { reservation, .. } => {
+                            Some(reservation.partials().to_vec())
+                        }
+                        _ => None,
+                    }
+                });
+                let claim = async {
+                    if let Some(paths) = held {
+                        ReservedTempPath::check_moves(&params.db, &paths).await?;
+                        return Ok(None);
+                    }
+                    // A resume must keep its checkpoint's exact name, not dedup it.
+                    let hls = protocol == DownloadProtocol::Hls && !hls_http_fallback;
+                    let audio = !html_only
+                        && (params.audio_url.is_some()
+                            || hls
+                            || protocol == DownloadProtocol::Dash);
+                    let path = download_temp_path(&params.save_dir, &params.file_name);
+                    let ticket = ReservedTempPath::acquire(&reserved_set, path, hls, audio)
+                        .await?
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                "download partial is reserved",
+                            )
+                        })?;
+                    ReservedTempPath::check_moves(&params.db, ticket.partials()).await?;
+                    Ok::<_, std::io::Error>(Some(ticket))
+                };
+                tokio::select! {
+                    _ = params.cancel_token.cancelled() => StartPrelude::Cancelled,
+                    result = claim => match result {
+                        Ok(ticket) => StartPrelude::Proceed(ticket),
+                        Err(error) => StartPrelude::Failed { error: error.into() },
+                    },
+                }
+            }
             None => StartPrelude::Proceed(None),
         }
     };
@@ -3644,17 +3742,19 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         Ok(outcome) => outcome,
         Err(panic_info) => {
             handle_task_panic(
-                &task_id,
+                task_id,
                 panic_message(&panic_info),
-                &panic_db,
-                &panic_progress_tx,
+                panic_db,
+                panic_progress_tx,
             )
             .await;
             finish_worker_reservation(checksum_prelude.as_ref()).await;
-            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-            return;
+            return TaskDonePhase::Finished;
         }
     };
+    if !starting && !matches!(&prelude, StartPrelude::Proceed(_)) {
+        finish_worker_reservation(checksum_prelude.as_ref()).await;
+    }
     let mut reuse = None;
     if allow_reuse && matches!(&prelude, StartPrelude::Proceed(_)) {
         let digest = (!params.checksum.is_empty())
@@ -3670,7 +3770,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             done_tx: done_tx.clone(),
             generation: spawn_gen,
             reservation: match &prelude {
-                StartPrelude::Proceed(Some(lease)) => Some(lease.path.clone()),
+                StartPrelude::Proceed(Some(lease)) => Some(lease.ticket()),
                 _ => None,
             },
             checked_header: std::sync::atomic::AtomicBool::new(
@@ -3681,13 +3781,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         };
         if starting && let Some(digest) = digest {
             match session
-                .try_reuse(
-                    &params.db,
-                    &task_id,
-                    &params.cancel_token,
-                    digest,
-                    size_hint,
-                )
+                .try_reuse(&params.db, task_id, &params.cancel_token, digest, size_hint)
                 .await
             {
                 Ok(Some(output)) => {
@@ -3700,21 +3794,14 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         false,
                     )
                     .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-                    return;
+                    return TaskDonePhase::Finished;
                 }
                 Ok(None) => {}
                 Err(error) => {
                     drop(prelude);
-                    persist_task_failure(
-                        &task_id,
-                        error.to_string(),
-                        &panic_db,
-                        &panic_progress_tx,
-                    )
-                    .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-                    return;
+                    persist_task_failure(task_id, error.to_string(), panic_db, panic_progress_tx)
+                        .await;
+                    return TaskDonePhase::Finished;
                 }
             }
         }
@@ -3724,7 +3811,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         StartPrelude::Cancelled => {}
         StartPrelude::Failed { error } => {
             crate::logger::report_error("download-manager", "finalize start file name", &error);
-            persist_task_failure(&task_id, error.to_string(), &panic_db, &panic_progress_tx).await;
+            persist_task_failure(task_id, error.to_string(), panic_db, panic_progress_tx).await;
         }
         StartPrelude::AdoptedExisting(output) => {
             publish_adopted_progress(
@@ -3736,34 +3823,26 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             )
             .await;
         }
-        StartPrelude::SkipExisting { size } => {
-            if !params.cancel_token.is_cancelled() {
-                complete_skipped_task(&params, size).await;
-            }
-        }
         StartPrelude::AwaitDecision(conflict) => {
             // 挂起期间不占着单 GET 探测保留的响应连接；答复后任务重新启动、重新探测。
             params.preprobed = None;
             // 让出并发槽后在同一 task 内等待答复；暂停/删除经取消令牌打断等待。
-            if !send_task_done(
-                &done_tx,
-                TaskDone {
-                    task_id: task_id.clone(),
-                    generation: spawn_gen,
-                    phase: TaskDonePhase::AwaitingDecision,
-                },
-            )
-            .await
-            {
-                return;
+            let notice = TaskDone {
+                task_id: task_id.to_owned(),
+                generation: spawn_gen,
+                phase: TaskDonePhase::AwaitingDecision,
+            };
+            tokio::select! {
+                _ = params.cancel_token.cancelled() => return TaskDonePhase::Finished,
+                sent = send_task_done(&done_tx, notice) => if !sent { return TaskDonePhase::Finished; },
             }
             let answer = tokio::select! {
                 _ = params.cancel_token.cancelled() => None,
                 outcome = params
                     .selector
-                    .select_file_exists(&task_id, &conflict, FILE_EXISTS_PROMPT_TIMEOUT) => Some(outcome),
+                    .select_file_exists(task_id, &conflict, FILE_EXISTS_PROMPT_TIMEOUT) => Some(outcome),
             };
-            let phase = match answer {
+            return match answer {
                 Some(outcome) if !params.cancel_token.is_cancelled() => {
                     use crate::selection::{FileExistsChoice, SelectionOutcome};
                     let choice = match outcome {
@@ -3775,16 +3854,6 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 }
                 _ => TaskDonePhase::Finished,
             };
-            send_task_done(
-                &done_tx,
-                TaskDone {
-                    task_id,
-                    generation: spawn_gen,
-                    phase,
-                },
-            )
-            .await;
-            return;
         }
         StartPrelude::Proceed(new_reservation) => {
             let mut reservation = new_reservation.and_then(|reservation| {
@@ -3823,10 +3892,10 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                             }
                             Err(error) => {
                                 persist_task_failure(
-                                    &task_id,
+                                    task_id,
                                     format!("reserve HTTP fallback file name: {error}"),
-                                    &panic_db,
-                                    &panic_progress_tx,
+                                    panic_db,
+                                    panic_progress_tx,
                                 )
                                 .await;
                                 Ok(())
@@ -3855,10 +3924,10 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 {
                     drop(params);
                     persist_task_failure(
-                        &task_id,
+                        task_id,
                         UNSUPPORTED_PROTOCOL_MESSAGE.to_string(),
-                        &panic_db,
-                        &panic_progress_tx,
+                        panic_db,
+                        panic_progress_tx,
                     )
                     .await;
                     Ok(())
@@ -3876,84 +3945,16 @@ async fn run_http_family_task(run: HttpFamilyRun) {
 
             if let Err(panic_info) = result {
                 let msg = panic_message(&panic_info);
-                handle_task_panic(&task_id, msg, &panic_db, &panic_progress_tx).await;
+                handle_task_panic(task_id, msg, panic_db, panic_progress_tx).await;
             }
             if let Some(used) = &pac_proxy {
-                crate::pac_route::report_outcome(&panic_db, &task_id, used).await;
+                crate::pac_route::report_outcome(panic_db, task_id, used).await;
             }
             drop(reservation);
             finish_worker_reservation(checksum_prelude.as_ref()).await;
         }
     }
-    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-}
-
-/// Per-task state tracked by the progress reporter for fixed-window speed
-/// sampling.
-///
-/// Uses a fixed time window (`SPEED_SAMPLE_INTERVAL_MS`) instead of
-/// per-update EMA: speed is computed once per window from the accumulated
-/// byte delta, which naturally aggregates multi-segment updates and
-/// eliminates noise from interleaved worker reports.
-struct TaskSpeedState {
-    /// EMA-smoothed speed in bytes/sec.
-    ema_speed: f64,
-    /// Speed counter at the start of the current sampling window (see
-    /// `speed_from_transfer`).
-    sample_bytes: i64,
-    /// Timestamp of the current sampling window start.
-    sample_time: std::time::Instant,
-    /// Latest speed counter seen (for non-monotonic detection).
-    latest_speed_bytes: i64,
-    /// 测速计数器是否为传输层接收字节（`ProgressUpdate::transfer_bytes`），否则为
-    /// 落盘字节。两种计数不可相减：来源切换时重设测量基线。
-    speed_from_transfer: bool,
-    /// 最近一次观测到的 `transfer_bytes`（同一次运行内单调）。
-    last_transfer_bytes: Option<i64>,
-    /// 已观测、尚未随转发帧交给宿主（`EngineEvent::TaskTransferred`）的接收字节。
-    unsent_transfer_bytes: i64,
-    /// Staged transfer is in flight until a terminal frame re-anchors progress.
-    staged_download: bool,
-    /// Latest downloaded_bytes seen (transfer-baseline settlement).
-    latest_bytes: i64,
-    /// Resolved file_name (latched from the first non-empty update).
-    file_name: String,
-    /// Cached segment snapshot — updated on every incoming update that
-    /// carries segment_details, regardless of rate-limiting.  This ensures
-    /// the next send always has the latest segment data available.
-    cached_segments: Option<Vec<SegmentProgressInfo>>,
-    /// Latest observed transfer sample, retained until a terminal frame clears activity.
-    cached_runtime: Option<TaskRuntime>,
-    /// Last status sent to the host.  Used to detect status transitions so that
-    /// they are always forwarded immediately (not rate-limited).
-    last_sent_status: i32,
-    /// Last raw status observed from downloader updates.
-    last_raw_status: i32,
-    /// 进入下载态后是否仍在等待第一个「有增长」的更新。该更新可能携带
-    /// resume 基线跳变（先收 status=1/bytes=0，下一条直接跳到已恢复字节），
-    /// 其 delta 不代表真实传输——只用作测量基线、不计入速度。取代旧的
-    /// 「整窗 warmup 跳过」：首个速度值从 ~2s 提前到 <1s。
-    awaiting_first_growth: bool,
-    /// 本次下载态内是否已推送过非零速度。首个非零速度视同状态变更，
-    /// 绕过 500ms 节流立即推送（UI 的速度与 ETA 即刻出现）。
-    sent_nonzero_speed: bool,
-    /// Whether the "no cached segments" anomaly has already been logged for
-    /// this task — it indicates a real problem (segment visualization will
-    /// be empty) but repeats on every update, so log it only once.
-    logged_missing_segments: bool,
-    /// 本次下载态内是否已得出过速度估计。只有第一个估计用种子短窗并直接采用；
-    /// 停顿衰减到 0 后恢复仍走 1s 窗 + EMA，避免限速器空闲后的突发被短窗放大。
-    has_estimate: bool,
-    /// BT 上传显示速率：按 librqbit 会话计数器 `uploaded_bytes` 以与下载相同的口径折算，
-    /// 不透传 librqbit 的 0.5s 窗瞬时值（见 [`crate::speed_meter`]）。
-    upload_rate: CounterRate,
-    /// Last raw `uploaded_bytes` snapshot from the downloader (librqbit
-    /// session counter). Used to compute deltas for cumulative upload
-    /// accounting across pause/resume and session rebuilds.
-    last_uploaded_snapshot: i64,
-    /// Cumulative uploaded bytes for BT tasks. Kept in memory so the UI
-    /// never shows the librqbit counter reset to zero after pause/resume.
-    cumulative_uploaded: i64,
+    TaskDonePhase::Finished
 }
 
 /// 解析 `HH:MM` 为当日分钟数（0..1440）。非法输入返回 `None`。
@@ -3978,14 +3979,12 @@ fn effective_upload_bps(task_bps: i64, queue_kbps: Option<i64>) -> u64 {
     (queue_kbps.unwrap_or(0).max(0) as u64) * 1024
 }
 
-/// 做种上传采样发进度帧所需的任务行事实（已落库的累计值）。求值 tick 写库后
-/// 刷新；采样帧的累计上传 = `uploaded_bytes` + 做种者未落库的增量。
+/// 做种进度帧只缓存下载量；上传量由做种余额账本投影。
 #[cfg(feature = "bt")]
 #[derive(Debug, Clone, Copy)]
 struct SeedRowTotals {
     downloaded_bytes: i64,
     total_bytes: i64,
-    uploaded_bytes: i64,
 }
 
 #[cfg(feature = "bt")]
@@ -3994,78 +3993,67 @@ impl SeedRowTotals {
         Self {
             downloaded_bytes: task.downloaded_bytes,
             total_bytes: task.total_bytes,
-            uploaded_bytes: task.uploaded_bytes,
         }
     }
 }
 
-/// 定时边沿标识：`(queue_id, 是否启动边沿)`。启动/停止各是独立边沿，
-/// 分别按天记账（见 `DownloadManager::schedule_fired`）。
-type ScheduleEdge = (String, bool);
+/// 本地民用时间水位。回拨时不重开已覆盖的启动或停止边沿。
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ScheduleMinute(chrono::NaiveDate, u32);
 
-/// 定时调度的边沿判定核心（纯函数）。
-///
-/// 对每个启用定时且 `day_bit` 命中的队列，找出「今天时刻已过（`now_min`）
-/// 且 `fired` 账本里今天尚未处理」的启动/停止边沿：
-/// - 返回值 `.0` = 本次新越过的全部边沿及其应记账的日期（通常是 `today`；
-///   跨午夜窗口在凌晨补触发的「昨日启动边沿」记为昨天，不能占掉今天 23:00
-///   的正常启动），保证每边沿每天至多处理一次——含手动启停后的不重复触发；
-/// - 返回值 `.1` = 应执行的动作 `(queue_id, 是否启动)`；同队列同天两个
-///   边沿都新近越过时只保留时间靠后的那个，平局（start == stop）取停止。
-fn due_schedule_actions<'a>(
-    queues: impl Iterator<Item = &'a QueueInfo>,
-    fired: &HashMap<ScheduleEdge, chrono::NaiveDate>,
-    today: chrono::NaiveDate,
-    day_bit: i32,
-    now_min: u32,
-) -> (Vec<(ScheduleEdge, chrono::NaiveDate)>, Vec<ScheduleEdge>) {
-    let mut passed_edges: Vec<(ScheduleEdge, chrono::NaiveDate)> = Vec::new();
-    let mut actions: Vec<ScheduleEdge> = Vec::new();
-    for q in queues {
-        if !q.schedule_enabled || (q.schedule_days & day_bit) == 0 {
-            continue;
-        }
-        // (边沿时刻, 是否启动边沿)；未配置/非法的边沿跳过。
-        let mut newest: Option<(u32, bool)> = None;
-        for (time, is_start) in [
-            (parse_hhmm(&q.schedule_start), true),
-            (parse_hhmm(&q.schedule_stop), false),
-        ] {
-            let Some(minute) = time else { continue };
-            if now_min < minute {
-                continue; // 今天尚未到点
-            }
-            if fired.get(&(q.queue_id.clone(), is_start)) == Some(&today) {
-                continue; // 今天已处理过该边沿
-            }
-            passed_edges.push(((q.queue_id.clone(), is_start), today));
-            // 平局取停止边沿：迭代顺序 start 在前，`>=` 让后者覆盖——宁停不启。
-            if newest.is_none_or(|(m, _)| minute >= m) {
-                newest = Some((minute, is_start));
-            }
-        }
-        if let Some((_, is_start)) = newest {
-            actions.push((q.queue_id.clone(), is_start));
-        }
-        // 跨午夜窗口（stop < start，如 23:00-07:00）：凌晨（now < stop）时昨日的
-        // 启动边沿已过，睡眠/重启错过时需补触发，否则整晚都不会下载。
-        if newest.is_none()
-            && let (Some(start), Some(stop)) =
-                (parse_hhmm(&q.schedule_start), parse_hhmm(&q.schedule_stop))
-            && stop < start
-            && now_min < stop
-        {
-            let prev_bit = if day_bit == 1 { 1 << 6 } else { day_bit >> 1 };
-            let yesterday = today.pred_opt().unwrap_or(today);
-            let key = (q.queue_id.clone(), true);
-            let handled = matches!(fired.get(&key), Some(d) if *d == yesterday || *d == today);
-            if (q.schedule_days & prev_bit) != 0 && !handled {
-                passed_edges.push((key, yesterday));
-                actions.push((q.queue_id.clone(), true));
-            }
-        }
+impl ScheduleMinute {
+    fn encode(self) -> i64 {
+        use chrono::Datelike;
+        i64::from(self.0.num_days_from_ce()) * 1440 + i64::from(self.1)
     }
-    (passed_edges, actions)
+
+    fn decode(value: i64) -> Result<Self, DbError> {
+        let day = i32::try_from(value.div_euclid(1440))
+            .ok()
+            .and_then(chrono::NaiveDate::from_num_days_from_ce_opt)
+            .ok_or_else(|| DbError::InvalidConfig("invalid queue schedule watermark".into()))?;
+        Ok(Self(day, value.rem_euclid(1440) as u32))
+    }
+
+    fn now() -> Self {
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        Self(now.date_naive(), now.hour() * 60 + now.minute())
+    }
+
+    fn selected(self, days: i32) -> bool {
+        use chrono::Datelike;
+        days & 0x7f == 0 || days & (1 << self.0.weekday().num_days_from_monday()) != 0
+    }
+}
+
+/// 只选最近的有效边沿；同分钟停止优先。已覆盖的边沿不能回退到较早的候选。
+fn due_schedule_action(
+    queue: &QueueInfo,
+    through: Option<ScheduleMinute>,
+    now: ScheduleMinute,
+) -> Option<(ScheduleMinute, bool)> {
+    if !queue.schedule_enabled
+        || is_always_running_queue(&queue.queue_id)
+        || !now.selected(queue.schedule_days)
+    {
+        return None;
+    }
+    let start = parse_hhmm(&queue.schedule_start);
+    let stop = parse_hhmm(&queue.schedule_stop);
+    let edge = match (start.filter(|m| *m <= now.1), stop.filter(|m| *m <= now.1)) {
+        (Some(s), Some(t)) => (ScheduleMinute(now.0, s.max(t)), s > t),
+        (Some(s), None) => (ScheduleMinute(now.0, s), true),
+        (None, Some(t)) => (ScheduleMinute(now.0, t), false),
+        (None, None) => {
+            let yesterday = ScheduleMinute(now.0.pred_opt()?, start?);
+            if stop? >= yesterday.1 || !yesterday.selected(queue.schedule_days) {
+                return None;
+            }
+            (yesterday, true)
+        }
+    };
+    through.is_none_or(|last| last < edge.0).then_some(edge)
 }
 
 /// 新建下载任务的完整描述（[`DownloadManager::create_task`] 入参）。
@@ -4186,6 +4174,10 @@ pub enum CreateRejection {
     InvalidChecksum(String),
     /// 请求头无法序列化落库。
     InvalidHeaders(String),
+    /// The captured body cannot be transmitted with the original request.
+    InvalidBody(String),
+    /// No unambiguous directory on the executing host.
+    InvalidDirectory(String),
 }
 
 impl std::fmt::Display for CreateRejection {
@@ -4196,6 +4188,8 @@ impl std::fmt::Display for CreateRejection {
             Self::InvalidThunderLink(reason) => write!(formatter, "invalid thunder link: {reason}"),
             Self::InvalidChecksum(reason) => write!(formatter, "invalid checksum: {reason}"),
             Self::InvalidHeaders(reason) => write!(formatter, "invalid request headers: {reason}"),
+            Self::InvalidBody(reason) => write!(formatter, "invalid request body: {reason}"),
+            Self::InvalidDirectory(reason) => write!(formatter, "invalid save directory: {reason}"),
         }
     }
 }
@@ -4330,6 +4324,27 @@ impl PreparedTask {
             Some((name, inferred)) => (name.as_str(), *inferred),
             None => (self.file_name.as_str(), false),
         };
+        let probe_restricted = self.hint_file_size != 0
+            && self
+                .db_url
+                .trim_start()
+                .split_once(':')
+                .is_some_and(|(scheme, _)| {
+                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+                });
+        let initial_http_hint = if probe_restricted
+            && self.request_method.is_empty()
+            && self.body.is_none()
+            && !self.has_resolver()
+            && self.resolver_item.is_empty()
+            && !self.resolver_choice_pending
+            && DownloadProtocol::for_source(&self.db_url, self.audio_url.is_some(), self.hls_hint)
+                == DownloadProtocol::Http
+        {
+            self.hint_file_size
+        } else {
+            0
+        };
         NewTaskRow {
             id: &self.task_id,
             url: &self.db_url,
@@ -4337,6 +4352,8 @@ impl PreparedTask {
             name_inferred,
             manifest_singleton: self.manifest_singleton,
             fresh_download: self.fresh_download,
+            probe_restricted,
+            initial_http_hint,
             name_explicit: self.name_explicit,
             browser_source: self.browser_source.as_ref(),
             save_dir: &self.save_dir,
@@ -4381,31 +4398,13 @@ impl PreparedTask {
 /// 单项「准备」结果。
 enum PrepareOutcome {
     Ready(Box<PreparedTask>),
-    /// `dedup_same_url` 命中：返回已有活跃任务 ID，不创建。
-    Deduped(String),
     Rejected(CreateRejection),
 }
 
 /// 一次创建调用内共享的只读/累积上下文：去重候选与站点凭据库各只读一次。
 struct CreateBatchContext {
-    /// 归一化 URL → 活跃任务 ID；`None` = 去重关闭（或本批无可比较 URL）。
-    /// 新接受的任务即时并入，批内重复链接因此解析为首项的 ID。
-    dedup: Option<HashMap<String, String>>,
+    dedup: Option<creation::Candidates>,
     site_auth: SiteAuthSession,
-}
-
-impl CreateBatchContext {
-    /// 登记已接受的任务，使同批后续重复项命中它。创建即失败（status=4）
-    /// 的任务不属于活跃集合，与逐条创建时 `active_task_urls` 的状态过滤一致。
-    fn note_accepted(&mut self, task: &PreparedTask) {
-        if let Some(active) = self.dedup.as_mut()
-            && !task.resolver_unavailable()
-        {
-            active
-                .entry(normalize_url_for_dedup(&task.db_url).to_owned())
-                .or_insert_with(|| task.task_id.clone());
-        }
-    }
 }
 
 /// 站点 Basic 认证凭据库的批内会话：首次需要时读取一次，新保存的凭据在
@@ -4733,212 +4732,6 @@ impl QueuedTask {
     }
 }
 
-/// [`PendingQueue`] 的增量聚合计数。
-#[derive(Default)]
-struct PendingCounts {
-    /// 队列 ID → 排队项数（计数为 0 的队列不留键）。
-    per_queue: HashMap<String, usize>,
-    /// BT 项数（`is_bt_url` 或携带 .torrent 字节）。
-    bt_items: usize,
-    /// 仅按 URL 判定的 BT 项数（磁力 / .torrent 链接）。
-    bt_url_items: usize,
-}
-
-impl PendingCounts {
-    fn add(&mut self, queued: &QueuedTask) {
-        match self.per_queue.get_mut(queued.queue_id.as_str()) {
-            Some(count) => *count += 1,
-            None => {
-                self.per_queue.insert(queued.queue_id.clone(), 1);
-            }
-        }
-        let url_bt = is_bt_url(&queued.url);
-        self.bt_url_items += usize::from(url_bt);
-        self.bt_items += usize::from(url_bt || !queued.torrent_file_bytes.is_empty());
-    }
-
-    fn sub(&mut self, queued: &QueuedTask) {
-        match self.per_queue.get_mut(queued.queue_id.as_str()) {
-            Some(count) if *count > 1 => *count -= 1,
-            Some(_) => {
-                self.per_queue.remove(queued.queue_id.as_str());
-            }
-            None => debug_assert!(false, "pending queue count underflow"),
-        }
-        let url_bt = is_bt_url(&queued.url);
-        self.bt_url_items = self.bt_url_items.saturating_sub(usize::from(url_bt));
-        self.bt_items = self
-            .bt_items
-            .saturating_sub(usize::from(url_bt || !queued.torrent_file_bytes.is_empty()));
-    }
-}
-
-/// 排队等待启动的任务（FIFO）及增量维护的聚合计数。
-///
-/// 所有变更都经本类型的方法，入队 / 出队 / 删除 / 清空 / 队列迁移同步更新计数，
-/// 因此「队列是否占用」「是否含 BT 项」「某队列排队项数」都是 O(队列数) 或 O(1)，
-/// 不再随排队任务数（可达数十万）线性扫描。
-#[derive(Default)]
-struct PendingQueue {
-    items: VecDeque<QueuedTask>,
-    counts: PendingCounts,
-}
-
-impl PendingQueue {
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    fn iter(&self) -> std::collections::vec_deque::Iter<'_, QueuedTask> {
-        self.items.iter()
-    }
-
-    fn get(&self, index: usize) -> Option<&QueuedTask> {
-        self.items.get(index)
-    }
-
-    fn reload_on_start(&mut self, task_id: &str) {
-        if let Some(queued) = self.items.iter_mut().find(|q| q.task_id == task_id) {
-            queued.is_resume = true;
-        }
-    }
-
-    fn push_back(&mut self, queued: QueuedTask) {
-        self.counts.add(&queued);
-        self.items.push_back(queued);
-    }
-
-    fn push_front(&mut self, queued: QueuedTask) {
-        self.counts.add(&queued);
-        self.items.push_front(queued);
-    }
-
-    /// 队首（仅测试：断言 FIFO 头部）。
-    #[cfg(test)]
-    fn front(&self) -> Option<&QueuedTask> {
-        self.items.front()
-    }
-
-    /// 底层缓冲区切片（仅测试：断言满额 drain 不重建缓冲区）。
-    #[cfg(test)]
-    fn as_slices(&self) -> (&[QueuedTask], &[QueuedTask]) {
-        self.items.as_slices()
-    }
-
-    /// 弹出队首（仅测试：模拟队列项被取走）。
-    #[cfg(test)]
-    fn pop_front(&mut self) -> Option<QueuedTask> {
-        let queued = self.items.pop_front()?;
-        self.counts.sub(&queued);
-        Some(queued)
-    }
-
-    fn remove(&mut self, index: usize) -> Option<QueuedTask> {
-        let queued = self.items.remove(index)?;
-        self.counts.sub(&queued);
-        Some(queued)
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&QueuedTask) -> bool) {
-        let counts = &mut self.counts;
-        self.items.retain(|queued| {
-            let kept = keep(queued);
-            if !kept {
-                counts.sub(queued);
-            }
-            kept
-        });
-    }
-
-    fn clear(&mut self) {
-        self.items.clear();
-        self.counts = PendingCounts::default();
-    }
-
-    /// 有排队项的队列 ID（O(队列数)）。
-    fn queue_ids(&self) -> impl Iterator<Item = &String> {
-        self.counts.per_queue.keys()
-    }
-
-    /// 队列里是否含 BT 项（磁力 / .torrent 链接或携带 .torrent 字节）。
-    fn has_bt(&self) -> bool {
-        self.counts.bt_items > 0
-    }
-
-    /// 队列里是否含磁力 / .torrent 链接项（仅按 URL 判定）。
-    #[cfg(any(test, feature = "bt"))]
-    fn has_bt_url(&self) -> bool {
-        self.counts.bt_url_items > 0
-    }
-
-    /// 属于 `queue_id` 的排队项数。
-    fn queued_in(&self, queue_id: &str) -> usize {
-        self.counts.per_queue.get(queue_id).copied().unwrap_or(0)
-    }
-
-    /// 整体摘出 BT 项（保持相对顺序），其余项保留原顺序。
-    fn drain_bt(&mut self) -> Vec<QueuedTask> {
-        let mut taken = Vec::with_capacity(self.counts.bt_items);
-        let mut rest = VecDeque::with_capacity(self.items.len() - self.counts.bt_items);
-        for queued in std::mem::take(&mut self.items) {
-            if is_bt_url(&queued.url) || !queued.torrent_file_bytes.is_empty() {
-                self.counts.sub(&queued);
-                taken.push(queued);
-            } else {
-                rest.push_back(queued);
-            }
-        }
-        self.items = rest;
-        taken
-    }
-
-    /// 把仍在排队的 `task_id` 迁到 `queue_id`；命中返回 `true`（`task_id` 在队列中唯一）。
-    fn set_task_queue(&mut self, task_id: &str, queue_id: &str) -> bool {
-        let Some(index) = self.items.iter().position(|q| q.task_id == task_id) else {
-            return false;
-        };
-        let Some(entry) = self.items.get_mut(index) else {
-            return false;
-        };
-        if entry.queue_id != queue_id {
-            self.counts.sub(entry);
-            entry.queue_id = queue_id.to_owned();
-            self.counts.add(entry);
-        }
-        true
-    }
-
-    /// 把属于 `from` 的全部排队项改归 `to`（删除队列时回落主队列）。
-    fn reassign_queue(&mut self, from: &str, to: &str) {
-        if from == to || self.queued_in(from) == 0 {
-            return;
-        }
-        for entry in &mut self.items {
-            if entry.queue_id == from {
-                self.counts.sub(entry);
-                entry.queue_id = to.to_owned();
-                self.counts.add(entry);
-            }
-        }
-    }
-
-    /// 全量重算计数（仅测试：与增量计数对账）。
-    #[cfg(test)]
-    fn counts_match_recount(&self) -> bool {
-        let mut recount = PendingCounts::default();
-        for queued in &self.items {
-            recount.add(queued);
-        }
-        recount.per_queue == self.counts.per_queue
-            && recount.bt_items == self.counts.bt_items
-            && recount.bt_url_items == self.counts.bt_url_items
-    }
-}
-
 /// All state associated with a single actively-running download task.
 ///
 /// Consolidates the five parallel maps that previously tracked per-task state
@@ -4974,20 +4767,11 @@ struct PendingPause {
     generation: u64,
     handle: Option<JoinHandle<()>>,
     hls_discard: Option<CancellationToken>,
-    stop: PendingStop,
-    notify: bool,
-    resume_requested: bool,
+    intent: StopIntent,
     /// 暂停前的队列归属与是否 BT：挂起恢复（`resume_requested`）的 HTTP / FTP 任务
-    /// 继续占用全局与队列并发槽位，见 [`DownloadManager::pending_resume_slots`]。
+    /// 继续占用全局与队列并发槽位，见 [`admission::Occupancy`]。
     queue_id: String,
     is_bt: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingStop {
-    Paused,
-    Cancelled,
-    PauseAfterCancel,
 }
 
 /// off-actor resolve 的种类（start 或 resume 侧再入）。
@@ -5023,6 +4807,7 @@ enum ResolverReselect {
 /// pause/cancel/resume，本 outcome 已被新世代取代），一律丢弃。
 #[cfg(feature = "plugins")]
 pub struct ResolveOutcome {
+    producer_revision: Option<i64>,
     pub task_id: String,
     pub identity: String,
     pub kind: ResolveKind,
@@ -5035,6 +4820,13 @@ pub struct ResolveOutcome {
     /// 出口计划执行结果：换过路的路径与产出结果的一步。
     pub egress: crate::plugin::call_egress::EgressOutcome,
     protocol_overrides: Arc<ProtocolProxies>,
+}
+
+#[cfg(feature = "plugins")]
+struct ResolvedAttempt {
+    producer: String,
+    revision: i64,
+    result: Option<crate::plugin::ResolveResult>,
 }
 
 /// 解析成功后交给起跑的出口（见 `DownloadManager::resolved_egress`）。
@@ -5058,17 +4850,25 @@ type SiteUserAgentRules = Option<Arc<crate::site_user_agent::Rules>>;
 enum PendingResolve {
     Start {
         queued: Box<QueuedTask>,
+        revision: i64,
         generation: u64,
         site_user_agent_rules: SiteUserAgentRules,
     },
     Resume {
         generation: u64,
         site_user_agent_rules: SiteUserAgentRules,
+        revision: i64,
     },
 }
 
 #[cfg(feature = "plugins")]
 impl PendingResolve {
+    fn revision(&self) -> i64 {
+        match self {
+            Self::Start { revision, .. } | Self::Resume { revision, .. } => *revision,
+        }
+    }
+
     fn generation(&self) -> u64 {
         match self {
             Self::Start { generation, .. } | Self::Resume { generation, .. } => *generation,
@@ -5089,122 +4889,6 @@ impl PendingResolve {
     }
 }
 
-/// 多变体收敛（resolve worker 内、off-actor）：经 `HostSelection` 让用户选择，
-/// 选中变体的非空字段覆盖顶层字段。单变体跳过弹框；超时/免打扰/headless 回退
-/// `default_variant_index`（越界按 0）。
-#[cfg(feature = "plugins")]
-async fn collapse_resolve_variants(
-    task_id: &str,
-    res: &mut crate::plugin::ResolveResult,
-    selector: &dyn HostSelection,
-    track_choice: bool,
-) -> Result<Option<resolve_route::VariantChoice>, ()> {
-    const VARIANT_SELECTION_TIMEOUT_SECS: u64 = 60;
-    let variants = std::mem::take(&mut res.variants);
-    let default_idx = if (res.default_variant_index as usize) < variants.len() {
-        res.default_variant_index
-    } else {
-        0
-    };
-    let idx = if variants.len() <= 1 {
-        0
-    } else {
-        let options: Vec<crate::model::ResolveVariantOption> = variants
-            .iter()
-            .enumerate()
-            .map(|(i, v)| crate::model::ResolveVariantOption {
-                index: i as i32,
-                label: v.label.clone(),
-                container: v.container.clone(),
-                bandwidth: v.bandwidth,
-                width: v.width,
-                height: v.height,
-                total_bytes: v.total_bytes.unwrap_or(0),
-            })
-            .collect();
-        let outcome = selector
-            .select_resolve_variant(
-                task_id,
-                &options,
-                default_idx,
-                std::time::Duration::from_secs(VARIANT_SELECTION_TIMEOUT_SECS),
-            )
-            .await;
-        log_info!(
-            "[plugin-resolve] task {} variant selection outcome: {:?}",
-            task_id,
-            outcome
-        );
-        let chosen = outcome.into_inner();
-        // -1 = 用户在弹窗点关闭/取消 → 取消任务（不收敛、不回退默认）。
-        if chosen < 0 {
-            return Err(());
-        }
-        if (chosen as usize) < variants.len() {
-            chosen
-        } else {
-            default_idx
-        }
-    };
-    Ok(apply_resolved_variant(res, variants, idx, track_choice))
-}
-
-/// 把选中变体的非空字段覆盖到顶层（url/audioUrl/fileName/totalBytes）。
-/// [`collapse_resolve_variants`]（用户选择）与
-/// [`collapse_resolve_variants_silent`]（二段静默收敛）共用。
-#[cfg(feature = "plugins")]
-fn apply_chosen_variant(
-    res: &mut crate::plugin::ResolveResult,
-    variants: Vec<crate::plugin::ResolveVariant>,
-    idx: i32,
-) {
-    if let Some(v) = variants.into_iter().nth(idx.max(0) as usize) {
-        res.url = v.url;
-        if v.audio_url.is_some() {
-            res.audio_url = v.audio_url;
-        }
-        if v.file_name.is_some() {
-            res.file_name = v.file_name;
-        }
-        if v.total_bytes.is_some() {
-            res.total_bytes = v.total_bytes;
-        }
-    }
-}
-
-/// 二段解析（[`crate::plugin::ResolveRequest::resolver_item`] 非空）场景的
-/// 静默变体收敛：不经 [`HostSelection`]，直接取 `default_variant_index`
-/// （越界按 0）——绝不为 N 个裂变子任务弹 N 个选择框（A1 契约）。
-#[cfg(feature = "plugins")]
-fn collapse_resolve_variants_silent(
-    res: &mut crate::plugin::ResolveResult,
-    track_choice: bool,
-) -> Option<resolve_route::VariantChoice> {
-    let variants = std::mem::take(&mut res.variants);
-    let idx = if (res.default_variant_index as usize) < variants.len() {
-        res.default_variant_index
-    } else {
-        0
-    };
-    apply_resolved_variant(res, variants, idx, track_choice)
-}
-
-#[cfg(feature = "plugins")]
-fn apply_resolved_variant(
-    res: &mut crate::plugin::ResolveResult,
-    variants: Vec<crate::plugin::ResolveVariant>,
-    idx: i32,
-    track_choice: bool,
-) -> Option<resolve_route::VariantChoice> {
-    let choice = if track_choice {
-        resolve_route::VariantChoice::new(&variants, idx as usize)
-    } else {
-        None
-    };
-    apply_chosen_variant(res, variants, idx);
-    choice
-}
-
 /// 清单裂变（外部无 UI 入口自动展开，D6）自动启动的总大小阈值：Σsize 超过
 /// 此值时全员（含母任务）静默转 paused，不自动占用带宽/磁盘。未知大小的
 /// 条目按 0 计（保守放行，记录在案，见设计文档 §6.3/§7.8）。
@@ -5223,7 +4907,6 @@ fn manifest_item_resolver_token(item: &crate::plugin::ManifestItem) -> String {
 }
 
 /// 清单 item 的相对子目录拼进 `base`（`rel_path` 空 = 根，落盘目标不变）。
-#[cfg(feature = "plugins")]
 fn join_manifest_path(base: &str, rel_path: &str) -> String {
     if rel_path.is_empty() {
         base.to_string()
@@ -5296,9 +4979,20 @@ fn apply_resolve_to_queued(queued: &mut QueuedTask, res: crate::plugin::ResolveR
 #[cfg(feature = "plugins")]
 #[derive(Debug)]
 pub enum PluginRetryEvent {
-    Retry { task_id: String, delay_ms: u64 },
-    FailurePending { task_id: String, generation: u64 },
-    FailureSettled { task_id: String, generation: u64 },
+    Retry {
+        task_id: String,
+        delay_ms: u64,
+        generation: u64,
+        interceptor: bool,
+    },
+    FailurePending {
+        task_id: String,
+        generation: u64,
+    },
+    FailureSettled {
+        task_id: String,
+        generation: u64,
+    },
 }
 
 // Normal hooks have a 5s budget. Several callbacks (or a long-running
@@ -5340,38 +5034,18 @@ pub struct DownloadManager {
     proxy_config: ProxyConfig,
     protocol_proxies: Arc<ProtocolProxies>,
     site_request_headers: Option<Arc<crate::site_request_headers::SiteRequestHeaders>>,
-    /// All state for every actively-running download, keyed by task_id.
-    /// Replaces the five separate maps that previously tracked the same set:
-    ///   • active_tokens   (CancellationToken + generation)
-    ///   • active_handles  (JoinHandle)
-    ///   • bt_task_ids     (HashSet membership flag)
-    ///   • active_task_queue   (queue_id string)
-    active_tasks: HashMap<String, ActiveTaskEntry>,
-    /// Cancelled generations still flushing their final on-disk progress.
-    ///
-    /// The entry is removed only by the matching [`TaskDone`]. This keeps a
-    /// rapid pause→resume from overlapping two writers for the same temp file
-    /// and lets the old generation publish one authoritative paused frame.
-    pending_pauses: HashMap<String, PendingPause>,
-    /// 启动序幕正在等待「文件已存在」答复的任务（task_id → spawn generation）。
-    /// 这些任务仍留在 `active_tasks`（暂停/删除/恢复守卫沿用同一套世代与令牌），
-    /// 但不占并发槽，DB 状态保持 0（待处理）。
-    awaiting_decision: HashMap<String, u64>,
-    /// Monotonically increasing counter to distinguish different spawns of
-    /// the same task_id.  Prevents a stale `TaskDone` from an old spawn
-    /// from accidentally removing the token of a newer spawn.
-    generation: u64,
+    runs: run_registry::Registry,
     progress_tx: mpsc::Sender<ProgressUpdate>,
     progress_rx: Option<mpsc::Receiver<ProgressUpdate>>,
     done_tx: mpsc::Sender<TaskDone>,
     done_rx: Option<mpsc::Receiver<TaskDone>>,
+    waiting_for_receipt: bool,
     /// Maximum number of concurrent active HTTP/FTP downloads.  0 = unlimited.
     /// BT tasks are excluded from this limit because each BT download is
     /// inherently multi-peer concurrent and managed by the shared librqbit
     /// session (which has its own `concurrent_init_limit`).
     max_concurrent: usize,
-    /// FIFO queue of tasks waiting for a free slot (HTTP/FTP only — BT tasks
-    /// bypass the queue entirely).
+    /// BT bypasses transfer slots, but still needs space for its exit receipt.
     pending_queue: PendingQueue,
     /// 高频创建/完成只标脏；宿主节拍合并发布队列顺序差异。
     queue_positions_dirty: bool,
@@ -5450,35 +5124,34 @@ pub struct DownloadManager {
     /// Per-queue speed limiters (queue_id → SpeedLimiter).
     /// Created on demand for queues that have speed_limit_kbps > 0.
     queue_limiters: HashMap<String, SpeedLimiter>,
+    // In-flight runs keep a deleted queue's base rate, not its name or future replacements.
+    retired_limits: Vec<(crate::speed_limiter::Binding, i64)>,
     task_limiters: HashMap<String, SpeedLimiter>,
     scheduled_tasks: HashMap<String, i64>,
     edit_jobs: crate::task_jobs::TaskJobs,
-    /// 定时调度的边沿触发账本：(queue_id, 是否启动边沿) → 最近处理日期。
-    /// 保证每个定时边沿每天至多触发一次（手动启停后同一天不再重复触发）；
-    /// 内存级，重启清零——重启后当天已越过的边沿会补触发一次（见
-    /// `tick_queue_schedules` 的当日补触发语义）。
-    schedule_fired: HashMap<ScheduleEdge, chrono::NaiveDate>,
+    /// 与队列运行标志一并提交的控制水位；失败的读取或写入不得推进它。
+    schedule_through: HashMap<String, ScheduleMinute>,
+    queue_revisions: HashMap<String, i64>,
+    interrupted_starts: Vec<(String, i64, Vec<String>)>,
     /// 是否已完成启动时的 reset_incomplete_tasks_to_paused 矫正。
     /// 该矫正仅需在第一次 load_and_send_all_tasks 时执行一次，
     /// 后续由 create_task / batch_create 触发时不得重复重置。
     startup_reset_done: bool,
+    startup_claim: Option<crate::db::StartupClaim>,
     /// 批量建组/清单裂变期间为 true：抑制 create_task 的逐任务 TaskProgress
     /// 与 enqueue_persisted_task 的逐次全量队列位置广播，由批量操作尾部的
     /// 一次 TasksSnapshot + 一次 QueuePositionsChanged 统一覆盖。
     suppress_bulk_broadcasts: bool,
     /// 文件跟踪扫描是否正在进行（防重叠）。内存级；`Arc` 以便 detached 扫描
     /// task 与调用方共享同一标志。
-    scanning: Arc<AtomicBool>,
+    scanning: Arc<AtomicUsize>,
     /// 任务的文件被删除/移动时是否自动删除任务记录（config
     /// `file_missing_action` == `"delete"`，默认 false = 仅标记 `file_missing`
-    /// 并保留任务记录）。开启时文件跟踪扫描把新判定为丢失的 task_id 经
-    /// `missing_cleanup_tx` 回流给宿主 actor 执行删除。
+    /// 并保留任务记录）。实际提交另核原库策略修订。
     missing_file_auto_delete: bool,
-    /// 文件丢失自动清理回流通道发送端：detached 扫描把本轮新判定为丢失的
-    /// task_id 批次投进来，actor loop 收到后调用 `delete_tasks_batch`。
-    missing_cleanup_tx: mpsc::Sender<Vec<String>>,
-    /// 文件丢失自动清理回流接收端（仅取一次，交给 actor loop）。
-    missing_cleanup_rx: Option<mpsc::Receiver<Vec<String>>>,
+    /// 仅唤醒，待办保存在原库。
+    missing_cleanup_tx: mpsc::Sender<()>,
+    missing_cleanup_rx: Option<mpsc::Receiver<()>>,
     /// 空闲（无活跃/排队任务）时是否仍执行周期性文件跟踪扫描（config
     /// `idle_file_scan`，默认开启）。关闭后，完全空闲期跳过定时扫描，
     /// 避免不必要地唤醒 NAS/网络盘；窗口聚焦、手动重扫等主动触发路径
@@ -5507,37 +5180,35 @@ pub struct DownloadManager {
     /// 因 Boost 模式自动暂停的任务 ID，按暂停/恢复优先级有序、去重。
     /// 取消 Boost 时这些任务按此顺序自动恢复。
     auto_paused_ids: Vec<String>,
-    /// 任务级自动重试：网络 stall / 瞬时错误导致任务失败后，延迟自动恢复。
-    /// key = task_id，value = 已自动重试次数。
-    /// 超过 `max_auto_retries` 后不再重试，保持 error 状态等用户手动恢复。
-    auto_retry_counts: HashMap<String, u32>,
     /// Process-local browser non-GET requests for resuming unfinished tasks.
     /// Removed on completion, deletion, or URL replacement; never persisted.
     replayable_requests: HashMap<String, ReplayableRequest>,
     /// 浏览器代管下载（POST / blob: / data:）：浏览器用已收到的响应流/内存数据
     /// 落盘，引擎镜像进度并在落盘后原子移入保存目录（不二次提交请求）。
     browser_hosted_tasks: HashMap<String, BrowserHostedTask>,
+    pending_history: HashMap<String, PendingHistory>,
     /// An unlink that timed out may still be running with the publication guard.
     pending_file_unlinks: HashMap<String, JoinHandle<()>>,
-    /// 拦截器 failed 阶段插件重试的独立额度账本（与 `auto_retry_counts` 互不影响）。
     #[cfg(feature = "plugins")]
-    intercept_retry_counts: HashMap<String, u32>,
-    /// 由 failed 阶段发出、尚未被 `plugin_request_retry` 取走的重试标记。
-    #[cfg(feature = "plugins")]
-    intercept_retry_marks: Arc<std::sync::Mutex<HashSet<String>>>,
+    retry_callbacks: HashMap<String, (u64, Budget)>,
     /// 上次落库做种时长的时刻（单调时钟）。`account_seeding_tick` 据此判定兜底
-    /// 落库是否到点，见 [`seed_times_persist_due`]。
+    /// 落库是否到点，见 [`crate::bt_seeding::seed_times_persist_due`]。
     #[cfg(feature = "bt")]
     last_seed_time_persist: Mutex<std::time::Instant>,
     /// 活动做种者的任务行事实缓存，供 [`Self::tick_seeding_upload`] 高频发帧
     /// 而不读库；求值 tick 写库后整体刷新，采样时剔除已不在做种的项。
     #[cfg(feature = "bt")]
     seed_row_totals: Mutex<HashMap<String, SeedRowTotals>>,
+    #[cfg(feature = "bt")]
+    seed_settlement: tokio::sync::Mutex<seeding::Settlement>,
     /// BT 会话进入「仅因暂停中的未完成任务而保活」空闲期的起点（内存级）。
     /// `None` = 不在该空闲期。超过 [`BT_SESSION_PAUSED_IDLE_GRACE`] 后释放会话，
     /// 见 [`decide_bt_session_release`]。
     #[cfg(feature = "bt")]
     bt_paused_idle_since: Option<std::time::Instant>,
+    /// 当前会话挂载任务持有副本；最后归还后由原 tick 复查一次。
+    #[cfg(feature = "bt")]
+    seed_mount_activity: Option<Arc<()>>,
     /// 已完成 BT 任务的在途完整性校验（删除任务 / 关停时取消）。
     #[cfg(feature = "bt")]
     integrity_checks: crate::task_jobs::TaskJobs,
@@ -5546,6 +5217,8 @@ pub struct DownloadManager {
     bt_moves: crate::task_jobs::TaskJobs,
     #[cfg(all(feature = "bt", feature = "plugins"))]
     bt_archive_results: Arc<tokio::sync::Mutex<HashMap<String, bt_archive::WorkResult>>>,
+    #[cfg(all(feature = "bt", feature = "plugins"))]
+    archive_workers: bt_archive::Workers,
     /// 在途文件哈希作业（按需与下载完成后自动；删除任务 / 关停时取消）。
     file_hash_jobs: crate::task_jobs::TaskJobs,
     /// 下载完成后自动计算哈希所用算法（config `hash_after_download` /
@@ -5571,11 +5244,9 @@ pub struct DownloadManager {
     /// 用户可配的自动重试基础延迟（秒，config `auto_retry_delay_secs`）。
     /// 实际延迟 = base × attempt（递增）。`0` 表示无延迟立即重试。
     auto_retry_delay_secs: u64,
-    /// 延迟重试通道发送端。on_task_done 检测到可重试错误后，spawn 一个
-    /// 延迟任务将 task_id 发送到此通道，actor loop 收到后调用 resume_task。
-    retry_tx: mpsc::Sender<String>,
-    /// 延迟重试通道接收端（仅取一次，交给 actor loop）。
-    retry_rx: Option<mpsc::Receiver<String>>,
+    retries: retries::Retries,
+    restart_admissions: HashMap<String, Budget>,
+    restart_wakes: HashMap<Arc<str>, (u8, tokio::time::Instant)>,
     /// 已排程的一次性备用链路目标。resume 消费后写入对应 failover 路由标签。
     auto_failover_pending: HashMap<String, AutoFailoverTarget>,
     /// 当前自动恢复周期已尝试过的三条链路。用户手动恢复/重下会清除，
@@ -5589,7 +5260,7 @@ pub struct DownloadManager {
     ///
     /// 各下载 worker 在启动序幕占名，退出时由 `ReservedTempPath` 释放。
     /// 锁内只更新预订集合，不做 I/O。
-    reserved_temp_paths: Arc<Mutex<HashSet<std::path::PathBuf>>>,
+    reserved_temp_paths: Arc<Reservations>,
     /// In-process claims for checksum tasks; a retained handle pins the identity
     /// of a partial after its worker releases the reservation.
     checksum_preludes: HashMap<String, ChecksumClaim>,
@@ -5608,11 +5279,6 @@ pub struct DownloadManager {
     occupied_queues: HashSet<String>,
     /// 进程启动恢复（`resume_on_start`）进行中：期间登记占用但不发 `queue.started`。
     restoring_on_start: bool,
-    /// 已排程自动重试、尚未回流的任务 → 其队列 ID。判定队列是否清空时视为
-    /// 仍占用，否则重试间隙会误报一次 `queue.drained`。
-    retry_scheduled: HashMap<String, String>,
-    /// 上一次向宿主上报的「等待重试」任务数（`retry_scheduled` 大小），仅在变化时再发事件。
-    retry_pending_reported: u32,
     /// 插件管理器（Arc 共享）。`None` 直到 `install_plugin_manager` 注入。
     /// 仅 `plugins` feature 下存在；feature 关时无此字段、下载主链路零变化。
     #[cfg(feature = "plugins")]
@@ -5635,9 +5301,9 @@ pub struct DownloadManager {
     /// resolve 等待中的任务（start 携 QueuedTask，resume 为标记）。
     #[cfg(feature = "plugins")]
     pending_resolve: HashMap<String, PendingResolve>,
-    /// resume 侧再入的解析结果（on_resolve_ready → do_resume_task 传递，避免改签名）。
+    /// Keep the original queued request intact until an admitted start consumes its result.
     #[cfg(feature = "plugins")]
-    resume_applied: HashMap<String, crate::plugin::ResolveResult>,
+    resume_applied: HashMap<String, ResolvedAttempt>,
     /// 插件解析刚成功的任务的出口（on_resolve_ready 写入、紧随其后的起跑消费）：下载以
     /// 源链接定出口，Auto 下钉定解析所用的那条路径。每次解析回流覆盖，绝不跨运行保留。
     #[cfg(feature = "plugins")]
@@ -5667,6 +5333,14 @@ enum ReseedStart {
     DecidedStop,
     /// 排队态没写上，状态没变。
     Unmarked,
+}
+
+struct PendingHistory {
+    operation: String,
+    status: i32,
+    revision: i64,
+    retained: Option<crate::db::HistoryRetention>,
+    _guards: Vec<(crate::temp_file_guard::TempFileGuard, std::fs::File)>,
 }
 
 impl DownloadManager {
@@ -5701,11 +5375,9 @@ impl DownloadManager {
         };
         let client = downloader::build_client(&proxy_config, &user_agent)?;
         let (tx, rx) = mpsc::channel(8192);
-        // TaskDone 很小且每个下载 spawn 只发一次；actor 在批量删除/关停时同步
-        // 等 JoinHandle，不会消费该通道，容量必须覆盖同时结束的活跃任务数
-        // （BT 不受并发上限约束），否则 send 阻塞使 handle 永远不完成。
+        // Workers reserve a terminal slot before admission. Keep room for
+        // intermediate questions even when every running worker needs an answer.
         let (done_tx, done_rx) = mpsc::channel(8192);
-        let (retry_tx, retry_rx) = mpsc::channel(32);
         let (missing_cleanup_tx, missing_cleanup_rx) = mpsc::channel(8);
         let (retention_purge_tx, retention_purge_rx) = mpsc::channel(8);
         let (file_hash_tx, file_hash_rx) = mpsc::unbounded_channel();
@@ -5738,14 +5410,12 @@ impl DownloadManager {
             proxy_config,
             protocol_proxies: Arc::new(ProtocolProxies::default()),
             site_request_headers: None,
-            active_tasks: HashMap::new(),
-            pending_pauses: HashMap::new(),
-            awaiting_decision: HashMap::new(),
-            generation: 0,
+            runs: run_registry::Registry::default(),
             progress_tx: tx,
             progress_rx: Some(rx),
             done_tx,
             done_rx: Some(done_rx),
+            waiting_for_receipt: false,
             max_concurrent,
             pending_queue: PendingQueue::default(),
             queue_positions_dirty: false,
@@ -5779,10 +5449,14 @@ impl DownloadManager {
             cdn_max_nodes: 0, // 0 = 自动档
             queues: HashMap::new(),
             queue_limiters: HashMap::new(),
-            schedule_fired: HashMap::new(),
+            retired_limits: Vec::new(),
+            schedule_through: HashMap::new(),
+            queue_revisions: HashMap::new(),
+            interrupted_starts: Vec::new(),
             startup_reset_done: false,
+            startup_claim: None,
             suppress_bulk_broadcasts: false,
-            scanning: Arc::new(AtomicBool::new(false)),
+            scanning: Arc::default(),
             missing_file_auto_delete: false,
             missing_cleanup_tx,
             missing_cleanup_rx: Some(missing_cleanup_rx),
@@ -5796,21 +5470,20 @@ impl DownloadManager {
             retention_wake_at: None,
             priority_task_id: None,
             auto_paused_ids: Vec::new(),
-            auto_retry_counts: HashMap::new(),
             replayable_requests: HashMap::new(),
             browser_hosted_tasks: HashMap::new(),
+            pending_history: HashMap::new(),
             pending_file_unlinks: HashMap::new(),
             #[cfg(feature = "plugins")]
-            intercept_retry_counts: HashMap::new(),
-            #[cfg(feature = "plugins")]
-            intercept_retry_marks: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            retry_callbacks: HashMap::new(),
             max_auto_retries: DEFAULT_MAX_TASK_AUTO_RETRIES,
             auto_retry_delay_secs: DEFAULT_AUTO_RETRY_BASE_DELAY_SECS,
-            retry_tx,
-            retry_rx: Some(retry_rx),
+            retries: retries::Retries::new(sink.clone()),
+            restart_admissions: HashMap::new(),
+            restart_wakes: HashMap::new(),
             auto_failover_pending: HashMap::new(),
             auto_failover_attempts: HashMap::new(),
-            reserved_temp_paths: Arc::new(Mutex::new(HashSet::new())),
+            reserved_temp_paths: Arc::default(),
             checksum_preludes: HashMap::new(),
             sink,
             selector,
@@ -5818,20 +5491,24 @@ impl DownloadManager {
             webhook,
             occupied_queues: HashSet::new(),
             restoring_on_start: false,
-            retry_scheduled: HashMap::new(),
-            retry_pending_reported: 0,
             #[cfg(feature = "bt")]
             last_seed_time_persist: Mutex::new(std::time::Instant::now()),
             #[cfg(feature = "bt")]
             seed_row_totals: Mutex::new(HashMap::new()),
             #[cfg(feature = "bt")]
+            seed_settlement: Default::default(),
+            #[cfg(feature = "bt")]
             bt_paused_idle_since: None,
+            #[cfg(feature = "bt")]
+            seed_mount_activity: None,
             #[cfg(feature = "bt")]
             integrity_checks: crate::task_jobs::TaskJobs::default(),
             #[cfg(feature = "bt")]
             bt_moves: crate::task_jobs::TaskJobs::default(),
             #[cfg(all(feature = "bt", feature = "plugins"))]
             bt_archive_results: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            #[cfg(all(feature = "bt", feature = "plugins"))]
+            archive_workers: bt_archive::Workers::default(),
             file_hash_jobs: crate::task_jobs::TaskJobs::default(),
             task_limiters: HashMap::new(),
             scheduled_tasks: HashMap::new(),
@@ -5870,6 +5547,20 @@ impl DownloadManager {
         self.progress_rx.take()
     }
 
+    /// Take the sole FIFO consumer and enable acknowledged transfer accounting.
+    ///
+    /// ```no_run
+    /// # fn bind(manager: &mut fluxdown_engine::download_manager::DownloadManager) {
+    /// let reporter = manager.take_ordered_progress().unwrap();
+    /// assert!(manager.take_progress_rx().is_none());
+    /// # }
+    /// ```
+    pub fn take_ordered_progress(&mut self) -> Option<OrderedProgress> {
+        let rx = self.progress_rx.take()?;
+        self.runs.bind_progress(self.progress_tx.downgrade());
+        Some(OrderedProgress::new(rx))
+    }
+
     /// Take the receiver for task-done notifications.
     /// The actor loop should select on this to clean up `active_tokens`.
     pub fn take_done_rx(&mut self) -> Option<mpsc::Receiver<TaskDone>> {
@@ -5878,15 +5569,12 @@ impl DownloadManager {
 
     /// Take the receiver for delayed auto-retry notifications.
     /// The actor loop should select on this to resume stalled tasks.
-    pub fn take_retry_rx(&mut self) -> Option<mpsc::Receiver<String>> {
-        self.retry_rx.take()
+    pub fn take_retry_rx(&mut self) -> Option<mpsc::Receiver<Arc<str>>> {
+        self.retries.take_rx()
     }
 
-    /// Take the receiver for file-missing auto-cleanup batches.
-    /// The actor loop should select on this and delete the reported task
-    /// records (config `file_missing_action` == `"delete"`). 宿主不取时
-    /// 通道会被填满，扫描侧的 `try_send` 静默失败——行为安全。
-    pub fn take_missing_cleanup_rx(&mut self) -> Option<mpsc::Receiver<Vec<String>>> {
+    /// Take the resident consumer's wakeup channel. Work remains in the library.
+    pub fn take_missing_cleanup_rx(&mut self) -> Option<mpsc::Receiver<()>> {
         self.missing_cleanup_rx.take()
     }
 
@@ -6254,6 +5942,9 @@ impl DownloadManager {
         let subject_url = req.url.clone();
         let (plan, routes) = routing;
         let db = self.db.clone();
+        if self.host_stopping() {
+            return;
+        }
         handle.spawn(async move {
             let mut identity = identity;
             // 多插件冲突待选：首次 resolve 前定案（站点默认 / 无人值守回退 / 询问用户），
@@ -6277,11 +5968,15 @@ impl DownloadManager {
                     ) => c,
                     _ = cancel.cancelled() => return,
                 };
+                if cancel.is_cancelled() {
+                    return;
+                }
                 match choice {
                     Ok(crate::plugin::routing::ResolverChoice::Use(chosen)) => identity = chosen,
                     Ok(crate::plugin::routing::ResolverChoice::Cancelled) => {
                         if tx
                             .send(ResolveOutcome {
+                                producer_revision: None,
                                 task_id,
                                 identity,
                                 kind,
@@ -6301,6 +5996,7 @@ impl DownloadManager {
                     Err(error) => {
                         if tx
                             .send(ResolveOutcome {
+                                producer_revision: None,
                                 task_id,
                                 identity,
                                 kind,
@@ -6319,75 +6015,42 @@ impl DownloadManager {
                     }
                 }
             }
+            let binding = db.resolver_binding(&task_id).await;
+            let producer_revision = match &binding {
+                Ok((bound, revision, 0)) if bound == &identity && !bound.is_empty() => {
+                    Some(*revision)
+                }
+                _ => None,
+            };
             // 同一占位 / 世代 / 取消令牌下按出口计划逐步解析：Auto 断在网络层时换路重跑，
             // 窗口内暂停 / 取消 / 删除照常丢弃整个 future。选择框只在成功后出现，重跑不重复询问。
-            let retry_request = routes.may_retry().then(|| req.clone());
-            let (mut result, mut egress) = tokio::select! {
-                r = resolve_route::attempt(&pm, &identity, req, plan) => r,
-                _ = cancel.cancelled() => return,
+            let (result, egress, cancelled) = if let Err(error) = binding {
+                (
+                    Err(crate::plugin::PluginError::Runtime(format!(
+                        "resolver binding: {error:#}"
+                    ))),
+                    Default::default(),
+                    None,
+                )
+            } else if producer_revision.is_none() {
+                (Ok(None), Default::default(), None)
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    r = resolve_route::resolve((plan, &routes), &pm, &identity, req,
+                        (!unattended).then_some(selector.as_ref()),
+                        async { crate::media_output::OutputPlan::load(&db).await.container }) => r,
+                }
             };
-            // 多变体收敛：在 off-actor worker 内 await 用户选择（不阻塞 actor），
-            // 收敛为单一直链后再回流。stale 场景由 on_resolve_ready 世代守卫兜底。
-            // 用户关闭选择框时回流取消，不切换出口。
-            // 二段解析（resolver_item 非空）与无人值守任务（tasks.unattended，
-            // RSS/免打扰接管）绝不弹选择框：静默取默认变体（引擎自动裂变场景
-            // 不为 N 个子任务弹 N 个选择框，A1 契约）。
-            let mut cancelled = None;
-            let mut choice = None;
+            // A synchronous plugin can finish in the same poll that another thread
+            // revokes the reservation. select! only checked the token before that poll.
             if cancel.is_cancelled() {
                 return;
             }
-            if let Ok(Some(res)) = &mut result
-                && (!res.variants.is_empty() || res.audio_url.is_some())
-            {
-                let container = crate::media_output::OutputPlan::load(&db).await.container;
-                resolve_route::align_output_container(res, &container);
-            }
-            if let Ok(Some(res)) = &mut result
-                && !res.variants.is_empty()
-            {
-                if second_stage || unattended {
-                    choice = collapse_resolve_variants_silent(res, retry_request.is_some());
-                } else {
-                    let selected = tokio::select! {
-                        c = collapse_resolve_variants(&task_id, res, selector.as_ref(), retry_request.is_some()) => c,
-                        _ = cancel.cancelled() => return,
-                    };
-                    match selected {
-                        Ok(selected) => choice = selected,
-                        Err(()) => {
-                            cancelled = Some(crate::plugin::CancelReason::VariantSelectionCancelled);
-                        }
-                    }
-                }
-            }
-            if cancelled.is_none()
-                && let Some(req) = retry_request
-                && let Ok(Some(res)) = &result
-                && let Some(protocol) = routes.retry_protocol(&subject_url, res)
-            {
-                // The source link may not reveal the final downloader. Resolve it
-                // once on the real protocol's exit before consuming a signed link.
-                let (replacement, replacement_egress) = tokio::select! {
-                    r = async {
-                        let plan = routes.retry_plan(&subject_url, protocol).await;
-                        resolve_route::attempt(&pm, &identity, req, plan).await
-                    } => r,
-                    _ = cancel.cancelled() => return,
-                };
-                let container = crate::media_output::OutputPlan::load(&db).await.container;
-                result = replacement.and_then(|mut res| {
-                    if let Some(res) = &mut res {
-                        resolve_route::align_output_container(res, &container);
-                    }
-                    resolve_route::accept_retry(
-                        &subject_url, res, choice.as_ref(), protocol, &routes.overrides,
-                    )
-                });
-                egress = replacement_egress;
-            }
             if tx
                 .send(ResolveOutcome {
+                    producer_revision,
                     task_id,
                     identity,
                     kind,
@@ -6423,7 +6086,7 @@ impl DownloadManager {
         task_id: &str,
         source_url: &str,
         proxy_url: &str,
-        has_audio: bool,
+        source: resolve_route::OriginalRequest,
     ) -> (
         Result<crate::plugin::call_egress::EgressPlan, crate::plugin::PluginError>,
         resolve_route::ResolverRoutes,
@@ -6447,7 +6110,7 @@ impl DownloadManager {
                 forced,
                 tried: &tried,
             },
-            has_audio,
+            source,
         )
     }
 
@@ -6517,10 +6180,51 @@ impl DownloadManager {
         (None, pending, None, self.site_user_agent_rules.clone())
     }
 
+    #[cfg(feature = "plugins")]
+    async fn take_resolved_attempt(
+        &mut self,
+        id: &str,
+    ) -> Result<(String, Option<ResolvedAttempt>), DbError> {
+        let attempt = self.resume_applied.remove(id);
+        let binding = self.db.resolver_binding(id).await;
+        if let Ok((bound, revision, 0)) = &binding
+            && let Some(attempt) = attempt
+            && !bound.is_empty()
+            && *bound == attempt.producer
+            && *revision == attempt.revision
+        {
+            if let Some(metadata) = attempt
+                .result
+                .as_ref()
+                .and_then(|r| r.archive_metadata.as_ref())
+                && let Err(error) =
+                    crate::category_route::persist_archive_metadata(&self.db, id, metadata).await
+            {
+                crate::logger::report_warning(
+                    "download-manager",
+                    "persist archive metadata",
+                    &error,
+                );
+            }
+            return Ok((attempt.producer.clone(), Some(attempt)));
+        }
+        self.resolved_egress.remove(id);
+        let (bound, _, pending) = binding?;
+        if pending != 0 && bound.is_empty() {
+            return Err(DbError::InvalidConfig("missing pending resolver".into()));
+        }
+        Ok((bound, None))
+    }
+
     /// 先复查 DB 生命周期，再按结果分派。
     #[cfg(feature = "plugins")]
-    async fn handle_resolve_ready(&mut self, out: ResolveOutcome) {
+    async fn handle_resolve_ready(&mut self, mut out: ResolveOutcome) {
         let task_id = out.task_id.clone();
+        if self.host_stopping() {
+            self.clear_pending_resolve(&task_id);
+            self.runs.retire_active(&task_id, out.generation);
+            return;
+        }
         // 世代守卫：pending 条目必须与本 outcome 同世代才可再入。
         // - 用户在 resolve 窗口内 pause/cancel/delete 均经 clear_pending_resolve 移除条目
         //   （见 pause_task/cancel_task/delete_task）→ pending 为空，outcome stale；
@@ -6535,17 +6239,39 @@ impl DownloadManager {
             .get(&task_id)
             .map(PendingResolve::generation);
         if pending_gen != Some(out.generation) {
-            if self
-                .active_tasks
-                .get(&task_id)
-                .is_some_and(|e| e.generation == out.generation)
-            {
-                self.active_tasks.remove(&task_id);
+            if self.runs.retire_active(&task_id, out.generation) {
                 self.drain_queue().await;
             }
             return;
         }
+        if !self.runs.current(&task_id, out.generation) {
+            self.pending_resolve.remove(&task_id);
+            return;
+        }
         self.absorb_resolve_egress(&task_id, &out);
+        if !out.egress.failed.is_empty() {
+            let tried = self
+                .auto_failover_attempts
+                .get(&task_id)
+                .map_or(0, AutoFailoverAttempts::mask);
+            let saved = match self.retry_snapshot(&task_id).await {
+                Some(expected) if !expected.blocked => {
+                    let delta = tried & !expected.routes;
+                    delta == 0
+                        || self
+                            .approve_retry(&task_id, &expected, Charge::ResolverRoutes(delta))
+                            .await
+                            .is_some()
+                }
+                _ => false,
+            };
+            if !saved {
+                self.resolved_egress.remove(&task_id);
+                out.result = Err(crate::plugin::PluginError::Runtime(
+                    "cannot settle resolver routes".into(),
+                ));
+            }
+        }
         // 用户在变体 / 插件选择弹窗点关闭/取消 → 任务暂停（与「文件已存在」取消、BT 文件
         // 选择取消同一语义）：请求上下文都在库里，恢复时 begin_resolve_resume 重新解析并
         // 再次询问。放在世代守卫之后：确认本 outcome 拥有当前 pending 条目才动手。
@@ -6563,7 +6289,7 @@ impl DownloadManager {
             Ok(Some(t)) => t,
             _ => {
                 self.pending_resolve.remove(&task_id);
-                self.active_tasks.remove(&task_id);
+                self.runs.retire_active(&task_id, out.generation);
                 self.drain_queue().await;
                 return;
             }
@@ -6571,15 +6297,25 @@ impl DownloadManager {
 
         match out.result {
             Ok(mut applied) => {
-                if let Some(metadata) = applied.as_ref().and_then(|result| {
-                    result
-                        .manifest
-                        .as_ref()
-                        .and_then(|manifest| manifest.archive_metadata.as_ref())
-                        .or(result.archive_metadata.as_ref())
-                }) && let Err(error) =
-                    crate::category_route::persist_archive_metadata(&self.db, &task_id, metadata)
-                        .await
+                if applied.as_ref().is_some_and(|r| r.manifest.is_some())
+                    && !matches!(self.db.resolver_binding(&task_id).await,
+                        Ok((ref bound, revision, 0)) if *bound == out.identity && Some(revision) == out.producer_revision)
+                {
+                    applied = None;
+                    out.producer_revision = None;
+                }
+                if applied.as_ref().is_some_and(|r| r.manifest.is_some())
+                    && let Some(metadata) = applied.as_ref().and_then(|result| {
+                        result
+                            .manifest
+                            .as_ref()
+                            .and_then(|manifest| manifest.archive_metadata.as_ref())
+                            .or(result.archive_metadata.as_ref())
+                    })
+                    && let Err(error) = crate::category_route::persist_archive_metadata(
+                        &self.db, &task_id, metadata,
+                    )
+                    .await
                 {
                     crate::logger::report_warning(
                         "download-manager",
@@ -6591,7 +6327,7 @@ impl DownloadManager {
                 let has_manifest = applied.as_ref().is_some_and(|r| r.manifest.is_some());
                 if task.html_only && has_manifest {
                     self.clear_pending_resolve(&task_id);
-                    self.active_tasks.remove(&task_id);
+                    self.runs.retire_active(&task_id, out.generation);
                     persist_task_failure(
                         &task_id,
                         downloader::HTML_RESPONSE_CHANGED_MESSAGE.into(),
@@ -6604,10 +6340,11 @@ impl DownloadManager {
                 }
                 // A resolver may expand an ordinary download into a manifest.
                 if has_manifest {
-                    self.pending_resolve.remove(&task_id);
-                    self.active_tasks.remove(&task_id);
-                    if let Some(res) = applied {
-                        self.apply_manifest_fission(task, out.identity, res).await;
+                    let pending = self.pending_resolve.remove(&task_id);
+                    self.runs.retire_active(&task_id, out.generation);
+                    if let (Some(res), Some(pending)) = (applied, pending) {
+                        self.apply_manifest_fission(task, out.identity, res, pending.revision())
+                            .await;
                     }
                     return;
                 }
@@ -6629,51 +6366,45 @@ impl DownloadManager {
                             .find_map(|name| {
                                 naming::complete_extension_from_name(&task.file_name, name)
                             })
-                            .unwrap_or(task.file_name),
+                            .unwrap_or_else(|| task.file_name.clone()),
                     );
                 }
                 // Ok(Some) = 改写；Ok(None) = 放行（用原 url）。
+                if let Some(revision) = out.producer_revision {
+                    self.resume_applied.insert(
+                        task_id.clone(),
+                        ResolvedAttempt {
+                            producer: out.identity,
+                            revision,
+                            result: applied,
+                        },
+                    );
+                } else {
+                    self.resolved_egress.remove(&task_id);
+                }
                 match out.kind {
                     ResolveKind::Start => {
                         if let Some(PendingResolve::Start { mut queued, .. }) =
                             self.pending_resolve.remove(&task_id)
                         {
-                            // 以实际解析的插件为准（起跑前重选可能已改绑），请求补丁归属它。
-                            queued.resolver_plugin_id = out.identity.clone();
-                            // 解析窗口内插件被卸载会清掉 DB 绑定。普通任务：丢弃结果、按原始
-                            // 链接继续（卸载语义）。二段解析任务的链接是分享页，绝不能直接下载：
-                            // 交回 do_start_task 的守卫重新绑定（无可用插件则 fail-closed）。
-                            let unbound = self
-                                .db
-                                .get_task_resolver(&task_id)
-                                .await
-                                .is_ok_and(|bound| bound.is_empty());
-                            if unbound {
-                                queued.resolver_plugin_id.clear();
-                                if queued.resolver_item.is_empty() {
-                                    queued.resolved = true;
-                                } else {
-                                    self.active_tasks.remove(&task_id);
-                                }
-                            } else {
-                                if let Some(res) = applied {
-                                    apply_resolve_to_queued(&mut queued, res);
-                                }
-                                queued.resolved = true;
+                            if !self.runs.retire_active(&task_id, out.generation) {
+                                return;
                             }
-                            self.do_start_task(*queued).await;
+                            queued.resolved = true;
+                            self.pending_queue.push_front(*queued);
+                            self.queue_positions_dirty = true;
                             self.drain_queue().await;
                         }
                     }
                     ResolveKind::Resume => {
                         self.pending_resolve.remove(&task_id);
-                        self.active_tasks.remove(&task_id);
-                        // Some(res) 改写；None → 空 ResolveResult 表示放行（用原 url）。
-                        // 经 resume_applied 字段传给 do_resume_task（避免改其签名/所有调用点）；
-                        // do_resume_task 体首无条件取走该条目（含 DB 绑定已被卸载清空的分支）。
-                        self.resume_applied
-                            .insert(task_id.clone(), applied.unwrap_or_default());
-                        self.do_resume_task(&task_id).await;
+                        if !self.runs.retire_active(&task_id, out.generation) {
+                            return;
+                        }
+                        // Re-enter with the original slot priority, but respect any
+                        // limit change or mailbox pressure during resolution.
+                        self.pending_queue.push_front(QueuedTask::for_resume(task));
+                        self.queue_positions_dirty = true;
                         self.drain_queue().await;
                     }
                 }
@@ -6719,7 +6450,7 @@ impl DownloadManager {
                     seeding_time_secs: task.seeding_time_secs,
                 });
                 self.pending_resolve.remove(&task_id);
-                self.active_tasks.remove(&task_id);
+                self.runs.retire_active(&task_id, out.generation);
                 self.drain_queue().await;
             }
         }
@@ -6738,6 +6469,7 @@ impl DownloadManager {
         task: TaskInfo,
         identity: String,
         res: crate::plugin::ResolveResult,
+        revision: i64,
     ) {
         let task_id = task.task_id.clone();
         let Some(manifest) = res.manifest else {
@@ -6819,12 +6551,23 @@ impl DownloadManager {
                 return;
             }
         };
-        let route = crate::category_route::CategoryRoute::from_column(&task_id, &route_column)
-            .filter(|route| !route.base_dir.is_empty());
+        let route = match crate::category_route::CategoryRoute::try_from_column(&route_column) {
+            Ok(route) => route.filter(|route| !route.base_dir.is_empty()),
+            Err(error) => {
+                persist_task_failure(&task_id, error, &self.db, &self.progress_tx).await;
+                self.drain_queue().await;
+                return;
+            }
+        };
         let manifest_base = route
             .as_ref()
             .map_or(task.save_dir.as_str(), |route| route.base_dir.as_str());
 
+        if let Err(error) = crate::category_route::validate_directory(manifest_base) {
+            persist_task_failure(&task_id, error, &self.db, &self.progress_tx).await;
+            self.drain_queue().await;
+            return;
+        }
         if manifest.items.len() == 1 {
             let item = &manifest.items[0];
             let file_name = if task.properties.name_explicit && !task.file_name.is_empty() {
@@ -6848,6 +6591,12 @@ impl DownloadManager {
                 ),
                 _ => (join_manifest_path(manifest_base, &item.path), ""),
             };
+            if let Err(error) = self.db.hold_destinations([new_save_dir.as_str()]).await {
+                persist_task_failure(&task_id, error.to_string(), &self.db, &self.progress_tx)
+                    .await;
+                self.drain_queue().await;
+                return;
+            }
             if let Err(e) = self
                 .db
                 .rewrite_task_for_item(
@@ -6954,16 +6703,27 @@ impl DownloadManager {
         });
         let group_base_dir = if let Some(route) = route.as_ref() {
             let interceptor = self.task_interceptor(&task_id, &task.url, &task.url).await;
-            crate::category_route::archive_group_root(
+            match crate::category_route::archive_group_root(
+                &self.db,
                 &fallback_group_dir,
-                &group_name,
-                &group_items,
-                &task.url,
-                root_metadata,
+                crate::category_route::ArchiveGroup {
+                    name: &group_name,
+                    items: &group_items,
+                    source: &task.url,
+                    metadata: root_metadata,
+                },
                 route,
                 interceptor.as_ref(),
             )
             .await
+            {
+                Ok(directory) => directory,
+                Err(error) => {
+                    persist_task_failure(&task_id, error, &self.db, &self.progress_tx).await;
+                    self.drain_queue().await;
+                    return;
+                }
+            }
         } else {
             fallback_group_dir
         };
@@ -6973,12 +6733,10 @@ impl DownloadManager {
             join_manifest_path(&group_save_dir, &rel)
         };
 
-        let total_size: i64 = manifest
-            .items
-            .iter()
-            .map(|it| it.size.unwrap_or(0).max(0))
-            .sum();
-        let over_threshold = total_size > FISSION_AUTO_START_MAX_TOTAL_BYTES;
+        let over_threshold = fission_limit::exceeds_limit(
+            manifest.items.iter().map(|item| item.size),
+            FISSION_AUTO_START_MAX_TOTAL_BYTES,
+        );
         let status = if over_threshold { 2 } else { 0 };
 
         let mother_item = &manifest.items[0];
@@ -7014,7 +6772,17 @@ impl DownloadManager {
             siblings,
         };
 
-        if let Err(e) = self.db.fission_into_group(&spec).await {
+        let result = self.db.commit_fission(&spec, Some(revision)).await;
+        if matches!(result, Ok(false)) {
+            self.drain_queue().await;
+            return;
+        }
+        if let Err(e) = result {
+            if matches!(e, crate::db::DbError::CreationUnknown(_)) {
+                crate::logger::report_error("download-manager", "manifest commit unknown", &e);
+                self.drain_queue().await;
+                return;
+            }
             let msg = format!("裂变失败: {e}");
             if let Err(error) = self.db.update_task_status(&task_id, 4, &msg).await {
                 crate::logger::report_error("download-manager", "persist task state", &error);
@@ -7125,29 +6893,6 @@ impl DownloadManager {
         self.broadcast_queue_positions();
     }
 
-    /// 登记一个已排程的重试（自动重试 / 备用链路 / 插件 `requestRetry` 共用）。
-    /// 集合大小变化时向宿主上报 `RetryPendingChanged`。
-    fn retry_schedule(&mut self, task_id: &str, queue_id: String) {
-        self.retry_scheduled.insert(task_id.to_string(), queue_id);
-        self.report_retry_pending();
-    }
-
-    /// 撤销任务的重试排程（重试已落地、手动暂停/恢复/删除抢先等）。
-    fn retry_unschedule(&mut self, task_id: &str) {
-        if self.retry_scheduled.remove(task_id).is_some() {
-            self.report_retry_pending();
-        }
-    }
-
-    /// 「等待重试」集合大小与上次上报不同时发出 `RetryPendingChanged`。
-    fn report_retry_pending(&mut self) {
-        let count = u32::try_from(self.retry_scheduled.len()).unwrap_or(u32::MAX);
-        if count != self.retry_pending_reported {
-            self.retry_pending_reported = count;
-            self.sink.emit(EngineEvent::RetryPendingChanged { count });
-        }
-    }
-
     #[cfg(feature = "plugins")]
     fn defer_failure_diagnostic(
         &mut self,
@@ -7209,7 +6954,7 @@ impl DownloadManager {
 
     #[cfg(feature = "plugins")]
     async fn current_failure_for_diagnostic(&self, task_id: &str) -> Option<TaskInfo> {
-        if self.active_tasks.contains_key(task_id) || self.retry_scheduled.contains_key(task_id) {
+        if self.runs.active(task_id) || self.retries.is_pending(task_id) {
             return None;
         }
         match self.db.load_task_by_id(task_id).await {
@@ -7229,8 +6974,21 @@ impl DownloadManager {
     #[cfg(feature = "plugins")]
     pub async fn handle_plugin_retry_event(&mut self, event: PluginRetryEvent) {
         let (task_id, generation, settled) = match event {
-            PluginRetryEvent::Retry { task_id, delay_ms } => {
-                self.plugin_request_retry(&task_id, delay_ms).await;
+            PluginRetryEvent::Retry {
+                task_id,
+                delay_ms,
+                generation,
+                interceptor,
+            } => {
+                if self
+                    .retry_callbacks
+                    .get(&task_id)
+                    .is_some_and(|(owner, _)| *owner == generation)
+                    && let Some((_, expected)) = self.retry_callbacks.remove(&task_id)
+                {
+                    self.request_failure_retry(&task_id, delay_ms, interceptor, expected)
+                        .await;
+                }
                 return;
             }
             PluginRetryEvent::FailurePending {
@@ -7251,10 +7009,11 @@ impl DownloadManager {
         }
         if settled {
             self.pending_failure_diagnostics.remove(&task_id);
+            self.retry_callbacks.remove(&task_id);
         }
         if let Some(task) = self.current_failure_for_diagnostic(&task_id).await {
             if settled {
-                let retries = self.auto_retry_counts.get(&task_id).copied().unwrap_or(0);
+                let retries = self.retries.auto_attempt(&task_id).unwrap_or(0);
                 log_terminal_task_failure(&task, generation, retries);
             } else if let Some(pending) = self.pending_failure_diagnostics.get_mut(&task_id) {
                 log_pending_task_failure(&task, generation, "callback_deadline");
@@ -7263,22 +7022,65 @@ impl DownloadManager {
         }
     }
 
-    /// 插件 onError 命令式重试（actor 上下文，复用 auto_retry 账本限流）。
+    async fn retry_snapshot(&mut self, id: &str) -> Option<Budget> {
+        if self.db.pending_restart(id).is_some() {
+            return None;
+        }
+        match crate::recording::store::spent(&self.db, id).await {
+            Ok(budget) => Some(budget),
+            Err(error) => {
+                crate::logger::report_error("download-manager", "read retry cycle", &error);
+                self.retries.block_cycle(id);
+                None
+            }
+        }
+    }
+
+    async fn approve_retry(
+        &mut self,
+        id: &str,
+        expected: &Budget,
+        charge: Charge,
+    ) -> Option<Budget> {
+        if self.retries.awaiting_decision(id)
+            || self.retries.is_blocked(id)
+            || self.retries.is_pending(id)
+            || !retry_cycle::allows(expected, charge, self.max_auto_retries)
+        {
+            return None;
+        }
+        match self.db.charge_retry(id, expected, charge).await {
+            Ok(approved) => Some(approved),
+            Err(error) => {
+                crate::logger::report_error("download-manager", "settle retry charge", &error);
+                self.retries.block_cycle(id);
+                None
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "plugins"))]
+    pub(crate) async fn plugin_request_retry(&mut self, task_id: &str, delay_ms: u64) {
+        if let Some(expected) = self.retry_snapshot(task_id).await {
+            self.request_failure_retry(task_id, delay_ms, false, expected)
+                .await;
+        }
+    }
+
     #[cfg(feature = "plugins")]
-    pub async fn plugin_request_retry(&mut self, task_id: &str, delay_ms: u64) {
-        let from_interceptor = self
-            .intercept_retry_marks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(task_id);
+    async fn request_failure_retry(
+        &mut self,
+        task_id: &str,
+        delay_ms: u64,
+        from_interceptor: bool,
+        expected: Budget,
+    ) {
         let max_retries = self.max_auto_retries;
         if !from_interceptor && max_retries == 0 {
             return;
         }
         // 引擎自动重试/备用链路已为这次失败排程：插件再排一次会双倍扣配额并重复恢复。
-        if self.retry_scheduled.contains_key(task_id)
-            || self.auto_failover_pending.contains_key(task_id)
-        {
+        if self.retries.is_pending(task_id) || self.auto_failover_pending.contains_key(task_id) {
             return;
         }
         let task = match self.db.load_task_by_id(task_id).await {
@@ -7297,37 +7099,28 @@ impl DownloadManager {
         else {
             return;
         };
-        if from_interceptor {
-            let count = self
-                .intercept_retry_counts
-                .entry(task_id.to_string())
-                .or_insert(0);
-            if *count >= INTERCEPT_RETRY_LIMIT {
-                log_info!("[plugin] task {} 拦截器重试已达上限，忽略", task_id);
-                return;
-            }
-            *count += 1;
-        } else {
-            let count = self
-                .auto_retry_counts
-                .entry(task_id.to_string())
-                .or_insert(0);
-            if max_retries != -1 && (*count as i32) >= max_retries {
-                log_info!("[plugin] task {} 重试已达上限，忽略 requestRetry", task_id);
-                return;
-            }
-            *count += 1;
+        if !task.request_method.is_empty() || task.error_message == CANCELLED_ERROR_MESSAGE {
+            return;
         }
-        self.retry_schedule(task_id, task.queue_id);
-        let tx = self.retry_tx.clone();
-        let tid = task_id.to_string();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            if tx.send(tid).await.is_err() {
-                // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                tracing::debug!("download-manager notification receiver closed");
-            }
-        });
+        let charge = match (from_interceptor, expected.recording) {
+            (false, _) => Charge::Auto,
+            (true, false) => Charge::Intercept,
+            (true, true) => Charge::RecordingIntercept,
+        };
+        if let Some(approved) = self.approve_retry(task_id, &expected, charge).await {
+            let delay = if max_retries == -1 && charge == Charge::Auto {
+                delay_ms.max(1000)
+            } else {
+                delay_ms
+            };
+            self.retries.install_approved(
+                task_id,
+                task.queue_id,
+                std::time::Duration::from_millis(delay),
+                approved,
+                charge,
+            );
+        }
     }
 
     /// do_start_task 体首守卫调用：占位 + 存 pending_resolve + spawn off-actor worker。
@@ -7336,26 +7129,18 @@ impl DownloadManager {
         let task_id = queued.task_id.clone();
         let identity = queued.resolver_plugin_id.clone();
         // 占位插入 active_tasks（用原始 url 算 is_bt，真实 generation/cancel_token）：
-        // resolve 期间任务可被 pause/cancel 触达、正确占并发计数；再入时被覆盖。
-        self.generation += 1;
-        let spawn_gen = self.generation;
+        // Resolve owns its slot until the matching result retires the placeholder.
         let is_bt = is_magnet(&queued.url)
             || !queued.torrent_file_bytes.is_empty()
             || is_torrent_file_url(&queued.url);
-        let resolve_token = CancellationToken::new();
-        self.active_tasks.insert(
-            task_id.clone(),
-            ActiveTaskEntry {
-                hls_discard: None,
-                token: resolve_token.clone(),
-                generation: spawn_gen,
-                handle: None,
-                is_bt,
-                queue_id: queued.queue_id.clone(),
-                site_user_agent_rules: self.site_user_agent_rules.clone(),
-                active_identity: None,
-            },
-        );
+        let Some((spawn_gen, resolve_token)) = self.runs.begin(
+            &task_id,
+            &queued.queue_id,
+            is_bt,
+            self.site_user_agent_rules.clone(),
+        ) else {
+            return;
+        };
         let site_user_agent_rules = self.site_user_agent_rules.clone();
         let req = crate::plugin::ResolveRequest {
             task_id: task_id.clone(),
@@ -7373,19 +7158,27 @@ impl DownloadManager {
             extra_headers: queued.extra_headers.clone(),
             resolver_item: queued.resolver_item.clone(),
         };
-        let has_audio_track = queued.audio_url.is_some();
-        let plan = self.resolve_egress_plan(&task_id, &req.url, &queued.proxy_url, has_audio_track);
+        let plan = self.resolve_egress_plan(
+            &task_id,
+            &req.url,
+            &queued.proxy_url,
+            resolve_route::OriginalRequest::start(&queued),
+        );
+        let unattended = self.db.is_task_unattended(&task_id).await.unwrap_or(false);
+        let reselect = self.resolver_reselect(&task_id, &req.resolver_item).await;
+        let Some(revision) = self.mark_resolving(&task_id).await else {
+            self.runs.retire_active(&task_id, spawn_gen);
+            return;
+        };
         self.pending_resolve.insert(
             task_id.clone(),
             PendingResolve::Start {
+                revision,
                 queued: Box::new(queued),
                 generation: spawn_gen,
                 site_user_agent_rules,
             },
         );
-        let unattended = self.db.is_task_unattended(&task_id).await.unwrap_or(false);
-        let reselect = self.resolver_reselect(&task_id, &req.resolver_item).await;
-        self.mark_resolving(&task_id).await;
         self.spawn_resolve_worker(
             task_id,
             identity,
@@ -7472,14 +7265,23 @@ impl DownloadManager {
     /// resolve 开始：落库并广播「准备中」(5)，插件解析（yt-dlp 可能要数秒）期间各端
     /// 显示进行中而不是「等待中」。与下载器探测阶段同一约定：重启时
     /// `reset_incomplete_tasks_to_paused` 把 5 归为暂停并交给自动恢复。
-    /// 落库失败只记录：状态展示不阻断解析。
+    /// 未取得本轮请求修订时不派发，避免迟到的清单覆盖新请求。
     #[cfg(feature = "plugins")]
-    async fn mark_resolving(&self, task_id: &str) {
+    async fn mark_resolving(&self, task_id: &str) -> Option<i64> {
         if let Err(error) = self.db.update_task_status(task_id, 5, "").await {
             crate::logger::report_error("download-manager", "persist resolving state", &error);
-            return;
+            return None;
         }
+        let revision = self
+            .db
+            .resolving_revision(task_id)
+            .await
+            .map_err(|error| {
+                crate::logger::report_error("download-manager", "load resolving revision", &error);
+            })
+            .ok()?;
         self.emit_progress_from_db(task_id, 5, 0, "", 0).await;
+        Some(revision)
     }
 
     /// 变体 / 插件选择弹窗被用户取消：任务暂停（不发 `task.paused` webhook——这是关闭
@@ -7579,25 +7381,30 @@ impl DownloadManager {
                 return;
             }
         };
+        let method = match self.db.load_task_request_method(task_id).await {
+            Ok(method) => method,
+            Err(error) => {
+                persist_task_failure(
+                    task_id,
+                    format!("load request method: {error}"),
+                    &self.db,
+                    &self.progress_tx,
+                )
+                .await;
+                return;
+            }
+        };
         // 对称占位：resolve-wait 期间 task 须在 active_tasks，否则 resume_task_inner
         // 重入检查恒 false，resumeAll/双击/自动重试会并发 spawn 第二个 resolve。
-        self.generation += 1;
-        let spawn_gen = self.generation;
         let is_bt = is_bt_url(&task.url);
-        let resolve_token = CancellationToken::new();
-        self.active_tasks.insert(
-            task_id.to_string(),
-            ActiveTaskEntry {
-                hls_discard: None,
-                token: resolve_token.clone(),
-                generation: spawn_gen,
-                handle: None,
-                is_bt,
-                queue_id: task.queue_id.clone(),
-                site_user_agent_rules: self.site_user_agent_rules.clone(),
-                active_identity: None,
-            },
-        );
+        let Some((spawn_gen, resolve_token)) = self.runs.begin(
+            task_id,
+            &task.queue_id,
+            is_bt,
+            self.site_user_agent_rules.clone(),
+        ) else {
+            return;
+        };
         let site_user_agent_rules = self.site_user_agent_rules.clone();
         let req = crate::plugin::ResolveRequest {
             task_id: task_id.to_string(),
@@ -7615,16 +7422,25 @@ impl DownloadManager {
             extra_headers,
             resolver_item,
         };
-        let plan = self.resolve_egress_plan(task_id, &req.url, &task.proxy_url, false);
+        let plan = self.resolve_egress_plan(
+            task_id,
+            &req.url,
+            &task.proxy_url,
+            resolve_route::OriginalRequest::resume(&method, task.hls_hint),
+        );
+        let reselect = self.resolver_reselect(task_id, &req.resolver_item).await;
+        let Some(revision) = self.mark_resolving(task_id).await else {
+            self.runs.retire_active(task_id, spawn_gen);
+            return;
+        };
         self.pending_resolve.insert(
             task_id.to_string(),
             PendingResolve::Resume {
+                revision,
                 generation: spawn_gen,
                 site_user_agent_rules,
             },
         );
-        let reselect = self.resolver_reselect(task_id, &req.resolver_item).await;
-        self.mark_resolving(task_id).await;
         self.spawn_resolve_worker(
             task_id.to_string(),
             identity,
@@ -7852,6 +7668,9 @@ impl DownloadManager {
             let queue_kbps = self.queues.get(qid).map_or(0, |q| q.speed_limit_kbps);
             limiter.set_limit(self.queue_limit_bps(queue_kbps));
         }
+        let cap = self.throttle_download_limit_bps;
+        self.retired_limits
+            .retain(|(binding, kbps)| binding.refresh(Self::queue_rate(*kbps, effective_dl, cap)));
         #[cfg(feature = "bt")]
         if let Some(bt) = &self.bt_session {
             bt.set_speed_limit(effective_dl);
@@ -7948,6 +7767,7 @@ impl DownloadManager {
         self.auto_failover_attempts.clear();
         crate::route_health::clear_all(&self.db);
         if egress_changed {
+            self.rss.invalidate_torrent_jobs(None);
             self.reconnect_global_proxy_tasks(old_rules.as_deref())
                 .await;
         }
@@ -7966,12 +7786,7 @@ impl DownloadManager {
         &mut self,
         old_rules: Option<&crate::proxy_rules::ProxyRuleSet>,
     ) {
-        let running: Vec<String> = self
-            .active_tasks
-            .iter()
-            .filter(|(_, entry)| entry.handle.is_some() && !entry.is_bt)
-            .map(|(task_id, _)| task_id.clone())
-            .collect();
+        let running: Vec<String> = self.runs.proxy_workers().cloned().collect();
         for task_id in running {
             let task = match self.db.load_task_by_id(&task_id).await {
                 Ok(Some(task)) => task,
@@ -8012,7 +7827,7 @@ impl DownloadManager {
             );
             // 静默暂停保留槽位与 Boost，随后的恢复在旧 writer 退出（TaskDone）后起飞。
             self.pause_task_for_reconnect(&task_id).await;
-            self.resume_task(&task_id).await;
+            self.resume_task_inner(&task_id).await;
         }
     }
 
@@ -8035,8 +7850,8 @@ impl DownloadManager {
             || is_bt_url(url)
             || is_ed2k_url(url)
             || task.hls_hint
-            || hls_downloader::is_hls_url(url)
-            || dash_downloader::is_dash_url(url)
+            || crate::source_kind::is_hls_url(url)
+            || crate::source_kind::is_dash_url(url)
         {
             return Ok(false);
         }
@@ -8107,7 +7922,7 @@ impl DownloadManager {
             return Ok(false);
         }
         // 活跃 = 内存中有 spawn，或 DB 状态为下载中(1)/准备中(5)。
-        let was_active = self.active_tasks.contains_key(task_id) || matches!(task.status, 1 | 5);
+        let was_active = self.runs.active(task_id) || matches!(task.status, 1 | 5);
         let seg = if segments <= 0 { 0 } else { segments };
 
         // eD2K：线程数只是「同时连接的源数」上限，调度循环在每个调度点读取，交给运行中的
@@ -8115,7 +7930,10 @@ impl DownloadManager {
         // 无法重新申请。
         #[cfg(feature = "ed2k")]
         if is_ed2k_url(&task.url) {
-            self.db.update_task_segments(task_id, seg).await?;
+            self.runs
+                .control_db(&self.db, task_id)
+                .update_task_segments(task_id, seg)
+                .await?;
             let live = crate::ed2k::status::set_task_segments(task_id, seg);
             log_info!(
                 "[manager] ed2k task {} 同时连接源数已改为 {}（running={}）",
@@ -8126,6 +7944,16 @@ impl DownloadManager {
             return Ok(true);
         }
 
+        // Non-GET transfers are single-stream regardless of this preference.
+        // Reconnecting would submit the captured transaction a second time.
+        if !task.request_method.is_empty() {
+            self.runs
+                .control_db(&self.db, task_id)
+                .update_task_segments(task_id, seg)
+                .await?;
+            return Ok(true);
+        }
+
         // 活跃任务：先暂停当前 spawn（取消 + 落 paused），改配置后再恢复，
         // 让新 worker_cap 立即生效。全程在 current_thread actor 内串行，无竞态。
         // 静默暂停——这是实现细节，用户看到的是「改了线程数」，不是「暂停了」；
@@ -8133,7 +7961,12 @@ impl DownloadManager {
         if was_active {
             self.pause_task_for_reconnect(task_id).await;
         }
-        if let Err(e) = self.db.update_task_segments(task_id, seg).await {
+        if let Err(e) = self
+            .runs
+            .control_db(&self.db, task_id)
+            .update_task_segments(task_id, seg)
+            .await
+        {
             // 放弃恢复：任务停在暂停态。
             if was_active {
                 self.abandon_reconnect_resume(task_id).await;
@@ -8147,7 +7980,7 @@ impl DownloadManager {
             was_active
         );
         if was_active {
-            self.resume_task(task_id).await;
+            self.resume_task_inner(task_id).await;
         }
         Ok(true)
     }
@@ -8206,7 +8039,7 @@ impl DownloadManager {
         }
         if task.proxy_url == proxy_url {
             if task.status == 4 {
-                self.resume_task(task_id).await;
+                self.resume_task_inner(task_id).await;
             }
             return Ok(());
         }
@@ -8215,28 +8048,18 @@ impl DownloadManager {
             .update_task_proxy(task_id, proxy_url)
             .await
             .map_err(|error| format!("db: {error:#}"))?;
-        if let Some(queued) = self
-            .pending_queue
-            .items
-            .iter_mut()
-            .find(|q| q.task_id == task_id)
-        {
-            proxy_url.clone_into(&mut queued.proxy_url);
-        }
+        self.pending_queue.set_proxy(task_id, proxy_url);
         self.auto_failover_pending.remove(task_id);
         self.auto_failover_attempts.remove(task_id);
-        let active = self.active_tasks.contains_key(task_id)
-            || self
-                .pending_pauses
-                .get(task_id)
-                .is_some_and(|pending| pending.resume_requested)
+        let active = self.runs.active(task_id)
+            || self.runs.resuming(task_id)
             || matches!(task.status, 1 | 5);
         if active {
             // Cancels off-actor resolve as well: signed URLs must be resolved on the new exit.
             self.pause_task_for_reconnect(task_id).await;
         }
         if active || task.status == 4 {
-            self.resume_task(task_id).await;
+            self.resume_task_inner(task_id).await;
         }
         Ok(())
     }
@@ -8268,6 +8091,9 @@ impl DownloadManager {
         let new_client = downloader::build_client(&self.proxy_config, &ua)?;
         self.client = new_client;
         self.invalidate_system_client();
+        if self.global_user_agent != ua {
+            self.rss.invalidate_torrent_jobs(None);
+        }
         self.global_user_agent = ua;
         Ok(())
     }
@@ -8290,6 +8116,14 @@ impl DownloadManager {
 
     /// 从 config 表装载端点列表（`Engine::new` 调用一次）。
     pub async fn load_webhook_endpoints(&self) {
+        let live = match self.db.webhook_queue_ids().await {
+            Ok(ids) => ids,
+            Err(error) => {
+                crate::logger::report_warning("download-manager", "load webhook queues", &error);
+                HashSet::new()
+            }
+        };
+        self.webhook.install_live_queues(live);
         let json = match self
             .db
             .get_config(crate::webhook::CONFIG_KEY_ENDPOINTS)
@@ -8305,7 +8139,7 @@ impl DownloadManager {
     }
 
     /// 端点表热重载（宿主 `SaveConfig`/`ApplyConfig` 命中
-    /// `webhook.endpoints` 时调用；解析失败保留旧表）。
+    /// `webhook.endpoints` 时调用；解析失败保留可读快照并停止派发）。
     pub fn set_webhook_endpoints(&self, json: &str) {
         self.webhook.reload_endpoints(json);
     }
@@ -8405,18 +8239,12 @@ impl DownloadManager {
     /// 重新起飞。
     fn sync_queue_occupancy(&mut self) {
         let mut occupied: HashSet<String> = self
-            .active_tasks
-            .values()
-            .map(|e| e.queue_id.clone())
+            .runs
+            .queue_members()
+            .map(|(_, queue)| queue.clone())
             .collect();
         occupied.extend(self.pending_queue.queue_ids().cloned());
-        occupied.extend(self.retry_scheduled.values().cloned());
-        occupied.extend(
-            self.pending_pauses
-                .values()
-                .filter(|pending| pending.resume_requested)
-                .map(|pending| pending.queue_id.clone()),
-        );
+        occupied.extend(self.retries.occupied_queues().cloned());
         let drained: Vec<String> = self
             .occupied_queues
             .difference(&occupied)
@@ -8528,7 +8356,8 @@ impl DownloadManager {
                         "BT session init thread panicked: {e}"
                     ))
                 })??;
-                let (session, route) = session;
+                let (mut session, route) = session;
+                session.bind_seed_projection(&self.db).await?;
                 self.bt_session_route = route;
                 let session = Arc::new(session);
                 // 新会话的 SeedingManager 以当前配置的活动做种上限起步。
@@ -8537,6 +8366,7 @@ impl DownloadManager {
                     .set_cap(self.bt_config.seed_max_active);
                 self.bt_guard
                     .attach(&session.session(), session.closing_token());
+                self.seed_mount_activity = None;
                 self.bt_session = Some(session);
             }
             Ok(())
@@ -8581,7 +8411,7 @@ impl DownloadManager {
     ///    放在落库之后，降级者已采样的上传不会随条目离开活动表而丢失，
     /// 3. accumulate seeding time in memory — it reaches the DB only alongside
     ///    upload deltas, on seeding state transitions / shutdown, or via the
-    ///    30-minute fallback (see [`seed_times_persist_due`]),
+    ///    30-minute fallback (see [`crate::bt_seeding::seed_times_persist_due`]),
     /// 4. stop seeders that reached the configured limits,
     /// 5. release the BT session once only paused incomplete tasks have held
     ///    it for [`BT_SESSION_PAUSED_IDLE_GRACE`].
@@ -8622,7 +8452,7 @@ impl DownloadManager {
                 }
             }
 
-            if let Ok(Some(t)) = self.db.load_task_by_id(&task_id).await {
+            if let Ok(Some(t)) = self.db.load_task_snapshot(&task_id).await {
                 match then_action {
                     crate::bt_seeding::SeedingThenAction::DeleteTask => {
                         // 行即将删除，不写只会随行消失的停止原因。
@@ -8781,245 +8611,8 @@ impl DownloadManager {
         }
     }
 
-    /// 本 tick 是否该把做种时长快照一并落库：有上传增量（同事务顺带写）或距上次
-    /// 落库满 [`SEED_TIME_FALLBACK_PERSIST_INTERVAL`]。纯判定见
-    /// [`seed_times_persist_due`]；落库时刻由写库成功后的
-    /// [`Self::mark_seed_times_persisted`] 登记，写库失败时下个 tick 会重试。
-    #[cfg(feature = "bt")]
-    fn seed_times_due(&self, has_upload_delta: bool) -> bool {
-        let last = *self
-            .last_seed_time_persist
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        seed_times_persist_due(
-            has_upload_delta,
-            std::time::Instant::now(),
-            last,
-            SEED_TIME_FALLBACK_PERSIST_INTERVAL,
-        )
-    }
-
-    /// 登记做种时长刚刚落库（重置兜底计时）。
-    #[cfg(feature = "bt")]
-    fn mark_seed_times_persisted(&self) {
-        *self
-            .last_seed_time_persist
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = std::time::Instant::now();
-    }
-
-    /// 正常关机结算：把所有活动做种者已采样未落库的上传与内存累计做种时长落库。
-    /// 做种时长平时不按固定周期落库（见 [`SEED_TIME_FALLBACK_PERSIST_INTERVAL`]），
-    /// 关机是除状态迁移外最后的落库机会；崩溃/断电最多丢失一个兜底间隔的时长
-    /// 与一个 [`crate::bt_seeding::SEEDING_EVAL_INTERVAL`] 的上传。
-    #[cfg(feature = "bt")]
-    async fn flush_seed_times(&self) {
-        let Some(bt) = &self.bt_session else {
-            return;
-        };
-        let seeding_mgr = bt.seeding_manager();
-        let uploads = seeding_mgr.unpersisted_uploads().await;
-        let times = seeding_mgr.seed_time_snapshot().await;
-        if uploads.is_empty() && times.is_empty() {
-            return;
-        }
-        match self.db.apply_seeding_tick(&uploads, &times).await {
-            Ok(_) => {
-                seeding_mgr.mark_uploads_persisted(&uploads).await;
-                self.mark_seed_times_persisted();
-            }
-            Err(e) => log_info!("[manager] shutdown: persist seeding state error: {}", e),
-        }
-    }
-
-    /// 读每个活动做种者的 librqbit 上传计数，把增量计入其未落库累计。
-    /// 返回 `(任务 id, 显示上传速率 B/s)`；暂停中（无 live 快照）的做种者跳过。
-    #[cfg(feature = "bt")]
-    async fn sample_seeder_uploads(
-        seeding_mgr: &crate::bt_seeding::SeedingManager,
-        task_ids: &[String],
-    ) -> Vec<(String, i64)> {
-        let mut observed = Vec::with_capacity(task_ids.len());
-        let now = std::time::Instant::now();
-        for task_id in task_ids {
-            let Some(handle) = seeding_mgr.get_handle(task_id).await else {
-                continue;
-            };
-            let stats = handle.stats();
-            let Some(live) = stats.live.as_ref() else {
-                // 暂停期间没有 live 快照——不能用 0 覆盖。
-                continue;
-            };
-            let snapshot_uploaded = live.snapshot.uploaded_bytes as i64;
-            if let Some((_, upload_bps)) = seeding_mgr
-                .apply_upload_snapshot(task_id, snapshot_uploaded, now)
-                .await
-            {
-                observed.push((task_id.clone(), upload_bps));
-            }
-        }
-        observed
-    }
-
-    /// 做种实时上传帧（每 [`crate::bt_seeding::SEEDING_UPLOAD_SAMPLE_INTERVAL`]）：
-    /// 采样各活动做种者的上传，为每个做种者发一条带实时上传速率、累计上传
-    /// （已落库 + 未落库）与内存实时做种时长的进度事件。宿主的总上传速率由
-    /// 相邻帧的累计增量折算，帧间隔必须与下载进度同为 500ms 级。
-    ///
-    /// 不写库；任务行事实取自 [`Self::account_seeding_tick`] 刷新的缓存，仅对
-    /// 首次出现的做种者批量读一次库。无会话或无做种者时零 I/O。文件名 / 目录 /
-    /// 地址留空（各端投影按「空 = 不变」处理）。
-    #[cfg(feature = "bt")]
-    pub async fn tick_seeding_upload(&self) {
-        let Some(ref bt) = self.bt_session else {
-            return;
-        };
-        let seeding_mgr = bt.seeding_manager();
-        let task_ids = seeding_mgr.active_task_ids().await;
-        let missing: Vec<String> = {
-            let mut cache = self
-                .seed_row_totals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.retain(|id, _| task_ids.contains(id));
-            task_ids
-                .iter()
-                .filter(|id| !cache.contains_key(*id))
-                .cloned()
-                .collect()
-        };
-        if task_ids.is_empty() {
-            return;
-        }
-        if !missing.is_empty() {
-            match self.db.load_tasks_by_ids(&missing).await {
-                Ok(tasks) => {
-                    let mut cache = self
-                        .seed_row_totals
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for task in &tasks {
-                        cache.insert(task.task_id.clone(), SeedRowTotals::of(task));
-                    }
-                }
-                Err(e) => log_info!("[manager] seeding upload sample: load rows error: {}", e),
-            }
-        }
-
-        let observed = Self::sample_seeder_uploads(&seeding_mgr, &task_ids).await;
-        let pending: HashMap<String, i64> = seeding_mgr
-            .unpersisted_uploads()
-            .await
-            .into_iter()
-            .collect();
-        let times: HashMap<String, i64> =
-            seeding_mgr.seed_time_snapshot().await.into_iter().collect();
-        let cache = self
-            .seed_row_totals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (task_id, upload_speed_bps) in observed {
-            let Some(row) = cache.get(&task_id) else {
-                continue;
-            };
-            let uploaded_bytes = row
-                .uploaded_bytes
-                .saturating_add(pending.get(&task_id).copied().unwrap_or(0));
-            let seeding_time_secs = times.get(&task_id).copied().unwrap_or(0);
-            self.sink.emit(EngineEvent::TaskProgress {
-                task_id,
-                status: 3,
-                downloaded_bytes: row.downloaded_bytes,
-                total_bytes: row.total_bytes,
-                speed: 0,
-                file_name: String::new(),
-                save_dir: String::new(),
-                url: String::new(),
-                error_message: String::new(),
-                upload_speed_bps,
-                uploaded_bytes,
-                seeding_status: 1,
-                seeding_message: String::new(),
-                seeding_time_secs,
-            });
-        }
-    }
-
-    /// 无 BT 后端：没有做种者，上传采样为空操作。
     #[cfg(not(feature = "bt"))]
     pub async fn tick_seeding_upload(&self) {}
-
-    /// 做种 tick 的统计与落库：先采样一次，再把所有活动做种者未落库的上传合并为
-    /// **一个事务**写库，做种时长快照仅在本轮本来就要写库或兜底到点时顺带写入
-    /// 同一事务；做种者的任务行用**一次批量读取**取回，并刷新
-    /// [`Self::tick_seeding_upload`] 的行缓存。本函数不发进度帧。
-    ///
-    /// 上传累计用增量法，`tasks.uploaded_bytes` 在 librqbit 计数复位（暂停/恢复或
-    /// 会话重建）后仍然正确；写库失败的增量留在内存，下一 tick 重试。
-    /// 零上传且未到兜底点时整个 tick 不产生 DB 写（NAS 上休眠的 HDD 不被唤醒）。
-    /// 返回的任务行已折入本轮写入的累计上传与内存实时做种时长，供限额求值直接使用。
-    #[cfg(feature = "bt")]
-    async fn account_seeding_tick(&self) -> HashMap<String, TaskInfo> {
-        let Some(ref bt) = self.bt_session else {
-            return HashMap::new();
-        };
-        let seeding_mgr = bt.seeding_manager();
-        let task_ids = seeding_mgr.active_task_ids().await;
-        if task_ids.is_empty() {
-            return HashMap::new();
-        }
-
-        let mut rows: HashMap<String, TaskInfo> = match self.db.load_tasks_by_ids(&task_ids).await {
-            Ok(tasks) => tasks.into_iter().map(|t| (t.task_id.clone(), t)).collect(),
-            Err(e) => {
-                log_info!("[manager] seeding tick: load_tasks_by_ids error: {}", e);
-                return HashMap::new();
-            }
-        };
-
-        Self::sample_seeder_uploads(&seeding_mgr, &task_ids).await;
-        let deltas: Vec<(String, i64)> = seeding_mgr
-            .unpersisted_uploads()
-            .await
-            .into_iter()
-            .filter(|(id, _)| rows.contains_key(id))
-            .collect();
-        // 实时累计做种时长取内存值（`SeedingEntry` 里的墙钟累计）：UI 进度事件与
-        // 限额求值都读这份，不依赖落库频率；DB 行里的值只是上次落库时的快照。
-        let time_snapshot = seeding_mgr.seed_time_snapshot().await;
-        for (id, secs) in &time_snapshot {
-            if let Some(row) = rows.get_mut(id) {
-                row.seeding_time_secs = *secs;
-            }
-        }
-        // 时长只在「本 tick 本来就要写上传增量」或兜底到点时落库；零上传的空闲
-        // 做种既无增量也未到点，`apply_seeding_tick` 对空输入直接返回、不碰 DB。
-        let persist_times = self.seed_times_due(!deltas.is_empty());
-        let times: &[(String, i64)] = if persist_times { &time_snapshot } else { &[] };
-        match self.db.apply_seeding_tick(&deltas, times).await {
-            Ok(totals) => {
-                seeding_mgr.mark_uploads_persisted(&deltas).await;
-                if persist_times {
-                    self.mark_seed_times_persisted();
-                }
-                for (id, total) in totals {
-                    if let Some(row) = rows.get_mut(&id) {
-                        row.uploaded_bytes = total;
-                    }
-                }
-            }
-            Err(e) => log_info!("[manager] seeding tick persist error: {}", e),
-        }
-
-        *self
-            .seed_row_totals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = rows
-            .iter()
-            .map(|(id, row)| (id.clone(), SeedRowTotals::of(row)))
-            .collect();
-        rows
-    }
 
     /// Evaluate configured seeding limits for every active seeder.
     ///
@@ -9330,7 +8923,8 @@ impl DownloadManager {
         }
         let rebuild = self.bt_config.enabled;
         // 已采样未落库的上传与做种时长先落库，随后的注销不丢数据。
-        self.flush_seed_times().await;
+        self.flush_seed_times(tokio::time::Instant::now() + std::time::Duration::from_millis(100))
+            .await;
         let Some(bt) = self.bt_session.take() else {
             return;
         };
@@ -9374,12 +8968,7 @@ impl DownloadManager {
 
         // 2. Gracefully pause each active BT download (cancel token, persist
         //    progress, update DB status to paused, notify the host).
-        let bt_task_ids: Vec<String> = self
-            .active_tasks
-            .iter()
-            .filter(|(_, e)| e.is_bt)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let bt_task_ids: Vec<String> = self.runs.bt_ids().cloned().collect();
         let mut paused_downloads: Vec<String> = Vec::with_capacity(bt_task_ids.len());
         if !bt_task_ids.is_empty() {
             log_info!(
@@ -9387,16 +8976,24 @@ impl DownloadManager {
                 bt_task_ids.len()
             );
             for tid in &bt_task_ids {
-                let Some(entry) = self.active_tasks.remove(tid) else {
+                if self
+                    .runs
+                    .stop(tid, StopIntent::paused(false, false))
+                    .is_none()
+                {
                     continue;
-                };
-                entry.token.cancel();
+                }
                 // Pause the torrent handle in the session so librqbit
                 // flushes its piece-level state to disk.
                 if let Err(error) = bt.pause_task(tid).await {
                     crate::logger::report_error("download-manager", "pause BT task", &error);
                 }
-                if let Err(error) = self.db.update_task_status(tid, 2, "").await {
+                if let Err(error) = self
+                    .runs
+                    .control_db(&self.db, tid)
+                    .update_task_status(tid, 2, "")
+                    .await
+                {
                     crate::logger::report_error("download-manager", "persist task state", &error);
                     continue;
                 }
@@ -9472,9 +9069,24 @@ impl DownloadManager {
             std::thread::spawn(move || drop(bt)).join().is_ok()
         })
         .await;
+        self.finish_bt_rebuild(released_old, seeders, paused_downloads)
+            .await;
+    }
+
+    #[cfg(feature = "bt")]
+    async fn finish_bt_rebuild(
+        &mut self,
+        released_old: Result<bool, tokio::task::JoinError>,
+        seeders: Vec<String>,
+        paused_downloads: Vec<String>,
+    ) {
         match released_old {
             Ok(true) => {}
-            Ok(false) => log_info!("[manager] rebuild BT session: old session drop panicked"),
+            Ok(false) => {
+                log_info!("[manager] rebuild BT session: old session drop panicked");
+                self.defer_reseed_then_purge(&seeders).await;
+                return;
+            }
             Err(error) => {
                 crate::logger::report_error("download-manager", "shut down BT session", &error);
                 // 关停没确认。写回排队，下一轮启动还能续；没写上的只跳过这一轮。
@@ -9528,12 +9140,14 @@ impl DownloadManager {
                     "load released seeders for reseed",
                     &error,
                 );
-                self.batch_resume(&paused_downloads).await;
+                self.resume_batch_with_intent(&paused_downloads, false)
+                    .await;
                 self.defer_reseed_then_purge(&seeders).await;
                 return;
             }
         }
-        self.batch_resume(&paused_downloads).await;
+        self.resume_batch_with_intent(&paused_downloads, false)
+            .await;
         // 写成排队的被查询排除。只跳过没写上的 id；已落成停止原因的等宽限到期再清。
         self.hold_retention_grace(seeders.iter().map(String::as_str));
         self.purge_expired_completed_records_except(
@@ -9576,9 +9190,33 @@ impl DownloadManager {
 
     /// Load all named queues from the database into the in-memory cache.
     /// Must be called once after the manager is created (before the event loop).
-    pub async fn load_queues(&mut self) {
-        match self.db.load_all_queues().await {
+    pub async fn load_queues(&mut self) -> Result<(), DbError> {
+        let mut through = HashMap::new();
+        let mut revisions = HashMap::new();
+        let mut interrupted = Vec::new();
+        let snapshot = self
+            .db
+            .queue_snapshot(|id, watermark, revision, pending| {
+                if revision < 0 {
+                    return Err(DbError::InvalidConfig("negative queue revision".into()));
+                }
+                revisions.insert(id.to_owned(), revision);
+                if watermark != -1 {
+                    through.insert(id.to_owned(), ScheduleMinute::decode(watermark)?);
+                }
+                if !pending.is_empty() {
+                    let ids: Vec<String> = serde_json::from_str(pending)
+                        .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
+                    interrupted.push((id.to_owned(), revision, ids));
+                }
+                Ok(())
+            })
+            .await;
+        match snapshot {
             Ok(qs) => {
+                self.schedule_through = through;
+                self.queue_revisions = revisions;
+                self.interrupted_starts = interrupted;
                 self.queues.clear();
                 for q in qs {
                     // Sync the limiter if one already exists.
@@ -9588,12 +9226,9 @@ impl DownloadManager {
                     self.queues.insert(q.queue_id.clone(), q);
                 }
             }
-            Err(e) => log_info!("[manager] load_queues error: {}", e),
+            Err(e) => return Err(e),
         }
-    }
-    /// 该世代的任务是否正挂起等待「文件已存在」答复（不占并发槽）。
-    fn is_awaiting_decision(&self, task_id: &str, generation: u64) -> bool {
-        self.awaiting_decision.get(task_id) == Some(&generation)
+        Ok(())
     }
 
     /// 采纳或正在为重下重新占名时，库中旧路径不归任务所有。读库失败也按不拥有处理。
@@ -9609,6 +9244,26 @@ impl DownloadManager {
                 true
             }
         }
+    }
+
+    async fn mark_members(
+        &self,
+        task: &TaskInfo,
+    ) -> Result<Vec<crate::mark_of_the_web::Candidate>, DbError> {
+        let members = self.db.source_mark_members(&task.task_id).await?;
+        for member in &members {
+            let Some(name) = member.path.file_name().and_then(|name| name.to_str()) else {
+                return Ok(Vec::new());
+            };
+            let Some(parent) = member.path.parent().and_then(Path::to_str) else {
+                return Ok(Vec::new());
+            };
+            let owners = self.db.list_task_ids_by_file(parent, name).await?;
+            if owners.iter().any(|owner| owner != &task.task_id) {
+                return Ok(Vec::new());
+            }
+        }
+        Ok(members)
     }
 
     /// 全局 overwrite 策略对应的覆盖授权。
@@ -9638,25 +9293,7 @@ impl DownloadManager {
     /// torrents that keep seeding are capped separately by
     /// `bt_config.seed_max_active` and never consume download slots.
     fn has_capacity(&self) -> bool {
-        if self.max_concurrent == 0 {
-            return true;
-        }
-        let http_ftp_active = self
-            .active_tasks
-            .iter()
-            .filter(|(id, e)| !e.is_bt && !self.is_awaiting_decision(id, e.generation))
-            .count();
-        http_ftp_active + self.pending_resume_slots().count() < self.max_concurrent
-    }
-
-    /// 挂起恢复的暂停（内部重建连接的「暂停 → 恢复」，或 flush 窗口内又被恢复）：旧
-    /// writer 一收尾就重新起飞，期间仍占着它的 HTTP / FTP 全局与队列并发槽位。不计入的话，
-    /// 同批重建的任务里先收尾的那个恢复后会 drain，把后者的槽位让给排队任务，后者回来时
-    /// 已无容量而被挤进队尾。
-    fn pending_resume_slots(&self) -> impl Iterator<Item = &PendingPause> {
-        self.pending_pauses
-            .values()
-            .filter(|pending| pending.resume_requested && !pending.is_bt)
+        admission::available(&self.runs, None, self.max_concurrent)
     }
 
     /// 挂着恢复请求的暂停（重建连接的 flush 窗口）：任务已离开 `active_tasks`、库里是暂停态，
@@ -9664,17 +9301,11 @@ impl DownloadManager {
     /// 运行中处理（逐个走 `pause_task_silent` 撤销挂起的恢复），否则这次暂停被静默丢弃、
     /// TaskDone 后任务又被拉起。
     pub fn pending_resume_task_ids(&self) -> Vec<String> {
-        self.pending_pauses
-            .iter()
-            .filter(|(_, pending)| pending.resume_requested)
-            .map(|(task_id, _)| task_id.clone())
-            .collect()
+        self.runs.resuming_ids().cloned().collect()
     }
 
     fn has_pending_resume(&self, task_id: &str) -> bool {
-        self.pending_pauses
-            .get(task_id)
-            .is_some_and(|pending| pending.resume_requested)
+        self.runs.resuming(task_id)
     }
 
     /// Whether the named queue `queue_id` has room for another task.
@@ -9682,47 +9313,26 @@ impl DownloadManager {
     ///   - The queue has no max_concurrent limit (0), OR
     ///   - The number of active tasks assigned to that queue is below the limit.
     fn has_queue_capacity(&self, queue_id: &str) -> bool {
-        // Default/empty queue_id: no queue-level limit.
-        if queue_id.is_empty() {
-            return true;
-        }
-        // `max_concurrent <= 0` = unlimited (avoid `-1 as usize` wrapping).
-        let queue_max = self
-            .queues
-            .get(queue_id)
-            .map(|q| q.max_concurrent)
-            .unwrap_or(0);
-        if queue_max <= 0 {
-            return true;
-        }
-        // BT tasks bypass the queue entirely: they neither obey nor consume
-        // queue slots (same as `has_capacity`).
-        let active_in_queue = self
-            .active_tasks
-            .iter()
-            .filter(|(id, e)| {
-                !e.is_bt
-                    && e.queue_id.as_str() == queue_id
-                    && !self.is_awaiting_decision(id, e.generation)
-            })
-            .count()
-            + self
-                .pending_resume_slots()
-                .filter(|pending| pending.queue_id == queue_id)
-                .count();
-        active_in_queue < queue_max as usize
+        admission::queue_available(&self.runs, queue_id, |id| {
+            self.queues.get(id).map(|queue| queue.max_concurrent)
+        })
     }
 
     /// 队列限速折算为 B/s；队列值 ≤0（= 不限制）回落到全局限速。在跑任务持有的
     /// 队列 limiter 热更新时必须遵循同一语义，否则会绕过全局限速。
     fn queue_limit_bps(&self, speed_limit_kbps: i64) -> u64 {
-        if speed_limit_kbps > 0 {
-            Self::effective_capped_limit(
-                (speed_limit_kbps as u64).saturating_mul(1024),
-                self.throttle_download_limit_bps,
-            )
+        Self::queue_rate(
+            speed_limit_kbps,
+            self.effective_download_limit_bps(),
+            self.throttle_download_limit_bps,
+        )
+    }
+
+    fn queue_rate(kbps: i64, global: u64, cap: Option<u64>) -> u64 {
+        if kbps > 0 {
+            Self::effective_capped_limit((kbps as u64).saturating_mul(1024), cap)
         } else {
-            self.effective_download_limit_bps()
+            global
         }
     }
 
@@ -9884,62 +9494,67 @@ impl DownloadManager {
         // BT 被禁用：排队中的 BT 项不得启动（启动即会因会话拒绝而落成失败），
         // 先整体摘出并落回暂停，与 auto_resume_on_start 的「跳过」语义一致。
         self.park_pending_bt_tasks().await;
-        if self.pending_queue.is_empty() || !self.has_capacity() {
-            return;
-        }
-        // 满额早退（O(队列数)）：所有仍有排队项的队列都已达并发上限时，没有任何
-        // 排队项可启动，不必逐项扫描——队列级限额饱和时每个完成任务都会走到这里。
-        if !self
-            .pending_queue
-            .queue_ids()
-            .any(|queue_id| self.has_queue_capacity(queue_id))
-        {
+        if self.pending_queue.is_empty() || self.waiting_for_receipt {
             return;
         }
         let initial_len = self.pending_queue.len();
-        // 按序扫描：只摘出实际能启动的项，因队列级限额被跳过的项原位保留
-        // （`cursor` 之前全是被跳过的项），保持 FIFO 与队列顺序，不搬运整条队列。
-        // 已确认满额的队列记入 `blocked`，其余排队项一旦全属满额队列即停止扫描。
-        let mut blocked: HashSet<String> = HashSet::new();
-        let mut blocked_items = 0usize;
-        let mut cursor = 0usize;
-        while self.has_capacity() {
-            if self.pending_queue.len().saturating_sub(blocked_items) == 0 {
-                break;
-            }
-            let Some(item) = self.pending_queue.get(cursor) else {
-                break;
-            };
-            // Edge case: task was resumed/cancelled while queued — drop it.
-            if self.active_tasks.contains_key(&item.task_id) {
-                if blocked.contains(item.queue_id.as_str()) {
-                    blocked_items = blocked_items.saturating_sub(1);
-                }
-                self.pending_queue.remove(cursor);
-                continue;
-            }
-            if blocked.contains(item.queue_id.as_str()) {
-                cursor += 1;
-                continue;
-            }
-            // Queue-level concurrency check: keep (don't start) if the
-            // target queue is full; it may be drained on a future call.
-            if !self.has_queue_capacity(&item.queue_id) {
-                let queue_id = item.queue_id.clone();
-                blocked_items += self.pending_queue.queued_in(&queue_id);
-                blocked.insert(queue_id);
-                cursor += 1;
-                continue;
-            }
-            let Some(queued) = self.pending_queue.remove(cursor) else {
+        let mut scan = admission::Scan::default();
+        // Avoid a linear scan when every non-BT queue is saturated.
+        let mut normal = self.has_capacity()
+            && self.pending_queue.queue_ids().any(|queue_id| {
+                admission::running(&self.queues, queue_id) && self.has_queue_capacity(queue_id)
+            });
+        while !self.pending_queue.is_empty() && (normal || self.pending_queue.has_bt()) {
+            // Reserve before removing anything: saturation must not reorder a
+            // queue, lose a request body, or force another read of a resume row.
+            let Some(receipt) = self.reserve_receipt() else {
                 break;
             };
-            // Start the task.
-            if queued.is_resume {
-                self.do_resume_task(&queued.task_id).await;
+            let runs = &self.runs;
+            let queued = if normal {
+                self.pending_queue.take_ready(
+                    &mut scan,
+                    |id| runs.active(id),
+                    |queue| {
+                        admission::running(&self.queues, queue)
+                            && admission::queue_available(runs, queue, |id| {
+                                self.queues.get(id).map(|info| info.max_concurrent)
+                            })
+                    },
+                )
             } else {
-                self.do_start_task(queued).await;
+                None
+            };
+            if queued.is_none() {
+                normal = false;
             }
+            let Some(queued) = queued.or_else(|| {
+                self.pending_queue
+                    .take_bt(|queue| admission::running(&self.queues, queue))
+            }) else {
+                break;
+            };
+            if runs.active(&queued.task_id) {
+                continue;
+            }
+            if queued.is_resume {
+                match self.check_restart_admission(&queued.task_id).await {
+                    Ok(true) => self.start_checked_resume(&queued.task_id, receipt).await,
+                    Ok(false) => continue,
+                    Err(error) => {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "check queued restart",
+                            &error,
+                        );
+                        self.pending_queue.push_front(queued);
+                        break;
+                    }
+                }
+            } else {
+                Box::pin(self.do_start_task(queued, receipt)).await;
+            }
+            normal = normal && self.has_capacity();
         }
 
         if self.pending_queue.len() != initial_len {
@@ -9959,18 +9574,17 @@ impl DownloadManager {
     /// 但不再计入容量），DB 状态落回 0，随后给排队中的任务腾位。世代不匹配
     /// （期间已暂停/删除/换代）的迟到通知忽略。
     async fn on_decision_pending(&mut self, task_id: &str, generation: u64) {
-        let live = self
-            .active_tasks
-            .get(task_id)
-            .is_some_and(|entry| entry.generation == generation);
-        if !live {
+        if !self.runs.park_decision(task_id, generation) {
             return;
         }
-        self.awaiting_decision
-            .insert(task_id.to_string(), generation);
         match self.db.load_task_by_id(task_id).await {
             Ok(Some(task)) if task.status != 0 => {
-                if let Err(error) = self.db.update_task_status(task_id, 0, "").await {
+                if let Err(error) = self
+                    .runs
+                    .control_db(&self.db, task_id)
+                    .update_task_status(task_id, 0, "")
+                    .await
+                {
                     crate::logger::report_error("download-manager", "persist task state", &error);
                 } else {
                     self.emit_progress_from_db(task_id, 0, 0, "", 0).await;
@@ -9985,59 +9599,19 @@ impl DownloadManager {
         self.sync_queue_occupancy();
     }
 
-    /// 「文件已存在」答复到达。仅处理仍挂起且世代匹配的任务（其间被暂停/删除的
-    /// 迟到答复忽略）。取消 → 暂停；其余答复持久化为逐任务决定，任务回到队首
-    /// 作为从未起跑过的任务重新起跑（序幕据决定执行，不再询问）。
-    async fn on_decision_ready(
-        &mut self,
-        task_id: &str,
-        generation: u64,
-        choice: crate::selection::FileExistsChoice,
-    ) {
-        let live = self
-            .active_tasks
-            .get(task_id)
-            .is_some_and(|entry| entry.generation == generation);
-        if !live || !self.is_awaiting_decision(task_id, generation) {
+    // The choice or cancellation has committed together with writer retirement.
+    async fn on_decision_ready(&mut self, task: TaskInfo, generation: u64) {
+        let task_id = task.task_id.as_str();
+        if !self.runs.take_decision(task_id, generation) {
             return;
         }
-        self.awaiting_decision.remove(task_id);
-        self.active_tasks.remove(task_id);
-        match crate::file_exists::ExistsDecision::from_choice(choice) {
-            None => {
-                if let Err(error) = self.db.update_task_status(task_id, 2, "").await {
-                    crate::logger::report_error("download-manager", "persist task state", &error);
-                } else {
-                    self.emit_progress_from_db(task_id, 2, 0, "", 0).await;
-                    self.emit_paused_webhook(task_id).await;
-                }
-            }
-            Some(decision) => {
-                if let Err(error) = self.db.set_exists_decision(task_id, decision.as_db()).await {
-                    persist_task_failure(
-                        task_id,
-                        format!("persist file-exists decision: {error}"),
-                        &self.db,
-                        &self.progress_tx,
-                    )
-                    .await;
-                } else {
-                    match self.db.load_task_by_id(task_id).await {
-                        Ok(Some(task)) => {
-                            self.pending_queue.push_front(QueuedTask::for_resume(task));
-                            self.broadcast_queue_positions();
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            crate::logger::report_error(
-                                "download-manager",
-                                "load task after file-exists decision",
-                                &error,
-                            );
-                        }
-                    }
-                }
-            }
+        self.task_limiters.remove(task_id);
+        if task.status == 2 {
+            self.emit_progress_from_db(task_id, 2, 0, "", 0).await;
+            self.emit_paused_webhook(task_id).await;
+        } else {
+            self.pending_queue.push_front(QueuedTask::for_resume(task));
+            self.broadcast_queue_positions();
         }
         self.drain_queue().await;
         self.sync_queue_occupancy();
@@ -10048,7 +9622,37 @@ impl DownloadManager {
     /// `TaskDone` from an old spawn from accidentally removing a newer token.
     /// 收尾后兜底结束已离场优先任务的 Boost（见 `boost.rs`）。
     pub async fn on_task_done(&mut self, done: &TaskDone) {
-        self.handle_task_done(done).await;
+        let wake = std::mem::take(&mut self.waiting_for_receipt);
+        if self.runs.reject_receipt(done) {
+            // Even a stale message returned capacity to the mailbox.
+            if wake {
+                self.drain_queue().await;
+            }
+            return;
+        }
+        let retired = if matches!(
+            done.phase,
+            TaskDonePhase::Finished | TaskDonePhase::DecisionReady(_)
+        ) {
+            match self.runs.finish_transfer(done).await {
+                Ok(task) => task,
+                Err(error) => {
+                    tracing::error!(task_id = %done.task_id, generation = done.generation, %error,
+                        "writer retirement not confirmed; retaining barrier");
+                    self.runs.defer_exit(done, &self.done_tx);
+                    if wake {
+                        self.drain_queue().await;
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.handle_task_done(done, retired).await;
+        if wake && !self.waiting_for_receipt {
+            self.drain_queue().await;
+        }
         self.reconcile_priority().await;
         // 完成帧刚发出：本任务先进宽限，各端快照看到 status=3 之后才删（见
         // `retention_grace`）。立即模式不再等 10 分钟去抖，其余已到期的记录照常清。
@@ -10057,7 +9661,7 @@ impl DownloadManager {
         self.purge_expired_completed_records(immediate).await;
     }
 
-    async fn handle_task_done(&mut self, done: &TaskDone) {
+    async fn handle_task_done(&mut self, done: &TaskDone, retired: Option<TaskInfo>) {
         let task_id = done.task_id.as_str();
         let generation = done.generation;
         match &done.phase {
@@ -10067,17 +9671,17 @@ impl DownloadManager {
                 self.maybe_release_bt_session().await;
                 return;
             }
-            TaskDonePhase::Finished => {
-                if self.awaiting_decision.get(task_id) == Some(&generation) {
-                    self.awaiting_decision.remove(task_id);
+            // A choice can already be in the mailbox when stop wins. The worker
+            // exits after this message; retire it without applying the choice.
+            TaskDonePhase::DecisionReady(_) if !self.runs.stopping(task_id, generation) => {
+                if let Some(task) = retired {
+                    self.on_decision_ready(task, generation).await;
                 }
-            }
-            TaskDonePhase::AwaitingDecision => {
-                self.on_decision_pending(task_id, generation).await;
                 return;
             }
-            TaskDonePhase::DecisionReady(choice) => {
-                self.on_decision_ready(task_id, generation, *choice).await;
+            TaskDonePhase::Finished | TaskDonePhase::DecisionReady(_) => {}
+            TaskDonePhase::AwaitingDecision => {
+                self.on_decision_pending(task_id, generation).await;
                 return;
             }
             TaskDonePhase::ReuseCandidate(candidate) => {
@@ -10089,14 +9693,28 @@ impl DownloadManager {
             }
         }
 
-        let generation_matched = self
-            .active_tasks
-            .get(task_id)
-            .map(|e| e.generation == generation)
-            .unwrap_or(false);
-
+        // Control-only registrations do not own a transfer transaction. Read
+        // their state before *any* slot release, never after dispatching a successor.
+        let mut fact = match retired {
+            Some(task) => Some(task),
+            None => match self.db.load_task_by_id(task_id).await {
+                Ok(task) => task,
+                Err(error) => {
+                    crate::logger::report_error(
+                        "download-manager",
+                        "read control completion",
+                        &error,
+                    );
+                    return;
+                }
+            },
+        };
+        // A stop can move the owner to the pause barrier while completion
+        // commits. Deliver that result once, discarding any queued resume.
+        let generation_matched = self.runs.retire_active(task_id, generation)
+            || (fact.as_ref().is_some_and(|task| task.status == 3)
+                && self.runs.retire_pause(task_id, generation).is_some());
         if generation_matched {
-            self.active_tasks.remove(task_id);
             self.task_limiters.remove(task_id);
 
             // Boost 模式：优先任务完成后自动恢复其他任务。
@@ -10110,20 +9728,14 @@ impl DownloadManager {
         // use the freed slot, but its downloader may still be flushing. Only
         // the matching TaskDone may publish the final paused frame or release a
         // resume request that arrived during that flush window.
-        let resume_after_pause = self.finish_pending_pause(task_id, generation).await;
+        let resume_after_pause = if generation_matched {
+            false
+        } else {
+            self.finish_pending_pause(task_id, generation, fact.take())
+                .await
+        };
 
-        // A slot freed up — try to start queued tasks.
-        // 先处理飞行期间到达的 resume 请求：内部「暂停 + 立即恢复」流程（改分段数 /
-        // 重新下载）不在暂停时 drain，槽位必须先归还给它，否则会被排队头部抢走。
-        // 用户暂停的槽位在暂停时已 drain，此处 resume 会照常受容量门控。
-        // SAFETY (current_thread): `remove` + `drain_queue` have no `.await` between
-        // them at this point, so no other task can observe the partially-updated state.
-        // If this code is ever ported to a multi-threaded runtime, a lock around
-        // `active_tokens` modifications would be required.
-        if resume_after_pause {
-            self.resume_task_inner(task_id).await;
-        }
-        self.drain_queue().await;
+        // Publish the retiring fact before handing its slot to another attempt.
 
         // ----- Auto-retry for retriable network errors ----------------------
         // 大文件下载因网络 stall、连接重置等瞬时错误失败后，自动延迟恢复，
@@ -10133,11 +9745,13 @@ impl DownloadManager {
         //  1..n = 最多重试 n 次
         // 仅在 generation 匹配（确实是这一轮 spawn 失败）时触发，防止 stale 信号误触发。
         let max_retries = self.max_auto_retries;
-        if generation_matched && let Ok(Some(task)) = self.db.load_task_by_id(task_id).await {
+        if generation_matched && let Some(task) = fact {
             #[cfg(feature = "plugins")]
             let mut task = task;
             #[cfg(feature = "plugins")]
             self.pending_failure_diagnostics.remove(task_id);
+            #[cfg(feature = "plugins")]
+            self.retry_callbacks.remove(task_id);
             // 重复种子占位任务：引擎在 add 前 / AlreadyManaged 兜底时打了
             // DB 标记（见 bt_downloader::mark_duplicate_torrent）。不算失败
             // ——删除占位行（不进自动重试 / 插件 onError / task.failed
@@ -10159,10 +9773,8 @@ impl DownloadManager {
                     task_id,
                     owner_id
                 );
-                self.auto_retry_counts.remove(task_id);
-                #[cfg(feature = "plugins")]
-                self.intercept_retry_counts.remove(task_id);
-                self.retry_unschedule(task_id);
+                self.retries.reset_counts(task_id);
+                self.retries.cancel(task_id);
                 self.auto_failover_pending.remove(task_id);
                 self.auto_failover_attempts.remove(task_id);
                 match self.db.delete_duplicate_torrent_task(task_id).await {
@@ -10185,6 +9797,7 @@ impl DownloadManager {
                 });
                 self.send_tasks_snapshot().await;
                 self.broadcast_queue_positions();
+                self.drain_queue().await;
                 self.sync_queue_occupancy();
                 self.maybe_wal_checkpoint().await;
                 self.maybe_release_bt_session().await;
@@ -10197,7 +9810,27 @@ impl DownloadManager {
             #[cfg(feature = "plugins")]
             let mut terminal_failure = terminal_failure;
             let manual_resume = requires_manual_resume(&task.error_message);
-            if task.status == 4
+            let budget = if terminal_failure && !manual_resume && task.request_method.is_empty() {
+                // Issued offline credentials are replaced as a unit. An ordinary
+                // timer must not consume that failure before the issuer sees it.
+                match self.db.has_renewable_delivery(task_id).await {
+                    Ok(false) => self.retry_snapshot(task_id).await,
+                    Ok(true) => None,
+                    Err(error) => {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "check retry source owner",
+                            &error,
+                        );
+                        self.retries.block_cycle(task_id);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(expected) = budget.as_ref()
+                && !expected.blocked && !self.retries.is_blocked(task_id)
                 && !manual_resume
                 && task.request_method.is_empty()
                 && self.proxy_config.mode == ProxyMode::Auto
@@ -10274,6 +9907,7 @@ impl DownloadManager {
                     .auto_failover_attempts
                     .entry(task_id.to_string())
                     .or_default();
+                attempts.merge(expected.routes);
                 let target = auto_failover_target(
                     &task.auto_route,
                     &task.error_message,
@@ -10282,7 +9916,11 @@ impl DownloadManager {
                     attempts,
                 );
 
-                if let Some(target) = target {
+                let routes = attempts.mask();
+                let charge = Charge::Route(routes & !expected.routes);
+                if let Some(target) = target
+                    && let Some(approved) = self.approve_retry(task_id, expected, charge).await
+                {
                     let label = match target {
                         AutoFailoverTarget::Proxy(
                             crate::auto_proxy::CandidateSource::ManualFields,
@@ -10300,15 +9938,13 @@ impl DownloadManager {
                     );
                     self.auto_failover_pending
                         .insert(task_id.to_string(), target);
-                    self.retry_schedule(task_id, task.queue_id.clone());
-                    let tx = self.retry_tx.clone();
-                    let tid = task_id.to_string();
-                    tokio::spawn(async move {
-                        if tx.send(tid).await.is_err() {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
-                    });
+                    self.retries.install_approved(
+                        task_id,
+                        task.queue_id.clone(),
+                        std::time::Duration::ZERO,
+                        approved,
+                        charge,
+                    );
                     retry_pending = true;
                 }
             }
@@ -10320,75 +9956,135 @@ impl DownloadManager {
                 && task.status == 4
                 && task.request_method.is_empty()
                 && is_retriable_error(&task.error_message)
+                && let Some(expected) = budget.as_ref()
+                && let Some(approved) = self.approve_retry(task_id, expected, Charge::Auto).await
             {
-                let count = self
-                    .auto_retry_counts
-                    .entry(task_id.to_string())
-                    .or_insert(0);
-                if max_retries == -1 || (*count as i32) < max_retries {
-                    *count += 1;
-                    let attempt = *count;
-                    let base = if max_retries == -1 {
-                        self.auto_retry_delay_secs.max(1)
-                    } else {
-                        self.auto_retry_delay_secs
-                    };
-                    let delay_secs = base
-                        .saturating_mul(attempt as u64)
-                        .min(MAX_AUTO_RETRY_DELAY_SECS);
-                    tracing::debug!(
-                        task_id,
-                        attempt,
-                        max_retries,
-                        delay_secs,
-                        "task retry scheduled"
-                    );
-                    let tx = self.retry_tx.clone();
-                    let tid = task_id.to_string();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-                        if tx.send(tid).await.is_err() {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
-                    });
-                    retry_pending = true;
-                    self.retry_schedule(task_id, task.queue_id.clone());
-                }
+                let attempt = approved.auto;
+                let base = if max_retries == -1 {
+                    self.auto_retry_delay_secs.max(1)
+                } else {
+                    self.auto_retry_delay_secs
+                };
+                let delay_secs = base
+                    .saturating_mul(attempt as u64)
+                    .min(MAX_AUTO_RETRY_DELAY_SECS);
+                tracing::debug!(
+                    task_id,
+                    attempt,
+                    max_retries,
+                    delay_secs,
+                    "task retry scheduled"
+                );
+                self.retries.install_approved(
+                    task_id,
+                    task.queue_id.clone(),
+                    std::time::Duration::from_secs(delay_secs),
+                    approved,
+                    Charge::Auto,
+                );
+                retry_pending = true;
             }
             // 跳过采纳的已有文件不是本任务产物：不打来源标记、不触发插件 onDone
             // （webhook task.completed 照常）。
             let adopted = task.status == 3 && self.has_unowned_existing_path(task_id).await;
-            let mut source_mark = None;
             if task.status == 3 {
                 // Completed transactions must not retain request bodies that may carry credentials.
                 self.replayable_requests.remove(task_id);
-                self.retry_unschedule(task_id);
+                self.retries.cancel(task_id);
                 // 成功完成：结束本轮通用重试与一次性备用链路状态。
-                self.auto_retry_counts.remove(task_id);
-                #[cfg(feature = "plugins")]
-                self.intercept_retry_counts.remove(task_id);
+                self.retries.reset_counts(task_id);
                 self.auto_failover_pending.remove(task_id);
                 self.auto_failover_attempts.remove(task_id);
                 // 来源标记：插件 onDone 可能移动/改写文件，须在通知前打上。后台执行，
-                // 不阻塞 actor；BT 多文件产物是目录，由模块递归展开。
+                // 只交接本轮已签封的成员，缺失凭据时不按路径推导或递归展开。
                 // 开启「使用服务器文件时间」时标记不得刷掉服务器时间（Windows NTFS
                 // 写 ADS 会改主文件修改时间）；BT / eD2k 没有服务器时间，不付回写成本。
-                if !adopted && let Some(target) = task_target_path(&task.save_dir, &task.file_name)
-                {
-                    let host_url = if task.origin_url.is_empty() {
-                        task.url.clone()
-                    } else {
-                        task.origin_url.clone()
+                // 同一路径有多个任务时，另一条完成回执的来源标记会改动正在
+                // 校验的文件版本。所有权不唯一就不派发写入，不能放宽哈希复核。
+                if !adopted && cfg!(any(windows, target_os = "macos")) {
+                    let members = match self.mark_members(&task).await {
+                        Ok(members) => members,
+                        Err(error) => {
+                            crate::logger::report_warning(
+                                "download-manager",
+                                "check source mark ownership",
+                                &error,
+                            );
+                            Vec::new()
+                        }
                     };
-                    let keep_mtime =
-                        self.use_server_time && !is_bt_url(&task.url) && !is_ed2k_url(&task.url);
-                    source_mark = crate::mark_of_the_web::spawn_mark_downloaded(
-                        target,
-                        host_url,
-                        task.referrer.clone(),
-                        keep_mtime,
-                    );
+                    if !members.is_empty() {
+                        let host_url = if task.origin_url.is_empty() {
+                            task.url.clone()
+                        } else {
+                            task.origin_url.clone()
+                        };
+                        let keep_mtime = self.use_server_time
+                            && !is_bt_url(&task.url)
+                            && !is_ed2k_url(&task.url);
+                        #[cfg(feature = "bt")]
+                        if is_bt_url(&task.url) {
+                            let referrer = task.referrer.clone();
+                            let result = async {
+                                let fence = self.db.bt_move_fence(task_id).await?;
+                                let (operation, members) = self
+                                    .db
+                                    .prepare_source_mark(task_id, &fence.receipt, members)
+                                    .await?;
+                                let marked = tokio::task::spawn_blocking(move || {
+                                    crate::mark_of_the_web::mark_torrent(
+                                        members, &host_url, &referrer,
+                                    )
+                                })
+                                .await
+                                .map_err(std::io::Error::other)??;
+                                self.db.record_torrent_mark(&fence, marked).await?;
+                                self.db.retire_source_mark(task_id, &operation).await
+                            }
+                            .await;
+                            if let Err(error) = result {
+                                crate::logger::report_warning(
+                                    "download-manager",
+                                    "mark torrent members",
+                                    &error,
+                                );
+                            }
+                        } else if let Err(error) = self
+                            .db
+                            .mark_delivery(
+                                task_id,
+                                members,
+                                host_url,
+                                task.referrer.clone(),
+                                keep_mtime,
+                            )
+                            .await
+                        {
+                            crate::logger::report_warning(
+                                "download-manager",
+                                "mark delivery",
+                                &error,
+                            );
+                        }
+                        #[cfg(not(feature = "bt"))]
+                        if let Err(error) = self
+                            .db
+                            .mark_delivery(
+                                task_id,
+                                members,
+                                host_url,
+                                task.referrer.clone(),
+                                keep_mtime,
+                            )
+                            .await
+                        {
+                            crate::logger::report_warning(
+                                "download-manager",
+                                "mark delivery",
+                                &error,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -10408,7 +10104,7 @@ impl DownloadManager {
                     );
                     let (audio_path, muxed) = if is_track_pair {
                         let sidecar =
-                            dash_downloader::build_audio_path(std::path::Path::new(&file_path));
+                            crate::media::build_audio_path(std::path::Path::new(&file_path));
                         if tokio::fs::try_exists(&sidecar).await.unwrap_or(false) {
                             (Some(sidecar.to_string_lossy().into_owned()), false)
                         } else {
@@ -10429,16 +10125,21 @@ impl DownloadManager {
                     // A transport checksum or staged reuse digest describes
                     // the downloaded bytes, not the artifact after onDone.
                     if writes && !task.file_hash.is_empty() {
-                        match self
-                            .db
-                            .commit_task_file_hash(
-                                task_id,
-                                &task.completed_at,
-                                (&task.save_dir, &task.file_name),
-                                "",
-                            )
-                            .await
-                        {
+                        let clear = async {
+                            let Some(revision) = self.db.hash_revision(&task).await? else {
+                                return Ok(false);
+                            };
+                            self.db
+                                .commit_task_file_hash(
+                                    task_id,
+                                    &task.completed_at,
+                                    (&task.save_dir, &task.file_name),
+                                    "",
+                                    &revision,
+                                )
+                                .await
+                        };
+                        match clear.await {
                             Ok(true) => {
                                 task.file_hash.clear();
                                 notify();
@@ -10456,6 +10157,7 @@ impl DownloadManager {
                 } else if task.status == 4 {
                     let mut work = pm
                         .track_failure_notification(crate::plugin::PluginEvent::Error {
+                            generation,
                             task_id: task_id.to_string(),
                             url: task.url.clone(),
                             message: task.error_message.clone(),
@@ -10468,7 +10170,6 @@ impl DownloadManager {
                             crate::intercept::InterceptStage::Failed,
                         ) {
                             let retry_tx = self.plugin_retry_tx.clone();
-                            let retry_marks = self.intercept_retry_marks.clone();
                             let ctx = crate::intercept::ctx::task_ctx_from_row(
                                 &task,
                                 &task.url,
@@ -10480,8 +10181,7 @@ impl DownloadManager {
                             );
                             let error_message = task.error_message.clone();
                             let http_status = extract_http_status(&task.error_message);
-                            let retry_count =
-                                self.auto_retry_counts.get(task_id).copied().unwrap_or(0);
+                            let retry_count = self.retries.auto_attempt(task_id).unwrap_or(0);
                             let notes = crate::intercept::ActivityNotes::new(
                                 self.db.clone(),
                                 self.sink.clone(),
@@ -10498,29 +10198,26 @@ impl DownloadManager {
                                     retry_count,
                                 )
                                 .await;
-                                if let Some(delay) = delay {
-                                    retry_marks
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .insert(retry_task_id.clone());
-                                    if retry_tx
+                                if let Some(delay) = delay
+                                    && retry_tx
                                         .send(PluginRetryEvent::Retry {
-                                            task_id: retry_task_id.clone(),
+                                            task_id: retry_task_id,
                                             delay_ms: delay,
+                                            generation,
+                                            interceptor: true,
                                         })
                                         .is_err()
-                                    {
-                                        retry_marks
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .remove(&retry_task_id);
-                                        tracing::debug!("plugin retry receiver closed");
-                                    }
+                                {
+                                    tracing::debug!("plugin retry receiver closed");
                                 }
                             }));
                         }
                     }
                     if terminal_failure && !retry_pending && !work.is_empty() {
+                        if let Some(expected) = budget {
+                            self.retry_callbacks
+                                .insert(task_id.to_owned(), (generation, expected));
+                        }
                         terminal_failure = false;
                         self.defer_failure_diagnostic(
                             task_id,
@@ -10532,7 +10229,7 @@ impl DownloadManager {
                 }
             }
             if terminal_failure && !retry_pending {
-                let retries = self.auto_retry_counts.get(task_id).copied().unwrap_or(0);
+                let retries = self.retries.auto_attempt(task_id).unwrap_or(0);
                 log_terminal_task_failure(&task, generation, retries);
             }
 
@@ -10554,8 +10251,7 @@ impl DownloadManager {
                 && !archive_pending
                 && let Some(algorithm) = self.hash_after_download
             {
-                self.spawn_auto_file_hash(task_id, algorithm, source_mark)
-                    .await;
+                self.spawn_auto_file_hash(task_id, algorithm, None).await;
             }
 
             // Webhook 语义生命周期事件——与插件通知平面同点位。`task.failed`
@@ -10578,6 +10274,10 @@ impl DownloadManager {
             }
         }
 
+        if resume_after_pause {
+            self.resume_task_inner(task_id).await;
+        }
+        self.drain_queue().await;
         self.sync_queue_occupancy();
 
         self.maybe_wal_checkpoint().await;
@@ -10589,7 +10289,7 @@ impl DownloadManager {
     /// nothing queued) so the WAL file doesn't linger and cause sporadic disk
     /// I/O in the background.
     async fn maybe_wal_checkpoint(&self) {
-        if self.active_tasks.is_empty()
+        if self.runs.active_count() == 0
             && self.pending_queue.is_empty()
             && let Err(e) = self.db.wal_checkpoint().await
         {
@@ -10617,12 +10317,16 @@ impl DownloadManager {
         self.release_bt_session_if_idle(false).await;
     }
 
-    /// 宽限复查点：仅当已进入「仅暂停任务保活」的空闲期时才复查，未进入时
-    /// （含无会话）是纯内存的 `Option` 判断，零 I/O。只负责宽限到期后的释放——
-    /// 其余释放时机仍由各事件驱动路径上的 [`Self::maybe_release_bt_session`] 决定。
+    #[cfg(feature = "bt")]
+    fn borrow_seed_mount_activity(&mut self) -> Arc<()> {
+        self.bt_paused_idle_since = None;
+        Arc::clone(self.seed_mount_activity.get_or_insert_with(|| Arc::new(())))
+    }
+
+    /// 仅在暂停宽限或尚有挂载退出待复查时进入释放判定。
     #[cfg(feature = "bt")]
     async fn recheck_bt_session_paused_grace(&mut self) {
-        if self.bt_paused_idle_since.is_none() {
+        if self.bt_paused_idle_since.is_none() && self.seed_mount_activity.is_none() {
             return;
         }
         self.release_bt_session_if_idle(true).await;
@@ -10634,7 +10338,7 @@ impl DownloadManager {
     #[cfg(feature = "bt")]
     async fn bt_session_holds(&self) -> BtSessionHolds {
         let mut holds = BtSessionHolds {
-            active_download: self.active_tasks.values().any(|e| e.is_bt),
+            active_download: self.runs.bt_ids().next().is_some(),
             ..BtSessionHolds::default()
         };
         #[cfg(feature = "plugins")]
@@ -10663,14 +10367,23 @@ impl DownloadManager {
     }
 
     /// [`Self::maybe_release_bt_session`] / [`Self::recheck_bt_session_paused_grace`]
-    /// 的共同实现。`periodic` 为 `true` 时来自 5s tick：不刷日志（日志落盘会成为
-    /// 空闲期的周期写），且仅在暂停宽限到期时才释放。
+    /// 的共同实现。5s tick 仅在暂停宽限到期或最后一次挂载归还后允许释放。
     #[cfg(feature = "bt")]
     async fn release_bt_session_if_idle(&mut self, periodic: bool) {
         if self.bt_session.is_none() {
             self.bt_paused_idle_since = None;
+            self.seed_mount_activity = None;
             return;
         }
+        // 先确认挂载结束再读做种表，避免漏掉从校验转入做种的登记交接。
+        // 只有当前 actor 可借出，独占检查之后不会再有任务取得本轮令牌。
+        if let Some(activity) = &mut self.seed_mount_activity
+            && Arc::get_mut(activity).is_none()
+        {
+            self.bt_paused_idle_since = None;
+            return;
+        }
+        let mount_finished = self.seed_mount_activity.take().is_some();
         let holds = self.bt_session_holds().await;
         let verdict = decide_bt_session_release(
             holds,
@@ -10711,8 +10424,7 @@ impl DownloadManager {
                         "[manager] only paused BT task(s) held the BT session for {}s — releasing BT session",
                         BT_SESSION_PAUSED_IDLE_GRACE.as_secs()
                     );
-                } else if periodic {
-                    // 周期复查不负责「无任何保活来源」的释放，交事件驱动路径。
+                } else if periodic && !mount_finished {
                     return;
                 } else {
                     log_info!(
@@ -10773,7 +10485,7 @@ impl DownloadManager {
     /// 是否有正在下载或排队等待的任务。「只在完全空闲时做」的宿主维护（如 daemon 的
     /// 数据库连接池空闲收缩）据此判定。
     pub fn has_pending_downloads(&self) -> bool {
-        !self.active_tasks.is_empty() || !self.pending_queue.is_empty()
+        self.runs.active_count() != 0 || !self.pending_queue.is_empty()
     }
 
     /// 分类归档还没搬完的任务。授权已消耗，行被删后不会再搬。
@@ -10859,32 +10571,31 @@ impl DownloadManager {
                     break;
                 }
             };
-            let Some((last_id, last_completed_at)) = rows.last() else {
+            let Some((last_id, last_completed_at, _)) = rows.last() else {
                 break;
             };
             after_id.clone_from(last_id);
             after_completed_at.clone_from(last_completed_at);
             paged = true;
-            let ids: Vec<String> = rows
-                .into_iter()
-                .map(|(id, _)| id)
-                .filter(|id| {
-                    !self.active_tasks.contains_key(id)
-                        && !protected.contains(id.as_str())
-                        && !archiving.contains(id.as_str())
-                        && !in_grace.contains(id.as_str())
-                })
-                .collect();
-            if ids.is_empty() {
+            let mut rows = rows;
+            rows.retain(|(id, _, _)| {
+                !self.result_in_use(id)
+                    && !protected.contains(id.as_str())
+                    && !archiving.contains(id.as_str())
+                    && !in_grace.contains(id.as_str())
+            });
+            if rows.is_empty() {
                 continue;
             }
-            match self.delete_tasks_batch(&ids, false).await {
-                Ok(outcome) => {
-                    purged += outcome.deleted;
-                    // 仍有保留下来的任务会被下一轮重新选中：直接结束，等下次触发再试。
-                    if outcome.failed > 0 || outcome.deleted == 0 {
-                        break;
-                    }
+            let Some(publication) = self.db.try_lock_reuse_publication() else {
+                break;
+            };
+            let retired = self.db.retire_expired_results(&rows).await;
+            drop(publication);
+            match retired {
+                Ok((ids, sources)) => {
+                    purged += ids.len();
+                    self.publish_retired_results(ids, sources).await;
                 }
                 Err(error) => {
                     crate::logger::report_error(
@@ -10926,6 +10637,9 @@ impl DownloadManager {
     /// 到期。跳过去抖；保留期为 0 时什么都不做。
     pub async fn purge_requested_completed_records(&mut self) {
         self.purge_expired_completed_records(true).await;
+        if let Err(error) = self.retire_missing_records().await {
+            tracing::warn!(%error, "rechecking protected missing records failed");
+        }
     }
 
     /// 刚完成 / 刚停止做种的记录进宽限：这段时间内清理不删它们。
@@ -11112,51 +10826,44 @@ impl DownloadManager {
         unmarked
     }
 
-    pub async fn load_and_send_all_tasks(&mut self) {
+    pub async fn load_and_send_all_tasks(&mut self) -> Result<(), DbError> {
         // 启动时将残留的 downloading/pending 状态矫正为 paused（仅首次执行）
         // 后续由 create_task / batch_create 触发时不重复重置，避免将刚插入的
         // pending 任务误改为 paused 导致前端显示"已暂停"
         let is_first_run = !self.startup_reset_done;
-        let mut reset_ids: Vec<String> = Vec::new();
+        let mut relocating = HashSet::new();
         if is_first_run {
-            match self.db.reset_incomplete_tasks_to_paused().await {
-                Ok(ids) => reset_ids = ids,
-                Err(error) => {
-                    crate::logger::report_error(
-                        "download-manager",
-                        "reset startup task statuses",
-                        &error,
-                    );
-                    return;
-                }
+            if self.startup_claim.is_none() {
+                self.startup_claim = Some(self.db.claim_startup().await?);
+            }
+            if let Err(error) = self.db.recover_source_marks().await {
+                crate::logger::report_warning("download-manager", "recover source marks", &error);
             }
             // 上次中断的数据搬移先做完：后面的 staging 扫描与续种都按搬好之后的位置进行。
             #[cfg(feature = "bt")]
-            self.recover_bt_moves().await;
-            if let Err(error) = crate::task_edit::storage::recover(&self.db).await {
-                crate::log_error!("[task-edit] recover file relocation: {error}");
-            }
+            self.recover_bt_moves().await?;
+            crate::task_edit::storage::recover(&self.db)
+                .await
+                .map_err(DbError::InvalidConfig)?;
+            relocating = self.pending_storage_ids().await?;
         }
 
         let order_db = self.db.clone();
         let order = order_db.lock_event_order().await;
         #[cfg_attr(not(feature = "bt"), allow(unused_mut))]
-        let mut tasks = match self.db.load_all_tasks().await {
-            Ok(t) => t,
-            Err(error) => {
-                crate::logger::report_error("download-manager", "load task snapshot", &error);
-                return;
-            }
-        };
+        let mut tasks = self.db.load_tasks_snapshot().await?;
 
         // 启动清扫：重复种子占位任务的删除发生在 on_task_done（标记写库
         // 之后）——若进程在两者之间被杀，会残留一条裸标记文案的 error 行。
         // 标记行本就注定删除，这里补删（仅首次执行）。
         if is_first_run {
-            self.startup_reset_done = true;
             self.scheduled_tasks = tasks
                 .iter()
-                .filter(|t| t.status != 3 && t.properties.scheduled_at > 0)
+                .filter(|t| {
+                    t.status != 3
+                        && t.properties.scheduled_at > 0
+                        && !relocating.contains(&t.task_id)
+                })
                 .map(|t| (t.task_id.clone(), t.properties.scheduled_at))
                 .collect();
             #[cfg(feature = "bt")]
@@ -11165,6 +10872,7 @@ impl DownloadManager {
                     .iter()
                     .filter(|t| {
                         t.status == 4
+                            && !relocating.contains(&t.task_id)
                             && t.error_message
                                 .starts_with(bt_downloader::DUPLICATE_TORRENT_MSG_PREFIX)
                     })
@@ -11197,296 +10905,8 @@ impl DownloadManager {
             }
         }
 
-        // On the very first call (app startup), scan all known save directories
-        // for orphaned BT staging directories left behind by a previous session
-        // that crashed or was force-killed before cleanup could run.
-        //
-        // We do this here because:
-        //   1. All live task IDs are now known (just loaded from DB above).
-        //   2. The BT session has not yet (re-)started any downloads, so no
-        //      staging directory is currently being written to.
-        //   3. `startup_reset_done` gates this to a single execution per
-        //      process lifetime, matching the intent of the startup-only reset.
-        #[cfg(feature = "bt")]
-        if is_first_run {
-            'startup_cleanup: {
-                // ---------------------------------------------------------------
-                // Startup staging-directory cleanup — three cases handled in one
-                // pass over all known save directories:
-                //
-                // A) staging dir belongs to a COMPLETED BT task
-                //    → The real file was already moved to its final location.
-                //      The staging dir should be empty (or contain only librqbit
-                //      placeholder files).  Delete it unconditionally.
-                //      Exception: if the move was interrupted (app crash between
-                //      stats.finished and move_path), rescue the file first.
-                //
-                // B) staging dir belongs to a PENDING/DOWNLOADING/PAUSED task
-                //    → Active download in progress (or paused mid-way).
-                //      Leave it alone — the downloader needs it.
-                //
-                // C) staging dir has no matching task in the DB (orphan)
-                //    → 可能由仅删记录留下；只清空壳，不能删除用户保留的数据。
-                // ---------------------------------------------------------------
-
-                // Build per-task lookups we need during the directory scan.
-                // task_id → (status, save_dir, file_name, total_bytes)
-                let task_map: std::collections::HashMap<&str, (i32, &str, &str, i64)> = tasks
-                    .iter()
-                    .filter(|t| is_bt_url(&t.url))
-                    .map(|t| {
-                        (
-                            t.task_id.as_str(),
-                            (
-                                t.status,
-                                t.save_dir.as_str(),
-                                t.file_name.as_str(),
-                                t.total_bytes,
-                            ),
-                        )
-                    })
-                    .collect();
-
-                // Collect every unique save_dir (including the global default so
-                // we catch staging dirs whose DB record was hard-deleted).
-                let mut save_dirs: std::collections::HashSet<&str> =
-                    std::collections::HashSet::new();
-                save_dirs.insert(self.default_save_dir.as_str());
-                for t in &tasks {
-                    save_dirs.insert(t.save_dir.as_str());
-                }
-
-                // Identify completed BT tasks whose staging dir still exists so
-                // we can attempt a rescue move before unconditional cleanup.
-                // Owned tuples:rescue 内含 move_path(最坏 2s 瞬时锁重试退避),
-                // 必须经 spawn_blocking 跑,不能在 current_thread runtime 上同步
-                // 阻塞(会冻结进度上报/FFI 响应)。
-                let mut rescue_input: Vec<(String, String, String)> = Vec::new();
-                for (&id, (status, save_dir, file_name, _)) in &task_map {
-                    if *status != 3 {
-                        continue;
-                    }
-                    let stage = bt_downloader::bt_stage_dir(save_dir, id);
-                    if tokio::fs::try_exists(stage).await.unwrap_or(false) {
-                        rescue_input.push((
-                            id.to_string(),
-                            save_dir.to_string(),
-                            file_name.to_string(),
-                        ));
-                    }
-                }
-
-                // Build total_bytes lookup for DB update after rescue.
-                let total_bytes_map: std::collections::HashMap<&str, i64> = task_map
-                    .iter()
-                    .map(|(&id, (_, _, _, tb))| (id, *tb))
-                    .collect();
-
-                if !rescue_input.is_empty() {
-                    // 采集**未完成**任务的活跃完成哨兵(bt_completion_top_*),
-                    // 按 save_dir 归组(小写折叠)。errored mid-completion 的任务
-                    // 重启恢复后会带哨兵重试完成移动,rescue 的 dedup 必须避开这
-                    // 些已声明的名字,否则对方重试复用哨兵会 merge/覆盖进 rescue
-                    // 出的产物(跨任务哨兵劫持)。status==3 任务的哨兵已在完成
-                    // 路径删除,残留即孤儿,无需排除——其名字已落盘,磁盘 dedup
-                    // 自然避开。
-                    let mut rescue_claims: std::collections::HashMap<
-                        String,
-                        std::collections::HashSet<String>,
-                    > = std::collections::HashMap::new();
-                    let rows = match self.db.list_config_with_prefix("bt_completion_top_").await {
-                        Ok(rows) => rows,
-                        Err(error) => {
-                            crate::logger::report_warning(
-                                "download-manager",
-                                "load staging recovery ownership claims",
-                                &error,
-                            );
-                            break 'startup_cleanup;
-                        }
-                    };
-                    for (key, value) in rows {
-                        let Some(tid) = key.strip_prefix("bt_completion_top_") else {
-                            continue;
-                        };
-                        if let Some((_, save_dir, _, _)) = task_map.get(tid) {
-                            rescue_claims
-                                .entry((*save_dir).to_string())
-                                .or_default()
-                                .insert(value.to_lowercase());
-                        }
-                    }
-                    let rescued = match tokio::task::spawn_blocking(move || {
-                        bt_downloader::rescue_stranded_staging_files(&rescue_input, &rescue_claims)
-                    })
-                    .await
-                    {
-                        Ok(rescued) => rescued,
-                        Err(error) => {
-                            if error.is_cancelled() {
-                                tracing::debug!("startup staging recovery worker cancelled");
-                            } else {
-                                crate::logger::report_error(
-                                    "download-manager",
-                                    "join startup staging recovery worker",
-                                    &error,
-                                );
-                            }
-                            break 'startup_cleanup;
-                        }
-                    };
-                    for (task_id, final_name) in rescued {
-                        let tb = total_bytes_map.get(task_id.as_str()).copied().unwrap_or(0);
-                        if let Err(e) = self
-                            .db
-                            .update_task_file_info(&task_id, &final_name, tb)
-                            .await
-                        {
-                            log_info!(
-                                "[manager] rescue: failed to update file_name for {}: {}",
-                                task_id,
-                                e
-                            );
-                        } else {
-                            log_info!(
-                                "[manager] rescue: updated file_name → '{}' for task {}",
-                                final_name,
-                                task_id
-                            );
-                        }
-                    }
-                }
-
-                // Now scan all save_dirs for staging dirs and handle each case.
-                // Tokio fs keeps directory enumeration/stat/delete off the host's
-                // runtime while preserving the existing decisions.
-                for save_dir in &save_dirs {
-                    let dir = Path::new(save_dir);
-                    let mut entries = match tokio::fs::read_dir(dir).await {
-                        Ok(entries) => entries,
-                        Err(error) => {
-                            if error.kind() != std::io::ErrorKind::NotFound {
-                                crate::logger::report_warning(
-                                    "download-manager",
-                                    "open startup staging directory",
-                                    &error,
-                                );
-                            }
-                            continue;
-                        }
-                    };
-                    loop {
-                        let entry = match entries.next_entry().await {
-                            Ok(Some(entry)) => entry,
-                            Ok(None) => break,
-                            Err(error) => {
-                                crate::logger::report_warning(
-                                    "download-manager",
-                                    "enumerate startup staging directory",
-                                    &error,
-                                );
-                                break;
-                            }
-                        };
-                        let file_name = entry.file_name();
-                        let name_str = file_name.to_string_lossy();
-                        if !name_str.starts_with(bt_downloader::BT_STAGE_PREFIX) {
-                            continue;
-                        }
-                        let task_id_str = &name_str[bt_downloader::BT_STAGE_PREFIX.len()..];
-                        let path = entry.path();
-
-                        match task_map.get(task_id_str) {
-                            None => {
-                                // Record-only deletion intentionally leaves staging data behind.
-                                let scan = tokio::task::spawn_blocking(move || {
-                                    let has_data = bt_downloader::stage_dir_has_real_data(&path);
-                                    (path, has_data)
-                                });
-                                let (path, has_data) = match scan.await {
-                                    Ok(scanned) => scanned,
-                                    Err(error) => {
-                                        crate::logger::report_warning(
-                                            "download-manager",
-                                            "inspect orphan BT staging directory",
-                                            &error,
-                                        );
-                                        continue;
-                                    }
-                                };
-                                if has_data {
-                                    continue;
-                                }
-                                log_info!(
-                                    "[manager] startup cleanup: removing orphan staging dir {}",
-                                    path.display()
-                                );
-                                if let Err(e) = tokio::fs::remove_dir_all(&path).await {
-                                    log_info!(
-                                        "[manager] startup cleanup: failed to remove orphan staging dir {}: {}",
-                                        path.display(),
-                                        e
-                                    );
-                                }
-                            }
-                            Some((3 /* STATUS_COMPLETED */, _, _, _)) => {
-                                // Case A: completed task — staging dir 通常应已为空。
-                                // rescue_stranded_staging_files 已迁出真实数据,剩下的一般
-                                // 只是 librqbit 占位文件(0 字节)或空目录。但若 rescue 因
-                                // 部分移动失败(权限/跨盘/IO)而保留了仍含真实数据的目录,
-                                // 这里必须同样用 has_real_data 守卫保留,否则无条件
-                                // remove_dir_all 会把这些文件永久删除(与 Case B 一致)。
-                                if directory_has_real_data(&path).await {
-                                    log_info!(
-                                        "[manager] startup cleanup: keeping completed-task staging dir {} (still has real data; rescue likely partially failed)",
-                                        path.display()
-                                    );
-                                } else {
-                                    log_info!(
-                                        "[manager] startup cleanup: removing completed-task staging dir {}",
-                                        path.display()
-                                    );
-                                    if let Err(e) = tokio::fs::remove_dir_all(&path).await {
-                                        log_info!(
-                                            "[manager] startup cleanup: failed to remove completed staging dir {}: {}",
-                                            path.display(),
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                            Some(_) => {
-                                // Case B: active/paused task — keep staging dir only if it
-                                // contains real (non-zero-byte) data.  An all-zero-byte
-                                // staging dir means librqbit pre-allocated the file but
-                                // the task was paused/cancelled before any real data was
-                                // written (e.g. the same torrent was re-added, creating a
-                                // new task_id and new staging dir, making this one stale).
-                                if directory_has_real_data(&path).await {
-                                    log_info!(
-                                        "[manager] startup cleanup: keeping staging dir {} (task active/paused, has data)",
-                                        path.display()
-                                    );
-                                } else {
-                                    log_info!(
-                                        "[manager] startup cleanup: removing empty staging dir {} (task active/paused but no real data)",
-                                        path.display()
-                                    );
-                                    if let Err(e) = tokio::fs::remove_dir_all(&path).await {
-                                        log_info!(
-                                            "[manager] startup cleanup: failed to remove empty staging dir {}: {}",
-                                            path.display(),
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // Only the move journal can authorize recovery. A completed row does
+        // not identify any remaining file in its former staging directory.
         // Snapshot task info before sending AllTasks (which consumes `tasks`).
         let task_snapshots: Vec<(String, i64)> = tasks
             .iter()
@@ -11511,7 +10931,8 @@ impl DownloadManager {
             // auto_reseed 把做种态写回排队，查询和下一轮启动都能看到。
             #[cfg(feature = "bt")]
             let reseed_unmarked = {
-                let stale = self.reset_stale_seeding().await;
+                let mut stale = self.reset_stale_seeding().await;
+                stale.retain(|task| !relocating.contains(&task.task_id));
                 self.auto_reseed_on_start(stale).await
             };
             #[cfg(not(feature = "bt"))]
@@ -11522,73 +10943,50 @@ impl DownloadManager {
                 .await;
             // 启动恢复只是把上次的占用状态接回来，不是「队列开始」，静默登记占用。
             self.restoring_on_start = true;
-            self.resume_on_start(reset_ids).await;
-            self.sync_queue_occupancy();
+            let result = self.handoff_startup().await;
             self.restoring_on_start = false;
+            result?;
+            self.startup_reset_done = true;
         }
+        Ok(())
     }
 
-    /// `auto_resume_on_start=true` 时恢复上次退出时处于下载中/准备中/排队的任务。
-    /// 只恢复启动矫正时被复位的那批（不碰用户手动暂停的），跳过已停止队列，
-    /// 并发上限与队列门控交给 `batch_resume` 的常规准入。
-    async fn auto_resume_on_start(&mut self, reset_ids: Vec<String>) {
-        if reset_ids.is_empty() || !self.auto_resume_enabled().await {
-            return;
+    async fn handoff_startup(&mut self) -> Result<(), DbError> {
+        let mut claim = self
+            .startup_claim
+            .take()
+            .ok_or_else(|| DbError::InvalidConfig("missing startup claim".into()))?;
+        let result = async {
+            self.recover_interrupted_starts(&mut claim.ids).await?;
+            self.resume_on_start(&claim).await?;
+            self.sync_queue_occupancy();
+            Ok(())
         }
-        let ids = self.startup_resume_candidates(&reset_ids).await;
-        if ids.is_empty() {
-            return;
+        .await;
+        if result.is_err() {
+            self.startup_claim = Some(claim);
         }
-        log_info!(
-            "[manager] auto_resume_on_start: resuming {} task(s)",
-            ids.len()
-        );
-        self.batch_resume(&ids).await;
+        result
     }
 
-    /// config `auto_resume_on_start` 是否开启（读失败按关闭处理）。
-    async fn auto_resume_enabled(&self) -> bool {
-        match self.db.get_config("auto_resume_on_start").await {
-            Ok(value) => value.as_deref() == Some("true"),
-            Err(error) => {
-                crate::logger::report_warning(
-                    "download-manager",
-                    "read startup resume setting",
-                    &error,
-                );
-                false
+    async fn recover_interrupted_starts(&mut self, reset: &mut Vec<String>) -> Result<(), DbError> {
+        while let Some((queue, revision, ids)) = self.interrupted_starts.first().cloned() {
+            if self.queues.get(&queue).is_some_and(|q| q.is_running) {
+                let mut rows = self.prepare_batch_resume(&ids).await?;
+                rows.retain(|_, task| {
+                    task.queue_id == queue
+                        && matches!(task.status, 0 | 2)
+                        && self.startup_eligible(task)
+                });
+                let accepted: HashSet<_> = rows.keys().cloned().collect();
+                self.dispatch_batch_resume(&ids, rows, false).await;
+                self.db.confirm_startup_dispatch(accepted.iter()).await?;
+                reset.retain(|id| !accepted.contains(id));
             }
+            self.db.finish_queue_control(&queue, revision).await?;
+            self.interrupted_starts.remove(0);
         }
-    }
-
-    /// 启动时可恢复的任务（保持 `ids` 顺序）：仍存在、未完成、所在队列运行中，
-    /// BT 被禁用时跳过 BT 任务。
-    async fn startup_resume_candidates(&self, ids: &[String]) -> Vec<String> {
-        let rows = match self.db.load_tasks_by_ids(ids).await {
-            Ok(r) => r,
-            Err(e) => {
-                log_info!("[manager] startup resume: load error: {}", e);
-                return Vec::new();
-            }
-        };
-        let by_id: HashMap<&str, &TaskInfo> =
-            rows.iter().map(|t| (t.task_id.as_str(), t)).collect();
-        ids.iter()
-            .filter(|id| {
-                let Some(task) = by_id.get(id.as_str()) else {
-                    return false;
-                };
-                if task.status == 3 || (!self.bt_config.enabled && is_bt_url(&task.url)) {
-                    return false;
-                }
-                // 孤儿/空 queue_id 视作运行中（与 eligible_resume_task_ids 一致）。
-                self.queues
-                    .get(task.queue_id.as_str())
-                    .map(|q| q.is_running)
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect()
+        Ok(())
     }
 
     /// 批量操作（启停队列/组暂停恢复/全局暂停恢复）尾部的单次任务快照广播。
@@ -11598,7 +10996,7 @@ impl DownloadManager {
         // 读库与发出必须在同一次持门内完成，否则读库后才完成的任务会被这份
         // 旧快照回退成「下载中」，见 `Db::lock_event_order`。
         let _order = self.db.lock_event_order().await;
-        match self.db.load_all_tasks().await {
+        match self.db.load_tasks_snapshot().await {
             Ok(tasks) => self.sink.emit(EngineEvent::TasksSnapshot(tasks)),
             Err(e) => log_info!("[manager] send_tasks_snapshot error: {}", e),
         }
@@ -11682,8 +11080,7 @@ impl DownloadManager {
     /// HTTP Basic 认证注入（见 [`crate::site_auth`]）。
     ///
     /// - `http_user` 非空：生成 `Authorization: Basic` 覆盖 extra_headers 中
-    ///   既有同名头；`save` 为 true 且 URL 属 http(s) 时按站点键并入会话凭据库，
-    ///   由 [`Self::flush_site_auth`] 批末写回。
+    ///   既有同名头；只有通过全部准入检查后才暂存待保存的凭据。
     /// - `http_user` 为空：extra_headers 无 Authorization 且站点凭据库命中
     ///   该 URL 的站点键时自动注入。
     ///
@@ -11695,25 +11092,10 @@ impl DownloadManager {
         extra_headers: &mut HashMap<String, String>,
         http_user: &str,
         http_password: &str,
-        save: bool,
     ) {
         use crate::site_auth;
         if !http_user.is_empty() {
             site_auth::inject_basic_auth(extra_headers, http_user, http_password);
-            if save
-                && let Some(key) = site_auth::site_key(url)
-                && self.load_site_auth_store(session).await
-                && let Some(store) = session.store.as_mut()
-            {
-                store.insert(
-                    key,
-                    site_auth::SiteCredential {
-                        user: http_user.to_string(),
-                        pass: http_password.to_string(),
-                    },
-                );
-                session.dirty = true;
-            }
             return;
         }
         if site_auth::has_authorization(extra_headers) {
@@ -11833,36 +11215,90 @@ impl DownloadManager {
 
     /// Return the task ID and whether this request created it.
     pub async fn create_task_with_receipt(&mut self, spec: NewTaskSpec) -> Option<(String, bool)> {
-        self.create_single_task(spec, false).await
+        match self.admit_single_task(spec).await {
+            Ok(receipt) => Some(receipt),
+            Err(error) => {
+                crate::logger::report_error("download-manager", "create task", &error);
+                None
+            }
+        }
+    }
+
+    /// Admit a host request without converting an uncertain commit to rejection.
+    pub async fn admit_single_task(
+        &mut self,
+        spec: NewTaskSpec,
+    ) -> Result<(String, bool), DbError> {
+        self.create_single_task(spec, false, None).await
+    }
+
+    /// Commit a private torrent attachment at most once, even if cleanup loses its reply.
+    pub async fn create_from_attachment(
+        &mut self,
+        spec: NewTaskSpec,
+        blob_id: &str,
+    ) -> Result<String, DbError> {
+        let outcomes = self
+            .create_tasks_inner(
+                None,
+                vec![spec],
+                CreationAnnounce::Single,
+                false,
+                None,
+                Some(crate::db::CreationEffect::Attachment(blob_id)),
+            )
+            .await?;
+        match outcomes.into_iter().next() {
+            Some(BatchItemOutcome::Created(id)) => Ok(id),
+            _ => Err(DbError::InvalidConfig("torrent attachment rejected".into())),
+        }
+    }
+
+    /// Admit a host-read torrent only while its completed source is still current.
+    pub async fn create_from_artifact(
+        &mut self,
+        spec: NewTaskSpec,
+        source: &crate::db::TorrentSourceFence,
+    ) -> Result<String, DbError> {
+        let outcomes = self
+            .create_tasks_inner(
+                None,
+                vec![spec],
+                CreationAnnounce::Single,
+                false,
+                None,
+                Some(crate::db::CreationEffect::Torrent(source)),
+            )
+            .await?;
+        match outcomes.into_iter().next() {
+            Some(BatchItemOutcome::Created(id)) => Ok(id),
+            _ => Err(DbError::InvalidConfig("torrent admission rejected".into())),
+        }
     }
 
     async fn create_single_task(
         &mut self,
         spec: NewTaskSpec,
         manifest_singleton: bool,
-    ) -> Option<(String, bool)> {
-        match self
+        rss: Option<&crate::rss::RssDownloadPlan>,
+    ) -> Result<(String, bool), DbError> {
+        let outcomes = self
             .create_tasks_inner(
                 None,
                 vec![spec],
                 CreationAnnounce::Single,
                 manifest_singleton,
+                rss,
+                None,
             )
-            .await
-        {
-            Ok(outcomes) => match outcomes.into_iter().next() {
-                Some(BatchItemOutcome::Created(task_id)) => Some((task_id, true)),
-                Some(BatchItemOutcome::Existing(task_id)) => Some((task_id, false)),
-                Some(BatchItemOutcome::Rejected(reason)) => {
-                    log_info!("[manager] task creation rejected: {}", reason);
-                    None
-                }
-                None => None,
-            },
-            Err(error) => {
-                crate::logger::report_error("download-manager", "create task", &error);
-                None
+            .await?;
+        match outcomes.into_iter().next() {
+            Some(BatchItemOutcome::Created(id)) => Ok((id, true)),
+            Some(BatchItemOutcome::Existing(id)) => Ok((id, false)),
+            Some(BatchItemOutcome::Rejected(reason)) => {
+                Err(DbError::InvalidConfig(reason.to_string()))
             }
+            None => Err(DbError::InvalidConfig("missing creation outcome".into())),
         }
     }
 
@@ -11885,9 +11321,11 @@ impl DownloadManager {
                 sanitized
             }
         };
+        crate::category_route::validate_directory(&spec.save_dir)?;
         let mut route = spec.category_route;
         let initial_dir = if let Some(route_ref) = &mut route {
             route_ref.base_dir.clone_from(&spec.save_dir);
+            route_ref.validate_directories()?;
             route_ref
                 .save_dir_for(&clean_name, &spec.url, &spec.url)
                 .map_or_else(|| spec.save_dir.clone(), str::to_owned)
@@ -11912,24 +11350,20 @@ impl DownloadManager {
             referrer: &spec.referrer,
             category_route: &route_col,
             request_method: &method_norm,
+            probe_restricted: true,
             ..Default::default()
         };
-        let inserted = self
+        let task = self
             .db
-            .insert_new_tasks(&[row], None)
+            .commit_creation(
+                &[row],
+                None,
+                Some(crate::db::CreationEffect::Browser(spec.total_bytes.max(0))),
+            )
             .await
-            .map_err(db_error)?;
-        let mut task = inserted
-            .into_iter()
-            .next()
+            .map_err(db_error)?
+            .pop()
             .ok_or_else(|| "browser download task insert returned no row".to_owned())?;
-        if spec.total_bytes > 0 {
-            self.db
-                .update_task_total_bytes(&task_id, spec.total_bytes)
-                .await
-                .map_err(db_error)?;
-            task.total_bytes = spec.total_bytes;
-        }
         self.browser_hosted_tasks.insert(
             task_id.clone(),
             BrowserHostedTask {
@@ -12112,6 +11546,11 @@ impl DownloadManager {
                 str::to_owned,
             );
 
+        crate::category_route::validate_directory(&target_dir)?;
+        self.db
+            .hold_destinations([target_dir.as_str()])
+            .await
+            .map_err(db_error)?;
         let target_dir_path = Path::new(&target_dir);
         let desired_path = target_dir_path.join(&clean_name);
         let already_in_place = match (
@@ -12138,7 +11577,7 @@ impl DownloadManager {
                 &clean_name,
                 &overwrite,
                 &uncancellable,
-                None,
+                (None, None),
             )
             .await
             .map_err(|error| format!("move browser download file: {error:#}"))?
@@ -12154,15 +11593,7 @@ impl DownloadManager {
             .unwrap_or_else(|_| i64::try_from(meta.len()).unwrap_or(i64::MAX));
 
         self.db
-            .update_task_total_bytes(task_id, size)
-            .await
-            .map_err(db_error)?;
-        self.db
-            .update_task_progress(task_id, size)
-            .await
-            .map_err(db_error)?;
-        self.db
-            .update_task_status(task_id, 3, "")
+            .complete_transfer(task_id, size)
             .await
             .map_err(db_error)?;
 
@@ -12227,10 +11658,12 @@ impl DownloadManager {
         };
         // report_browser_download_progress 只发实时进度不写库；落失败前同步最后进度，
         // 避免 TaskChanged 覆盖 UI 行时进度条从 99%/100% 瞬间跳回 0%。
-        if let Some(bytes) = last_bytes.filter(|&bytes| bytes > 0) {
-            self.db.update_task_progress(task_id, bytes).await?;
+        if let Some(bytes) = last_bytes.filter(|&bytes| bytes > 0)
+            && let Err(error) = self.db.checkpoint_browser_failure(task_id, bytes).await
+        {
+            tracing::warn!(%error, task_id, "browser progress checkpoint rejected");
         }
-        self.db.update_task_status(task_id, 4, msg).await?;
+        self.db.fail_browser_transfer(task_id, msg).await?;
         if let Ok(Some(failed)) = self.db.load_task_by_id(task_id).await {
             self.sink
                 .emit(EngineEvent::TaskChanged(Box::new(failed.clone())));
@@ -12245,6 +11678,11 @@ impl DownloadManager {
     /// Each call creates a new copy of the page as it is served at that time.
     pub async fn save_html_response(&mut self, task_id: &str) -> Result<String, String> {
         let db_error = |error: DbError| format!("db: {error:#}");
+        let revision = self
+            .db
+            .redownload_revision(task_id)
+            .await
+            .map_err(db_error)?;
         let source = self
             .db
             .load_task_by_id(task_id)
@@ -12274,7 +11712,9 @@ impl DownloadManager {
                     .ok_or("browser-request-unavailable")?,
             )
         };
-        let task = self.insert_html_task(source, &method).await?;
+        let task = self
+            .insert_html_task(source, &method, revision.ok_or("not-an-html-failure")?)
+            .await?;
         let new_id = task.task_id.clone();
         if let Some(replay) = replay {
             self.replayable_requests.insert(new_id.clone(), replay);
@@ -12304,13 +11744,14 @@ impl DownloadManager {
         &self,
         mut source: TaskInfo,
         method: &str,
+        revision: i64,
     ) -> Result<TaskInfo, String> {
         let db_error = |error: DbError| format!("db: {error:#}");
         let (mut cookies, referrer, mut headers) =
             crate::task_edit::stored_context(&self.db, &source)
                 .await
                 .map_err(db_error)?;
-        source.task_id = Uuid::now_v7().to_string();
+        let original = std::mem::replace(&mut source.task_id, Uuid::now_v7().to_string());
         let profile =
             crate::task_edit::protect_request_context(&source, &mut cookies, &mut headers);
         let properties = crate::task_edit::TaskProperties {
@@ -12354,11 +11795,54 @@ impl DownloadManager {
             ..Default::default()
         };
         self.db
-            .insert_new_tasks(&[row], None)
+            .commit_creation(
+                &[row],
+                None,
+                Some(crate::db::CreationEffect::Html {
+                    original: &original,
+                    revision,
+                }),
+            )
             .await
             .map_err(db_error)?
             .pop()
             .ok_or_else(|| "created task is missing".into())
+    }
+
+    /// Resolve mutable host defaults only for an uncommitted legacy batch.
+    /// The host must authorize and validate the envelope before this call.
+    pub async fn create_batch_after_lookup<E>(
+        &mut self,
+        batch_id: &str,
+        prepare: impl Future<Output = Result<Vec<NewTaskSpec>, E>>,
+        storage_error: impl Fn(DbError) -> E,
+    ) -> Result<Vec<BatchItemOutcome>, E> {
+        if let Some(stored) = self
+            .db
+            .load_create_batch_results(batch_id)
+            .await
+            .map_err(&storage_error)?
+        {
+            return serde_json::from_str(&stored).map_err(|error| {
+                storage_error(DbError::InvalidConfig(format!(
+                    "stored task create batch {batch_id}: {error}"
+                )))
+            });
+        }
+        let specs = prepare.await?;
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.create_tasks_inner(
+            Some(batch_id),
+            specs,
+            CreationAnnounce::Batch,
+            false,
+            None,
+            None,
+        )
+        .await
+        .map_err(storage_error)
     }
 
     /// 批量创建任务（幂等）。返回与 `specs` 同序的逐项结果；逐项拒绝（thunder
@@ -12376,10 +11860,7 @@ impl DownloadManager {
         batch_id: &str,
         specs: Vec<NewTaskSpec>,
     ) -> Result<Vec<BatchItemOutcome>, DbError> {
-        if specs.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.create_tasks_inner(Some(batch_id), specs, CreationAnnounce::Batch, false)
+        self.create_batch_after_lookup(batch_id, async { Ok(specs) }, std::convert::identity)
             .await
     }
 
@@ -12390,20 +11871,10 @@ impl DownloadManager {
         specs: Vec<NewTaskSpec>,
         announce: CreationAnnounce,
         manifest_singleton: bool,
+        rss: Option<&crate::rss::RssDownloadPlan>,
+        group: Option<crate::db::CreationEffect<'_>>,
     ) -> Result<Vec<BatchItemOutcome>, DbError> {
-        if let Some(batch_id) = batch_id
-            && let Some(stored) = self.db.load_create_batch_results(batch_id).await?
-        {
-            log_info!(
-                "[manager] create batch {} already committed — replaying stored results",
-                batch_id
-            );
-            return serde_json::from_str(&stored).map_err(|error| {
-                DbError::InvalidConfig(format!("stored task create batch {batch_id}: {error}"))
-            });
-        }
-
-        // (a) 准备：纯内存判定，不触库（上下文只读一次）。
+        // (a) 准备：共享上下文只读一次。
         let mut context = self.begin_create_context(&specs).await?;
         let mut outcomes = Vec::with_capacity(specs.len());
         let mut prepared: Vec<PreparedTask> = Vec::with_capacity(specs.len());
@@ -12413,22 +11884,32 @@ impl DownloadManager {
                 .await
             {
                 PrepareOutcome::Ready(task) => {
-                    context.note_accepted(&task);
+                    if let Some(active) = &mut context.dedup
+                        && let Some(id) = active.reference_or_insert(&task)
+                    {
+                        outcomes.push(BatchItemOutcome::Existing(id));
+                        continue;
+                    }
                     outcomes.push(BatchItemOutcome::Created(task.task_id.clone()));
                     prepared.push(*task);
-                }
-                PrepareOutcome::Deduped(existing_id) => {
-                    outcomes.push(BatchItemOutcome::Existing(existing_id));
                 }
                 PrepareOutcome::Rejected(reason) => {
                     outcomes.push(BatchItemOutcome::Rejected(reason));
                 }
             }
         }
-        self.flush_site_auth(&mut context.site_auth).await;
-
         // (b) 落库：全部行 + 幂等记录同事务。没有新行且无需记录时不开事务。
-        let tasks = if prepared.is_empty() && batch_id.is_none() {
+        let mut effect = group.or_else(|| creation::rss_effect(rss, &outcomes));
+        if let Some(crate::db::CreationEffect::Group { receipt, .. }) = &mut effect {
+            *receipt = serde_json::to_string(&outcomes)
+                .map_err(|error| DbError::InvalidConfig(format!("group receipt: {error}")))?;
+        }
+        let references = context.dedup.as_ref().filter(|c| c.has_references());
+        let tasks = if prepared.is_empty()
+            && batch_id.is_none()
+            && effect.is_none()
+            && references.is_none()
+        {
             Vec::new()
         } else {
             let results = match batch_id {
@@ -12441,11 +11922,34 @@ impl DownloadManager {
             let record = batch_id
                 .zip(results.as_deref())
                 .map(|(batch_id, results)| CreateBatchRecord { batch_id, results });
-            self.db.insert_new_tasks(&rows, record).await?
+            match self
+                .db
+                .commit_creation_at(
+                    &rows,
+                    record,
+                    effect,
+                    Some(&self.default_save_dir),
+                    references,
+                )
+                .await
+            {
+                Ok(tasks) => tasks,
+                Err(DbError::BatchReplay(stored)) => {
+                    return serde_json::from_str(&stored).map_err(|error| {
+                        DbError::InvalidConfig(format!("stored creation receipt: {error}"))
+                    });
+                }
+                Err(error) => return Err(error),
+            }
         };
+        // Credentials are an independent, optional effect of the winning
+        // creation only. Never apply them to a rejected or replayed batch.
+        if !tasks.is_empty() {
+            self.flush_site_auth(&mut context.site_auth).await;
+        }
 
-        // (c) 发布。
-        self.publish_created_tasks(prepared, tasks, announce).await;
+        // 发布可能立即启动传输。隔离启动链的 future，避免逐层放大移动端 actor 的栈帧。
+        Box::pin(self.publish_created_tasks(prepared, tasks, announce)).await;
         Ok(outcomes)
     }
 
@@ -12461,14 +11965,7 @@ impl DownloadManager {
         let dedup = if comparable
             && self.db.get_config("dedup_same_url").await?.as_deref() == Some("true")
         {
-            let candidates = self.db.active_task_urls().await?;
-            let mut active = HashMap::with_capacity(candidates.len());
-            for (task_id, url) in candidates {
-                active
-                    .entry(normalize_url_for_dedup(&url).to_owned())
-                    .or_insert(task_id);
-            }
-            Some(active)
+            Some(creation::Candidates::load(&self.db).await?)
         } else {
             None
         };
@@ -12558,18 +12055,11 @@ impl DownloadManager {
             );
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
         }
-        // URL 去重（config `dedup_same_url`，默认关闭）：种子上传没有真实 URL 可比较。
-        if !fresh_download
-            && torrent_file_bytes.is_empty()
-            && !url.is_empty()
-            && let Some(active) = &context.dedup
-            && let Some(existing_id) = active.get(normalize_url_for_dedup(&url))
-        {
-            log_info!(
-                "[manager] create_task: URL already active as task {} — dedup_same_url returns existing task instead of creating a duplicate",
-                existing_id
-            );
-            return PrepareOutcome::Deduped(existing_id.clone());
+        let request_method = downloader::persisted_request_method(method.as_deref());
+        if body.is_some() && request_method.is_empty() {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidBody(
+                "a captured body requires a method other than GET or HEAD".into(),
+            ));
         }
         // BUG-CHECKSUM-PREFIX：畸形 checksum spec（未知算法 / 哈希非十六进制 /
         // 长度不符）此前要等一次完整下载结束后 verify_checksum 才报错。提前
@@ -12583,6 +12073,14 @@ impl DownloadManager {
             );
             return PrepareOutcome::Rejected(CreateRejection::InvalidChecksum(e.to_string()));
         }
+        let save_dir = if save_dir.is_empty() {
+            self.default_save_dir.clone()
+        } else {
+            save_dir
+        };
+        if let Err(error) = crate::category_route::validate_directory(&save_dir) {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidDirectory(error));
+        }
         // HTTP Basic 认证：显式凭据 → 生成 Authorization 头
         // （覆盖捕获到的同名头）并按需保存到站点凭据库；未显式提供且头中
         // 无 Authorization → 自动套用该站点已保存的凭据。注入发生在请求
@@ -12593,7 +12091,6 @@ impl DownloadManager {
             &mut extra_headers,
             &http_user,
             &http_password,
-            save_site_auth,
         )
         .await;
         // 单任务 UA 也属于请求身份。将显式覆盖值并入已持久化请求头，使暂停、
@@ -12694,7 +12191,7 @@ impl DownloadManager {
             && audio_url.is_none()
             && resolver_plugin_id.is_empty()
             && !resolver_choice_pending
-            && !dash_downloader::is_dash_url(&db_url);
+            && !crate::source_kind::is_dash_url(&db_url);
         let protocol = DownloadProtocol::for_source(&db_url, audio_url.is_some(), hls_hint);
         let hint_file_size = if protocol == DownloadProtocol::Hls {
             0
@@ -12720,6 +12217,10 @@ impl DownloadManager {
         let (save_dir, category_route) = match category_route.filter(|_| routable) {
             None => (save_dir, String::new()),
             Some(mut route) => {
+                route.base_dir = save_dir;
+                if let Err(error) = route.validate_directories() {
+                    return PrepareOutcome::Rejected(CreateRejection::InvalidDirectory(error));
+                }
                 let link = if resolver_plugin_id.is_empty() {
                     url.as_str()
                 } else {
@@ -12741,7 +12242,6 @@ impl DownloadManager {
                             .map(str::to_owned)
                     })
                     .flatten();
-                route.base_dir = save_dir;
                 let column = match route.to_column() {
                     Ok(column) => column,
                     Err(error) => {
@@ -12756,7 +12256,21 @@ impl DownloadManager {
                 (initial.unwrap_or(route.base_dir), column)
             }
         };
-        let request_method = downloader::persisted_request_method(method.as_deref());
+        if save_site_auth
+            && !http_user.is_empty()
+            && let Some(key) = crate::site_auth::site_key(&url)
+            && self.load_site_auth_store(&mut context.site_auth).await
+            && let Some(store) = context.site_auth.store.as_mut()
+        {
+            store.insert(
+                key,
+                crate::site_auth::SiteCredential {
+                    user: http_user,
+                    pass: http_password,
+                },
+            );
+            context.site_auth.dirty = true;
+        }
         PrepareOutcome::Ready(Box::new(PreparedTask {
             task_id: Uuid::now_v7().to_string(),
             url,
@@ -13028,11 +12542,12 @@ impl DownloadManager {
     /// 分发共用，避免复制粘贴（B5 契约）。`has_resolver` 为 true 时跳过
     /// meta-probe（探测原始页面 URL 无意义，二段解析会取得真实直链）。
     async fn enqueue_persisted_task(&mut self, queued: QueuedTask, has_resolver: bool) {
-        // 与 create_task 建任务时的判定式一致（is_torrent_file_url 未涵盖——
-        // 该分支历来只按 magnet/内嵌种子字节判定，保持原行为不变）。
-        let is_bt = is_magnet(&queued.url) || !queued.torrent_file_bytes.is_empty();
-        if is_bt || (self.has_capacity() && self.has_queue_capacity(&queued.queue_id)) {
-            self.do_start_task(queued).await;
+        if self.host_stopping() {
+            return;
+        }
+        let is_bt = is_bt_url(&queued.url) || !queued.torrent_file_bytes.is_empty();
+        if let Some(receipt) = self.admit_transfer(is_bt, &queued.queue_id) {
+            Box::pin(self.do_start_task(queued, receipt)).await;
             // If do_start_task failed early (e.g. BT session init), the slot
             // was freed — drain the queue so pending tasks can proceed.
             self.drain_queue().await;
@@ -13041,7 +12556,7 @@ impl DownloadManager {
             log_info!(
                 "[manager] queuing task {} (active={}, max={}, queue={})",
                 queued.task_id,
-                self.active_tasks.len(),
+                self.runs.active_count(),
                 self.max_concurrent,
                 queued.queue_id
             );
@@ -13058,7 +12573,11 @@ impl DownloadManager {
             // 只探测队首窗口内的任务：批量导入的长队列不为每个任务发探测，
             // 轮到下载时自然得到名字与大小。
             let in_probe_window = self.pending_queue.len() < META_PROBE_WINDOW;
-            let probe_context = if !has_resolver && !skip_probe && in_probe_window {
+            let probe_context = if !has_resolver
+                && !skip_probe
+                && in_probe_window
+                && admission::running(&self.queues, &queued.queue_id)
+            {
                 let mut spec = downloader::RequestSpec::from_captured(
                     queued.method.as_deref(),
                     queued.cookies.clone(),
@@ -13113,6 +12632,9 @@ impl DownloadManager {
             } else {
                 None
             };
+            if self.host_stopping() {
+                return;
+            }
             // 新增只会使此队列变为占用，不必重扫全部待启动项。
             self.mark_queue_occupied(&queued.queue_id);
             self.pending_queue.push_back(queued);
@@ -13658,35 +13180,19 @@ impl DownloadManager {
 
     pub(crate) fn probe_site_user_agent_rules(&self, task_id: Option<&str>) -> SiteUserAgentRules {
         task_id
-            .and_then(|id| self.probe_active_task(id))
-            .map_or(&self.site_user_agent_rules, |entry| {
-                &entry.site_user_agent_rules
-            })
+            .and_then(|id| self.runs.probe(id))
+            .map_or(&self.site_user_agent_rules, |(rules, _)| rules)
             .clone()
     }
 
+    pub(crate) fn browser_owns_source(&self, task: &TaskInfo) -> bool {
+        self.browser_hosted_tasks.contains_key(&task.task_id)
+            || is_browser_only_scheme(&task.url)
+            || is_browser_only_scheme(&task.origin_url)
+    }
+
     pub(crate) fn probe_active_identity(&self, task_id: &str) -> Option<&ActiveRequestIdentity> {
-        self.probe_active_task(task_id)?.active_identity.as_deref()
-    }
-
-    fn probe_active_task(&self, task_id: &str) -> Option<&ActiveTaskEntry> {
-        self.active_tasks
-            .get(task_id)
-            .filter(|entry| !self.is_awaiting_decision(task_id, entry.generation))
-    }
-
-    fn track_active_identity(
-        &mut self,
-        params: &DownloadParams,
-    ) -> Option<Arc<ActiveRequestIdentity>> {
-        let entry = self.active_tasks.get_mut(&params.task_id)?;
-        let identity = Arc::new(ActiveRequestIdentity::new(
-            &params.url,
-            &params.run_meta.user_agent,
-            &params.spec,
-        ));
-        entry.active_identity = Some(Arc::clone(&identity));
-        Some(identity)
+        self.runs.probe(task_id)?.1
     }
 
     // 等待调度期间只展示本地推断的占位名。
@@ -13892,8 +13398,58 @@ impl DownloadManager {
         });
     }
 
-    /// Internal: actually spawn the download task (no concurrency check).
-    async fn do_start_task(&mut self, queued: QueuedTask) {
+    fn admit_transfer(&mut self, is_bt: bool, queue: &str) -> Option<mpsc::OwnedPermit<TaskDone>> {
+        if !admission::running(&self.queues, queue)
+            || (!is_bt && (!self.has_capacity() || !self.has_queue_capacity(queue)))
+        {
+            return None;
+        }
+        self.reserve_receipt()
+    }
+
+    /// Bind the host's stop signal before startup replay. A worker never cancels its parent.
+    ///
+    /// ```no_run
+    /// # fn bind(manager: &mut fluxdown_engine::download_manager::DownloadManager) {
+    /// manager.bind_host_stop(tokio_util::sync::CancellationToken::new());
+    /// assert!(!manager.host_stopping());
+    /// # }
+    /// ```
+    pub fn bind_host_stop(&mut self, stop: CancellationToken) {
+        self.runs.host_stop.get_or_insert(stop);
+    }
+
+    /// Whether the host has closed admission, including for work derived after an await.
+    pub fn host_stopping(&self) -> bool {
+        self.runs
+            .host_stop
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    fn reserve_receipt(&mut self) -> Option<mpsc::OwnedPermit<TaskDone>> {
+        if self.host_stopping() {
+            return None;
+        }
+        // Only the actor reserves slots. A competing intermediate message is
+        // consumed by this same actor and will wake admission on its next turn.
+        if self.done_tx.capacity() > 1 {
+            match self.done_tx.clone().try_reserve_owned() {
+                Ok(permit) => return Some(permit),
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!("worker admission stopped: receipt receiver closed");
+                }
+            }
+        }
+        self.waiting_for_receipt = true;
+        None
+    }
+
+    async fn do_start_task(&mut self, queued: QueuedTask, receipt: mpsc::OwnedPermit<TaskDone>) {
+        let Some(receipt) = self.transfer_permit(&queued.task_id, receipt).await else {
+            return;
+        };
         let task_properties =
             match crate::task_edit::load_properties(&self.db, &queued.task_id).await {
                 Ok(properties) => properties,
@@ -13911,56 +13467,44 @@ impl DownloadManager {
         // 插件惰性解析守卫（体首）：命中 resolver 且未解析 → off-actor resolve 后再入。
         #[cfg(feature = "plugins")]
         let mut queued = queued;
-        // 解析交给起跑的出口只属于紧随其后的这次再入（已解析且仍绑定插件）；其余起跑一律作废，
-        // 防止插件被卸载 / 忽略插件重试后的直连起跑沿用旧钉定。
         #[cfg(feature = "plugins")]
-        if !queued.resolved || queued.resolver_plugin_id.is_empty() {
-            self.resolved_egress.remove(&queued.task_id);
-        }
-        #[cfg(feature = "plugins")]
-        if !queued.resolved
-            && (!queued.resolver_plugin_id.is_empty() || !queued.resolver_item.is_empty())
+        if queued.resolved
+            || !queued.resolver_plugin_id.is_empty()
+            || !queued.resolver_item.is_empty()
         {
-            // 绑定以 DB 为准（与 do_resume_task 对称）：排队期间插件被卸载会清掉 DB 绑定，
-            // 内存里的 QueuedTask 仍带着失效的 resolver。读库失败按「仍绑定」处理。
-            let second_stage = !queued.resolver_item.is_empty();
-            match self.db.get_task_resolver(&queued.task_id).await {
-                Ok(bound) if bound.is_empty() => {
-                    queued.resolver_plugin_id.clear();
-                    if second_stage {
-                        // 二段解析任务的链接是分享页，绝不按原始链接下载：重新绑定，
-                        // 仍无可用插件则 fail-closed。
-                        match self.rebind_second_stage(&queued.task_id).await {
-                            Some(identity) => {
-                                queued.resolver_plugin_id = identity;
-                                self.begin_resolve_start(queued).await;
-                            }
-                            None => self.fail_second_stage_unavailable(&queued.task_id).await,
-                        }
-                        return;
-                    }
-                }
-                Ok(bound) => {
-                    if queued.resolver_plugin_id.is_empty() {
-                        queued.resolver_plugin_id = bound;
-                    }
-                    self.begin_resolve_start(queued).await;
+            let (identity, attempt) = match self.take_resolved_attempt(&queued.task_id).await {
+                Ok(binding) => binding,
+                Err(error) => {
+                    persist_task_failure(
+                        &queued.task_id,
+                        format!("load resolver: {error:#}"),
+                        &self.db,
+                        &self.progress_tx,
+                    )
+                    .await;
                     return;
                 }
-                Err(error) => {
-                    crate::logger::report_error(
-                        "download-manager",
-                        "load task resolver for start guard",
-                        &error,
-                    );
-                    if queued.resolver_plugin_id.is_empty() {
-                        self.fail_second_stage_unavailable(&queued.task_id).await;
-                    } else {
+            };
+            queued.resolver_plugin_id = identity;
+            if let Some(attempt) = attempt {
+                if let Some(result) = attempt.result {
+                    apply_resolve_to_queued(&mut queued, result);
+                }
+            } else if !queued.resolver_plugin_id.is_empty() {
+                self.begin_resolve_start(queued).await;
+                return;
+            } else if !queued.resolver_item.is_empty() {
+                match self.rebind_second_stage(&queued.task_id).await {
+                    Some(identity) => {
+                        queued.resolver_plugin_id = identity;
                         self.begin_resolve_start(queued).await;
                     }
-                    return;
+                    None => self.fail_second_stage_unavailable(&queued.task_id).await,
                 }
+                return;
             }
+        } else {
+            self.clear_pending_resolve(&queued.task_id);
         }
         let QueuedTask {
             task_id,
@@ -14029,6 +13573,27 @@ impl DownloadManager {
             segments
         };
 
+        let use_bt = is_magnet(&url) || !torrent_file_bytes.is_empty() || is_torrent_file_url(&url);
+        let use_ed2k = is_ed2k_url(&url);
+
+        let Some((spawn_gen, cancel_token)) = self.runs.begin(&task_id, &queue_id, use_bt, None)
+        else {
+            return;
+        };
+        let run_db = match self.runs.claim_writer(&self.db, &task_id, spawn_gen).await {
+            Ok(db) => db,
+            Err(error) => {
+                self.runs.retire_active(&task_id, spawn_gen);
+                crate::logger::report_error("download-manager", "claim worker writer", &error);
+                self.sync_queue_occupancy();
+                return;
+            }
+        };
+        if let Err(error) = run_db.hold_task_destination(&task_id, &save_dir).await {
+            persist_task_failure(&task_id, error.to_string(), &run_db, &self.progress_tx).await;
+            receipt.send(TaskDone::finished(task_id, spawn_gen));
+            return;
+        }
         // 通知平面：onStart（fire-and-forget，用解析后的实际 url）。
         #[cfg(feature = "plugins")]
         if let Some(pm) = &self.plugin_manager {
@@ -14062,29 +13627,6 @@ impl DownloadManager {
         );
         self.emit_task_event(started_event);
 
-        self.generation += 1;
-        let spawn_gen = self.generation;
-        let cancel_token = CancellationToken::new();
-
-        let use_bt = is_magnet(&url) || !torrent_file_bytes.is_empty() || is_torrent_file_url(&url);
-        let use_ed2k = is_ed2k_url(&url);
-
-        // Insert a placeholder entry now so capacity/queue checks are correct
-        // for any reentrant calls that may occur during BT session init below.
-        // The `handle` field is filled in after tokio::spawn.
-        self.active_tasks.insert(
-            task_id.clone(),
-            ActiveTaskEntry {
-                hls_discard: None,
-                token: cancel_token.clone(),
-                generation: spawn_gen,
-                handle: None,
-                is_bt: use_bt,
-                queue_id: queue_id.clone(),
-                site_user_agent_rules: None,
-                active_identity: None,
-            },
-        );
         // Select speed limiter: queue-specific if the queue has a limit, global otherwise.
         let speed_limiter =
             self.limiter_for_task(&task_id, &queue_id, task_properties.download_limit_bps);
@@ -14095,10 +13637,10 @@ impl DownloadManager {
         #[cfg(feature = "bt")]
         let panic_task_id = task_id.clone();
         #[cfg(feature = "bt")]
-        let panic_db = self.db.clone();
+        let panic_db = run_db.clone();
         let task_span = tracing::error_span!("download_task", task_id = %task_id);
 
-        let mut hls_discard = None;
+        let hls_discard;
         let handle = if use_bt {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
@@ -14114,7 +13656,7 @@ impl DownloadManager {
                     reason = %download_failure_reason(&message),
                     "download failed"
                 );
-                if let Err(db_error) = self.db.update_task_status(&task_id, 4, &message).await {
+                if let Err(db_error) = run_db.update_task_status(&task_id, 4, &message).await {
                     crate::logger::report_error(
                         "download-manager",
                         "persist BT session initialization error",
@@ -14139,7 +13681,9 @@ impl DownloadManager {
                     // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
                     tracing::debug!("download-manager notification receiver closed");
                 }
-                self.active_tasks.remove(&task_id);
+                self.runs
+                    .abort_dispatch(&task_id, spawn_gen, &self.done_tx)
+                    .await;
                 return;
             }
             #[cfg(feature = "bt")]
@@ -14156,7 +13700,9 @@ impl DownloadManager {
                     crate::log_error!(
                         "[manager] BUG: bt_session is None after ensure_bt_session succeeded"
                     );
-                    self.active_tasks.remove(&task_id);
+                    self.runs
+                        .abort_dispatch(&task_id, spawn_gen, &self.done_tx)
+                        .await;
                     return;
                 };
 
@@ -14210,11 +13756,13 @@ impl DownloadManager {
                     persist_task_failure(
                         &task_id,
                         format!("persist BT custom name: {error}"),
-                        &self.db,
+                        &run_db,
                         &self.progress_tx,
                     )
                     .await;
-                    self.active_tasks.remove(&task_id);
+                    self.runs
+                        .abort_dispatch(&task_id, spawn_gen, &self.done_tx)
+                        .await;
                     return;
                 }
 
@@ -14238,7 +13786,7 @@ impl DownloadManager {
                     task_id: task_id.clone(),
                     torrent_source,
                     save_dir,
-                    db: self.db.clone(),
+                    db: run_db,
                     progress_tx: self.progress_tx.clone(),
                     cancel_token,
                     session: bt_ref.session(),
@@ -14262,6 +13810,13 @@ impl DownloadManager {
                     },
                 };
 
+                hls_discard = None;
+                if self.host_stopping() {
+                    self.runs
+                        .abort_dispatch(&panic_task_id, spawn_gen, &self.done_tx)
+                        .await;
+                    return;
+                }
                 tokio::spawn(
                     async move {
                         let result =
@@ -14295,18 +13850,7 @@ impl DownloadManager {
                             }
                         }
 
-                        if done_tx
-                            .send(TaskDone {
-                                task_id: panic_task_id,
-                                generation: spawn_gen,
-                                phase: TaskDonePhase::Finished,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
+                        receipt.send(TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -14314,7 +13858,9 @@ impl DownloadManager {
             // 无 BT 后端：`ensure_bt_session` 恒返回错误并已在上面处理完毕。
             #[cfg(not(feature = "bt"))]
             {
-                self.active_tasks.remove(&task_id);
+                self.runs
+                    .abort_dispatch(&task_id, spawn_gen, &self.done_tx)
+                    .await;
                 return;
             }
         } else {
@@ -14340,9 +13886,9 @@ impl DownloadManager {
             let egress = match egress {
                 Ok(egress) => egress,
                 Err(error) => {
-                    persist_task_failure(&task_id, error.to_string(), &self.db, &self.progress_tx)
+                    persist_task_failure(&task_id, error.to_string(), &run_db, &self.progress_tx)
                         .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                    receipt.send(TaskDone::finished(task_id, spawn_gen));
                     return;
                 }
             };
@@ -14381,9 +13927,8 @@ impl DownloadManager {
             if !spec.explicit_user_agent {
                 spec.site_user_agent_rules = site_user_agent_rules;
             }
-            if let Some(entry) = self.active_tasks.get_mut(&task_id) {
-                entry.site_user_agent_rules = spec.site_user_agent_rules.clone();
-            }
+            self.runs
+                .set_rules(&task_id, spawn_gen, &spec.site_user_agent_rules);
 
             // 多 CDN 聚合输入：manager 侧条件（开关/TLS/代理）在此折算；
             // pinned client 的 UA 与任务 client 同源（resolved_task_ua）。
@@ -14423,7 +13968,7 @@ impl DownloadManager {
                 // 验证 → 保守单流启动；resolver 插件显式担保（rangeSupported）
                 // 时按已验证多段起飞。非 hint 任务照常 probe，此值不参与判定。
                 range_verified: hint_file_size == 0 || range_supported,
-                db: self.db.clone(),
+                db: run_db,
                 client: task_client,
                 progress_tx: self.progress_tx.clone(),
                 cancel_token,
@@ -14465,7 +14010,7 @@ impl DownloadManager {
                 if matches!(protocol, DownloadProtocol::Ftp | DownloadProtocol::Ed2k) {
                     None
                 } else {
-                    self.track_active_identity(&params)
+                    self.runs.track_identity(&params)
                 };
             let reserved_set = Arc::clone(&self.reserved_temp_paths);
             let checksum_prelude = if params.checksum.is_empty() {
@@ -14479,40 +14024,46 @@ impl DownloadManager {
                 ))
             };
             hls_discard = (protocol == DownloadProtocol::Hls).then(CancellationToken::new);
+            if self.host_stopping() {
+                self.runs
+                    .abort_dispatch(&params.task_id, spawn_gen, &self.done_tx)
+                    .await;
+                return;
+            }
             tokio::spawn(
-                run_http_family_task(HttpFamilyRun {
-                    params,
-                    active_identity,
-                    protocol,
-                    hls_discard: hls_discard.clone(),
-                    verify_hls_source: false,
-                    html_only: false,
-                    fresh_download: task_properties.fresh_download,
-                    prelude: Some(PreludeCtx {
-                        global: self.file_exists_behavior,
+                run_http_family_task(
+                    HttpFamilyRun {
+                        params,
+                        active_identity,
                         protocol,
+                        hls_discard: hls_discard.clone(),
+                        verify_hls_source: false,
                         html_only: false,
-                        origin: StartOrigin::New,
-                    }),
-                    reserved_set,
-                    checksum_prelude,
-                    hls_http_fallback: false,
-                    done_tx,
-                    spawn_gen,
-                    default_save_dir: self.default_save_dir.clone(),
-                    file_hash_gate: self.file_hash_gate.clone(),
-                    record_sha256: self.hash_after_download
-                        == Some(crate::file_hash::HashAlgorithm::Sha256),
-                    resolver_patch,
-                    pac_routing,
-                })
+                        fresh_download: task_properties.fresh_download,
+                        prelude: Some(PreludeCtx {
+                            global: self.file_exists_behavior,
+                            protocol,
+                            html_only: false,
+                            origin: StartOrigin::New,
+                        }),
+                        reserved_set,
+                        checksum_prelude,
+                        hls_http_fallback: false,
+                        done_tx,
+                        spawn_gen,
+                        default_save_dir: self.default_save_dir.clone(),
+                        file_hash_gate: self.file_hash_gate.clone(),
+                        record_sha256: self.hash_after_download
+                            == Some(crate::file_hash::HashAlgorithm::Sha256),
+                        resolver_patch,
+                        pac_routing,
+                    },
+                    receipt,
+                )
                 .instrument(task_span),
             )
         };
-        if let Some(entry) = self.active_tasks.get_mut(&task_id) {
-            entry.handle = Some(handle);
-            entry.hls_discard = hls_discard;
-        }
+        self.runs.attach(&task_id, spawn_gen, handle, hls_discard);
     }
 
     /// 清理某任务的 resolve 等待态（pause/cancel/delete 感知，即时生效 + 与
@@ -14545,7 +14096,8 @@ impl DownloadManager {
         seeding_message: &str,
         upload_speed_bps: i64,
     ) {
-        if let Ok(Some(t)) = self.db.load_task_by_id(task_id).await {
+        let _order = self.db.lock_event_order().await;
+        if let Ok(Some(t)) = self.db.load_task_snapshot(task_id).await {
             self.sink.emit(EngineEvent::TaskProgress {
                 task_id: task_id.to_string(),
                 status,
@@ -14571,43 +14123,21 @@ impl DownloadManager {
     /// now safely start a new generation. DB status and the active generation
     /// are checked again so stale TaskDone messages cannot overwrite a newer
     /// running task with `paused`.
-    async fn finish_pending_pause(&mut self, task_id: &str, generation: u64) -> bool {
-        let generation_matches = self
-            .pending_pauses
-            .get(task_id)
-            .is_some_and(|pending| pending.generation == generation);
-        if !generation_matches {
-            return false;
-        }
-        let Some(pending) = self.pending_pauses.remove(task_id) else {
+    async fn finish_pending_pause(
+        &mut self,
+        task_id: &str,
+        generation: u64,
+        fact: Option<TaskInfo>,
+    ) -> bool {
+        let Some(pending) = self.runs.retire_pause(task_id, generation) else {
             return false;
         };
         self.task_limiters.remove(task_id);
 
-        if self
-            .active_tasks
-            .get(task_id)
-            .is_some_and(|entry| entry.generation != generation)
-        {
+        let Some(mut task) = fact else {
             return false;
-        }
-
-        let mut task = match self.db.load_task_by_id(task_id).await {
-            Ok(Some(task)) => task,
-            Ok(None) => return false,
-            Err(error) => {
-                crate::logger::report_error(
-                    "download-manager",
-                    "load task after pause flush",
-                    &error,
-                );
-                return false;
-            }
         };
-        if task.status == 4
-            && pending.stop == PendingStop::PauseAfterCancel
-            && !pending.resume_requested
-        {
+        if task.status == 4 && pending.intent.should_park_failure() {
             if let Err(error) = self.db.update_task_status(task_id, 2, "").await {
                 crate::logger::report_error("download-manager", "pause stopped recording", &error);
                 return false;
@@ -14635,7 +14165,7 @@ impl DownloadManager {
                 tracing::debug!("download-manager notification receiver closed");
             }
             self.send_segments_from_db(task_id, task.total_bytes).await;
-            if pending.notify {
+            if pending.intent.notify() {
                 let event = self
                     .webhook_event_from_task(crate::webhook::WebhookEventKind::TaskPaused, &task);
                 self.emit_task_event(event);
@@ -14644,9 +14174,7 @@ impl DownloadManager {
 
         // An explicit retry during cancellation waits for the writer, but may
         // still retry a failed recording. A finalized recording remains complete.
-        pending.resume_requested
-            && (matches!(task.status, 0..=2)
-                || (task.status == 4 && pending.stop != PendingStop::Paused))
+        pending.intent.should_resume(task.status)
     }
 
     /// 用户显式暂停**单个**任务。会发 `task.paused` webhook。
@@ -14671,6 +14199,7 @@ impl DownloadManager {
 
     /// 内部/批量暂停：行为与 [`Self::pause_task`] 完全一致，只是不发 webhook。
     async fn pause_task_silent(&mut self, task_id: &str) {
+        self.edit_jobs.cancel(task_id);
         self.pause_task_inner(task_id, false, true, false).await;
     }
 
@@ -14688,14 +14217,23 @@ impl DownloadManager {
     /// 放弃 [`Self::pause_task_for_reconnect`] 之后的恢复：撤销挂起的恢复请求，任务停在
     /// 暂停态；补做暂停时跳过的 drain 与队列占用重算，Boost 目标按 Boost 守卫结束 Boost。
     async fn abandon_reconnect_resume(&mut self, task_id: &str) {
-        if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            pending.resume_requested = false;
-        }
+        self.runs.withdraw_resume(task_id);
         self.drain_queue().await;
         if self.priority_task_id.as_deref() == Some(task_id) {
             self.clear_priority().await;
         }
         self.sync_queue_occupancy();
+    }
+
+    async fn pause_task_for_edit(&mut self, task_id: &str, owner: &crate::task_jobs::TaskJobGuard) {
+        if !self.edit_jobs.owns(task_id, owner) || owner.token().is_cancelled() {
+            return;
+        }
+        #[cfg(feature = "bt")]
+        if self.bt_moves.is_running(task_id) {
+            return;
+        }
+        self.pause_owned_task(task_id, false, true, false).await;
     }
 
     /// `reconnect`：见 [`Self::pause_task_for_reconnect`]。
@@ -14714,24 +14252,29 @@ impl DownloadManager {
             );
             return;
         }
+        self.pause_owned_task(task_id, notify, drain_freed_slot, reconnect)
+            .await;
+    }
+
+    async fn pause_owned_task(
+        &mut self,
+        task_id: &str,
+        notify: bool,
+        drain_freed_slot: bool,
+        reconnect: bool,
+    ) {
         self.clear_pending_resolve(task_id);
-        self.retry_unschedule(task_id);
+        self.retries.cancel(task_id);
+        #[cfg(feature = "plugins")]
+        self.retry_callbacks.remove(task_id);
         // A repeated pause while the previous generation is still flushing is
         // idempotent. Preserve an explicit notification request, but do not
         // publish the stale DB snapshot as a terminal paused frame.
-        if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            if reconnect {
-                // 内部重建连接随即恢复：挂上恢复请求，队列占用不变。
-                pending.resume_requested = true;
-                return;
-            }
-            // 最后一次用户意图是暂停：撤销 flush 窗口内挂起的恢复请求。
-            let released_slot = std::mem::replace(&mut pending.resume_requested, false);
-            pending.notify |= notify;
-            if pending.stop == PendingStop::Cancelled {
-                pending.stop = PendingStop::PauseAfterCancel;
-            }
-            // 挂起的恢复一直占着槽位（`pending_resume_slots`）；撤销后即让给排队任务，
+        if reconnect && self.runs.request_resume(task_id) {
+            return;
+        }
+        if let Some(released_slot) = self.runs.repeat_pause(task_id, notify) {
+            // 挂起的恢复一直占着槽位（`admission::Occupancy`）；撤销后即让给排队任务，
             // 批删失败回滚时则由批量流程统一 drain。
             if released_slot && drain_freed_slot {
                 self.drain_queue().await;
@@ -14748,6 +14291,7 @@ impl DownloadManager {
                 return;
             }
             self.pending_queue.remove(pos);
+            self.restart_admissions.remove(task_id);
             // 广播更新后的队列位置
             self.broadcast_queue_positions();
             self.emit_progress_from_db(task_id, 2, 0, "", 0).await;
@@ -14760,10 +14304,7 @@ impl DownloadManager {
 
         // 下载器已把库写成完成态、TaskDone 尚在队列中：保留 active 条目，
         // 让 TaskDone 以匹配世代走完成收尾，不得把已完成任务改写成暂停。
-        if self
-            .active_tasks
-            .get(task_id)
-            .is_some_and(|e| e.handle.is_some())
+        if self.runs.has_worker(task_id)
             && self
                 .db
                 .load_task_by_id(task_id)
@@ -14773,30 +14314,10 @@ impl DownloadManager {
             return;
         }
 
-        if let Some(entry) = self.active_tasks.remove(task_id) {
-            let generation = entry.generation;
-            let has_spawned_downloader = entry.handle.is_some();
-            entry.token.cancel();
-
-            // A real downloader must finish flushing before its paused progress
-            // becomes authoritative. Placeholder entries used by off-actor
-            // resolve have no writer and can still report immediately.
-            if let Some(handle) = entry.handle {
-                self.pending_pauses.insert(
-                    task_id.to_string(),
-                    PendingPause {
-                        stop: PendingStop::Paused,
-                        generation,
-                        handle: Some(handle),
-                        hls_discard: entry.hls_discard,
-                        notify,
-                        resume_requested: reconnect,
-                        queue_id: entry.queue_id.clone(),
-                        is_bt: entry.is_bt,
-                    },
-                );
-            }
-
+        if let Some(stopped) = self
+            .runs
+            .stop(task_id, StopIntent::paused(notify, reconnect))
+        {
             // For BT tasks, explicitly pause the torrent in the session so
             // that the handle stays cached for fast resume.  This is a
             // no-op if the download loop already called session.pause on
@@ -14812,14 +14333,19 @@ impl DownloadManager {
                 // 不因句柄已消失而放弃。
             }
 
-            if let Err(error) = self.db.update_task_status(task_id, 2, "").await {
+            if let Err(error) = self
+                .runs
+                .control_db(&self.db, task_id)
+                .update_task_status(task_id, 2, "")
+                .await
+            {
                 crate::logger::report_error("download-manager", "persist task state", &error);
                 // 落库失败不代表 writer 已退出，不能让立即恢复跨过屏障。
                 self.drain_queue().await;
                 self.sync_queue_occupancy();
                 return;
             }
-            if !has_spawned_downloader {
+            if !stopped.flushing {
                 self.emit_progress_from_db(task_id, 2, 0, "", 0).await;
                 if let Ok(Some(t)) = self.db.load_task_by_id(task_id).await {
                     self.send_segments_from_db(task_id, t.total_bytes).await;
@@ -14977,9 +14503,14 @@ impl DownloadManager {
                 return false;
             }
         }
-        self.retry_unschedule(task_id);
+        self.retries.cancel(task_id);
         self.auto_failover_pending.remove(task_id);
-        if let Err(error) = self.db.update_task_status(task_id, 2, "").await {
+        if let Err(error) = self
+            .runs
+            .control_db(&self.db, task_id)
+            .update_task_status(task_id, 2, "")
+            .await
+        {
             crate::logger::report_error("download-manager", "persist task state", &error);
             return false;
         }
@@ -14988,30 +14519,130 @@ impl DownloadManager {
     }
 
     pub async fn resume_task(&mut self, task_id: &str) {
-        if self.edit_jobs.is_running(task_id) {
+        if self.host_stopping()
+            || !self.restart_ready(task_id).await
+            || self.edit_jobs.is_running(task_id)
+            || self.retries.awaiting_decision(task_id)
+            || self.removal_blocks_resume(task_id).await
+        {
             return;
         }
+        let scheduled = self.scheduled_tasks.contains_key(task_id);
         if let Err(error) = self.clear_task_schedule(task_id).await {
             crate::logger::report_error("task-edit", "clear schedule on manual resume", &error);
             return;
         }
-        // 用户手动恢复开启新一轮重试预算。若备用链路已排程但尚未回流，
-        // 保留其目标与单次守卫；否则允许新的手动周期再换路一次。
-        self.auto_retry_counts.remove(task_id);
-        #[cfg(feature = "plugins")]
-        self.intercept_retry_counts.remove(task_id);
-        if !self.auto_failover_pending.contains_key(task_id) {
-            self.auto_failover_attempts.remove(task_id);
+        if scheduled && let Some(expected) = self.restart_admissions.get_mut(task_id) {
+            let Some(next) = expected.request.checked_add(1) else {
+                return;
+            };
+            expected.request = next;
         }
-        self.resume_task_inner(task_id).await;
+        self.resume_with_intent(task_id, true).await;
+    }
+
+    async fn accept_resume(&mut self, id: &str, status: i32, manual: bool) -> bool {
+        if self.host_stopping() {
+            return false;
+        }
+        if manual && matches!(status, 2 | 4) {
+            let expected = match self.db.retry_budget(id).await {
+                Ok(value) => value,
+                Err(error) => {
+                    crate::logger::report_error(
+                        "download-manager",
+                        "read manual retry candidate",
+                        &error,
+                    );
+                    return false;
+                }
+            };
+            if self.host_stopping() {
+                return false;
+            }
+            if let Err(error) = self.db.charge_retry(id, &expected, Charge::Manual).await {
+                crate::logger::report_error("download-manager", "accept manual retry", &error);
+                return false;
+            }
+            self.restart_admissions.remove(id);
+            self.retries.reset_counts(id);
+            self.auto_failover_pending.remove(id);
+            self.auto_failover_attempts.remove(id);
+        } else if !manual {
+            let Some(budget) = self.retry_snapshot(id).await else {
+                return false;
+            };
+            if budget.blocked || self.retries.is_blocked(id) {
+                return false;
+            }
+            if budget.routes != 0 {
+                let paths = self
+                    .auto_failover_attempts
+                    .entry(id.to_owned())
+                    .or_default();
+                paths.merge(budget.routes);
+            }
+        }
+        self.retries.cancel(id);
+        #[cfg(feature = "plugins")]
+        self.retry_callbacks.remove(id);
+        true
     }
 
     /// 自动重试路径专用：恢复任务但**不**重置自动重试计数。
-    /// 与 resume_task 的区别仅在于跳过 auto_retry_counts.remove，
+    /// 与 resume_task 的区别仅在于跳过 重置重试额度，
     /// 使累积计数得以持久到下次失败，从而正确触发重试上限与递增退避。
-    pub async fn resume_task_auto(&mut self, task_id: &str) {
-        if self.is_task_in_error(task_id).await {
-            let attempt = self.auto_retry_counts.get(task_id).copied();
+    pub async fn resume_task_auto(&mut self, ticket: Arc<str>) {
+        let task_id = ticket.as_ref();
+        if self.host_stopping() || !self.retries.owns(&ticket) {
+            return;
+        }
+        if self.db.pending_restart(task_id).is_some() {
+            if !self
+                .restart_wakes
+                .get_key_value(task_id)
+                .is_some_and(|(old, _)| Arc::ptr_eq(old, &ticket))
+            {
+                self.restart_wakes.remove(task_id);
+                self.restart_wakes.insert(
+                    ticket.clone(),
+                    (
+                        0,
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                    ),
+                );
+            }
+            if !self.restart_ready(task_id).await || !self.retries.owns(&ticket) {
+                return;
+            }
+        }
+        if self.removal_blocks_resume(task_id).await {
+            return;
+        }
+        let Some(current) = self.retry_snapshot(task_id).await else {
+            return;
+        };
+        if self.host_stopping() {
+            return;
+        }
+        self.restart_wakes.remove(task_id);
+        if !self
+            .retries
+            .take_approved(&ticket, &current, self.max_auto_retries)
+        {
+            if !self.retries.owns(&ticket) {
+                self.auto_failover_pending.remove(task_id);
+                self.sync_queue_occupancy();
+            }
+            return;
+        }
+        if !self.is_task_in_error(task_id).await {
+            self.auto_failover_pending.remove(task_id);
+            self.sync_queue_occupancy();
+            return;
+        }
+        {
+            let attempt = self.retries.auto_attempt(task_id);
             let message = match attempt {
                 Some(attempt) => format!("自动重试下载（第 {attempt} 次）"),
                 None => "备用链路重试下载".to_owned(),
@@ -15030,18 +14661,12 @@ impl DownloadManager {
             }
         }
         self.resume_task_inner(task_id).await;
+        self.sync_queue_occupancy();
     }
 
     /// Generation the daemon must see finish before committing a redownload.
     pub fn redownload_worker_generation(&self, task_id: &str) -> Option<u64> {
-        self.active_tasks
-            .get(task_id)
-            .map(|entry| entry.generation)
-            .or_else(|| {
-                self.pending_pauses
-                    .get(task_id)
-                    .map(|entry| entry.generation)
-            })
+        self.runs.writer_generation(task_id)
     }
 
     /// Restart a completed non-BT task with missing output, using its stored request.
@@ -15067,6 +14692,16 @@ impl DownloadManager {
     ) -> Result<bool, downloader::DownloadError> {
         let unavailable =
             || downloader::DownloadError::Other("Task cannot be redownloaded now".into());
+        if self.retries.awaiting_decision(task_id) {
+            return Err(unavailable());
+        }
+        if self.db.pending_restart(task_id).is_some() {
+            if !self.settle_restart(task_id).await? {
+                return Err(unavailable());
+            }
+            self.resume_task(task_id).await;
+            return Ok(true);
+        }
         let task = self
             .db
             .load_task_by_id(task_id)
@@ -15077,6 +14712,8 @@ impl DownloadManager {
         }
         if self.redownload_worker_generation(task_id).is_some()
             || self.edit_jobs.is_running(task_id)
+            || self.db.removal_pending(task_id).await?
+            || crate::task_edit::storage::pending(&self.db, task_id).await?
         {
             return Err(unavailable());
         }
@@ -15102,20 +14739,55 @@ impl DownloadManager {
             && !preserve_shared_file
             && (task.status != 3 || !task.file_missing || is_bt_url(&task.url))
         {
-            // A replacement create cannot replay the captured request body.
+            // Legacy clients issue a second, independent GET. Never authorize
+            // deletion when that request cannot represent the old transfer.
             if !task.request_method.is_empty() {
                 return Err(downloader::DownloadError::BrowserRequestRequired);
             }
+            // The split API does not say whether the caller will reuse the
+            // current URL or the original one. Both must admit a fresh task.
+            for candidate in std::iter::once(&task.url).chain(
+                (!task.origin_url.is_empty() && task.origin_url != task.url)
+                    .then_some(&task.origin_url),
+            ) {
+                let decoded;
+                let url = if crate::thunder::is_thunder_url(candidate) {
+                    decoded =
+                        crate::thunder::decode_thunder_url(candidate).map_err(|_| unavailable())?;
+                    decoded.as_str()
+                } else {
+                    candidate.as_str()
+                };
+                if url.trim().is_empty()
+                    || is_browser_only_scheme(url)
+                    || is_torrent_file_url(url)
+                    || self.rejects_new_bt_task(url, &[])
+                    || rejects_unsupported_protocol(url)
+                {
+                    return Err(unavailable());
+                }
+            }
+            if crate::category_route::validate_directory(&task.save_dir).is_err()
+                || (!task.queue_id.is_empty() && !self.queues.contains_key(&task.queue_id))
+                || !task.properties.credential_ref.is_empty()
+                || !task.properties.auth_ref.is_empty()
+                || !task.properties.user_agent.is_empty()
+                || !self.db.split_recreation_supported(task_id).await?
+            {
+                return Err(unavailable());
+            }
+            self.db
+                .hold_task_destination(task_id, &task.save_dir)
+                .await?;
             return Ok(false);
         }
         if pending {
             if self.file_unlink_in_progress(task_id) {
                 return Err(unavailable());
             }
-            let removed = probe_pending_file_clear(&task.save_dir, &task.file_name)
-                .await
+            let removed = cleanup_permit::observe(&self.db, task_id)
+                .await?
                 .ok_or_else(unavailable)?;
-            self.db.finish_task_file_clear(task_id, removed).await?;
             if !removed {
                 // A present output is not eligible for missing-file restart or recreation.
                 return Err(unavailable());
@@ -15136,6 +14808,7 @@ impl DownloadManager {
         }
 
         // Do not unlink anything here: the cleared name may now belong to another task.
+        let publication = self.db.own_publication().await;
         if !self
             .db
             .reset_missing_task_for_restart(task_id, preserve_shared_file)
@@ -15143,22 +14816,99 @@ impl DownloadManager {
         {
             return Err(unavailable());
         }
-        self.file_hash_jobs.cancel(task_id);
-        if let Err(error) = self.db.reset_task_speed_history(task_id).await {
-            crate::logger::report_error("download-manager", "reset speed history", &error);
+        drop(publication);
+        if !self.settle_restart(task_id).await? {
+            return Err(unavailable());
         }
-        self.resume_restarted_task(task_id, 0).await;
+        self.resume_task(task_id).await;
         Ok(true)
     }
 
+    // No await between relinquishing the original decision, retiring the old
+    // ticket and handing the baseline to the progress FIFO.
+    async fn settle_restart(&mut self, id: &str) -> Result<bool, DbError> {
+        let op = self
+            .db
+            .pending_restart(id)
+            .ok_or(sqlx::Error::RowNotFound)?;
+        if !self.db.resolve_missing_restart(&op).await? {
+            if !self.db.release_restart(&op) {
+                return Err(sqlx::Error::RowNotFound.into());
+            }
+            if let Some(entry) = self.restart_wakes.get_mut(id) {
+                *entry = (0, tokio::time::Instant::now());
+            }
+            return Ok(false);
+        }
+        let permit = self
+            .progress_tx
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| DbError::InvalidConfig("restart progress receiver closed".into()))?;
+        let _order = self.db.lock_event_order().await;
+        if !self.db.restart_current(id, &op.next).await? {
+            self.db.release_restart(&op);
+            return Ok(false);
+        }
+        let tasks = self.db.load_tasks_snapshot().await?;
+        if !self.db.release_restart(&op) {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        self.restart_admissions
+            .insert(id.to_owned(), op.next.clone());
+        self.restart_wakes.remove(id);
+        self.file_hash_jobs.cancel(id);
+        self.retries.reset_counts(id);
+        self.auto_failover_attempts.remove(id);
+        self.auto_failover_pending.remove(id);
+        self.retries.cancel(id);
+        permit.send(ProgressUpdate {
+            task_id: id.to_owned(),
+            download_baseline: Some(0),
+            status: 0,
+            ..Default::default()
+        });
+        self.sink.emit(EngineEvent::TasksSnapshot(tasks));
+        Ok(true)
+    }
+
+    async fn restart_ready(&mut self, id: &str) -> bool {
+        if self.db.pending_restart(id).is_some()
+            && let Err(error) = self.settle_restart(id).await
+        {
+            crate::logger::report_error("download-manager", "resolve missing restart", &error);
+            return false;
+        }
+        true
+    }
+
+    async fn check_restart_admission(&mut self, id: &str) -> Result<bool, DbError> {
+        if self.db.pending_restart(id).is_some() && !self.settle_restart(id).await? {
+            return Ok(false);
+        }
+        if let Some(expected) = self.restart_admissions.get(id) {
+            return self.db.restart_current(id, expected).await;
+        }
+        Ok(true)
+    }
+
+    async fn restart_admissible(&self, id: &str) -> bool {
+        let Some(expected) = self.restart_admissions.get(id) else {
+            return true;
+        };
+        match self.db.restart_current(id, expected).await {
+            Ok(current) => current,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "check restart admission", &error);
+                false
+            }
+        }
+    }
+
     async fn resume_restarted_task(&mut self, task_id: &str, baseline: i64) {
-        // 内存态复位：重试配额/failover 标记/退避占用全部作废。
-        self.auto_retry_counts.remove(task_id);
-        #[cfg(feature = "plugins")]
-        self.intercept_retry_counts.remove(task_id);
         self.auto_failover_pending.remove(task_id);
-        self.auto_failover_attempts.remove(task_id);
-        self.retry_unschedule(task_id);
+        self.retries.cancel(task_id);
 
         // Route the explicit reset through the same FIFO as transfer progress.
         // A plain snapshot cannot distinguish this from an old DB checkpoint.
@@ -15184,65 +14934,38 @@ impl DownloadManager {
             "[manager] restart_missing_task_file {}: reset done, resuming",
             task_id
         );
-        self.resume_task(task_id).await;
+        self.resume_task_inner(task_id).await;
         self.send_tasks_snapshot().await;
     }
 
-    fn output_name_reserved(&self, save_dir: &str, name: &str) -> bool {
-        lock_reserved(&self.reserved_temp_paths).contains(&download_temp_path(save_dir, name))
+    async fn output_name_reserved(&self, save_dir: &str, name: &str) -> bool {
+        self.reserved_temp_paths
+            .contains(&download_temp_path(save_dir, name))
+            .await
     }
 
     /// Only the stopped task's own identity handoff can bypass a live reservation.
-    fn partial_name_available_for_cleanup(
+    async fn partial_name_available_for_cleanup(
         &self,
         task: &crate::db::DeletionTask,
         claim: Option<&ChecksumClaim>,
     ) -> bool {
         let path = download_temp_path(&task.save_dir, &task.file_name);
-        if !lock_reserved(&self.reserved_temp_paths).contains(&path) {
-            return true;
-        }
-        claim.is_some_and(|claim| {
-            matches!(
-                &*claim.lock().unwrap_or_else(|error| error.into_inner()),
+        let ticket = claim.and_then(|claim| {
+            match &*claim.lock().unwrap_or_else(|error| error.into_inner()) {
                 ChecksumPartial::Reserved { reservation, .. }
-                    | ChecksumPartial::PendingIdentity { reservation, .. }
-                    if reservation.path == path
-            )
-        })
-    }
-
-    async fn audio_cleanup_paths(
-        &self,
-        task: &crate::db::DeletionTask,
-        exclude: &[String],
-        delete_outputs: bool,
-    ) -> [Option<PathBuf>; 2] {
-        let output_name = if delete_outputs {
-            task.audio_output_name.as_str()
-        } else {
-            ""
-        };
-        let mut paths = [None, None];
-        for (slot, name) in paths
-            .iter_mut()
-            .zip([task.audio_partial_name.as_str(), output_name])
-        {
-            if !is_safe_file_name(name)
-                || (!delete_outputs && !name.ends_with(downloader::TEMP_EXT))
-            {
-                continue;
+                | ChecksumPartial::PendingIdentity { reservation, .. }
+                    if reservation.path() == path =>
+                {
+                    Some(reservation.ticket())
+                }
+                _ => None,
             }
-            let base = cleanup_base_name(name);
-            if !self.output_name_reserved(&task.save_dir, base)
-                && !file_name_claimed_by_others(&self.db, &task.save_dir, base, exclude).await
-                && (base == name
-                    || !file_name_claimed_by_others(&self.db, &task.save_dir, name, exclude).await)
-            {
-                *slot = Some(Path::new(&task.save_dir).join(name));
-            }
-        }
-        paths
+        });
+        !self
+            .reserved_temp_paths
+            .conflicts_except(&path, ticket.as_ref())
+            .await
     }
 
     /// Remove the outputs of a completed non-BT task without resetting its history.
@@ -15250,158 +14973,41 @@ impl DownloadManager {
         &mut self,
         task_id: &str,
     ) -> Result<(), downloader::DownloadError> {
-        let unavailable =
-            || downloader::DownloadError::Other("Task output is not eligible for cleanup".into());
-        // A relocation can publish its destination before the stored path is updated.
-        if self.edit_jobs.is_running(task_id) {
-            return Err(unavailable());
-        }
-        let task = self
-            .db
-            .load_task_by_id(task_id)
-            .await?
-            .ok_or_else(unavailable)?;
-        if task.status != 3 || is_bt_url(&task.url) || !is_safe_file_name(&task.file_name) {
-            return Err(unavailable());
-        }
-        // An interrupted clear is resolved by observing the path only; it must never unlink
-        // again, because the name may have been taken by another task in the meantime.
-        if task.file_clear_state == FileClearState::Pending {
-            if self.file_unlink_in_progress(task_id) {
-                return Err(unavailable());
-            }
-            match probe_pending_file_clear(&task.save_dir, &task.file_name).await {
-                Some(true) => {
-                    self.db.finish_task_file_clear(task_id, true).await?;
-                    self.emit_task_file_cleared(task_id);
-                    return Ok(());
-                }
-                // The output survived: fall through to a fresh, claim-checked clear.
-                Some(false) => self.db.finish_task_file_clear(task_id, false).await?,
-                None => return Err(unavailable()),
-            }
-        } else if task.file_missing {
-            return Err(unavailable());
-        }
-
-        let ids = [task.task_id];
-        let BatchDeletePlan { mut files, .. } = self
-            .plan_batch_deletion(&ids, BatchDeleteMode::Files)
-            .await?;
-        let mut files = files.remove(task_id).ok_or_else(unavailable)?;
-        let publication = self.db.try_lock_reuse_publication().ok_or_else(|| {
-            downloader::DownloadError::Other(
-                "File operations are busy; retry clearing the file after they finish".into(),
-            )
-        })?;
-        protect_reused_outputs(&self.db, &mut files, &ids).await;
-        if !files.owns_final {
-            return Err(unavailable());
-        }
-        if files.overlaps_move(&self.db, task_id, false).await {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "a BT storage move is using the output",
-            )
-            .into());
-        }
-        let path = PathBuf::from(&files.save_dir).join(&files.file_name);
-        // A protocol or matching stem is not proof of ownership. The downloaders
-        // register actual fallback outputs in the same artifact list as plugin outputs.
-        self.file_hash_jobs.cancel(task_id);
-        files.artifacts.retain(|artifact| artifact != &path);
-
-        // Commit the intent first, then unlink the primary output: if it fails nothing else
-        // has been touched yet. Probe only after the unlink worker has stopped.
-        if !self.db.begin_task_file_clear(task_id).await? {
-            return Err(unavailable());
-        }
-        let unlink = spawn_file_clear_worker(publication, move || std::fs::remove_file(path));
-        let (publication, unlinked) = self
-            .await_primary_file_unlink(task_id, unlink, DELETE_FILE_CLEANUP_TIMEOUT)
-            .await?;
-        let (removed, unlink_error) = match unlinked {
-            Ok(()) => (Some(true), None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-                probe_pending_file_clear(&files.save_dir, &files.file_name).await,
-                None,
-            ),
-            Err(error) => (
-                probe_pending_file_clear(&files.save_dir, &files.file_name).await,
-                Some(downloader::DownloadError::from(error)),
-            ),
-        };
-        match (removed, unlink_error) {
-            (Some(true), _) => self.db.finish_task_file_clear(task_id, true).await?,
-            (Some(false), error) => {
-                self.db.finish_task_file_clear(task_id, false).await?;
-                return Err(error.unwrap_or_else(unavailable));
-            }
-            // Unreachable parent or probe timeout: keep Pending for the next observation.
-            (None, error) => return Err(error.unwrap_or_else(unavailable)),
-        }
-
-        let [_, audio] = files.audio_paths;
-        if !files.artifacts.is_empty() || audio.is_some() {
-            let deadline = tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT;
-            let mut cleanup = spawn_file_clear_worker(publication, move || {
-                for artifact in files.artifacts.into_iter().chain(audio) {
-                    if tokio::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    if let Err(error) = std::fs::remove_file(artifact)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        crate::logger::report_warning(
-                            "download-manager",
-                            "clear derived output",
-                            &error,
-                        );
-                    }
-                }
-            });
-            match tokio::time::timeout_at(deadline, &mut cleanup).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    crate::logger::report_warning(
-                        "download-manager",
-                        "clear derived outputs",
-                        &error,
-                    );
-                }
-                Err(elapsed) => {
-                    cleanup.abort();
-                    crate::logger::report_warning(
-                        "download-manager",
-                        "clear derived outputs",
-                        &elapsed,
-                    );
-                }
-            }
-        }
+        let deadline = tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT;
+        tokio::time::timeout_at(deadline, self.clear_outputs(task_id, deadline))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
         self.emit_task_file_cleared(task_id);
         Ok(())
     }
 
-    async fn await_primary_file_unlink(
+    async fn await_file_unlink(
         &mut self,
         task_id: &str,
-        mut unlink: JoinHandle<(OwnedMutexGuard<()>, std::io::Result<()>)>,
-        timeout: std::time::Duration,
-    ) -> Result<(OwnedMutexGuard<()>, std::io::Result<()>), downloader::DownloadError> {
-        match tokio::time::timeout(timeout, &mut unlink).await {
+        mut unlink: JoinHandle<std::io::Result<()>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::io::Result<()>, downloader::DownloadError> {
+        match tokio::time::timeout_at(deadline, &mut unlink).await {
             Ok(result) => result.map_err(|error| {
                 downloader::DownloadError::Other(format!("output unlink worker failed: {error}"))
             }),
             Err(elapsed) => {
-                // Abort prevents queued work from starting. Reap running work without
-                // stalling the actor or leaving its returned guard in the task's result.
+                // The blocking worker owns the gate until it actually exits.
                 unlink.abort();
                 self.pending_file_unlinks
                     .retain(|_, unlink| !unlink.is_finished());
                 self.pending_file_unlinks.insert(
                     task_id.to_owned(),
-                    tokio::spawn(async move { drop(unlink.await) }),
+                    tokio::spawn(async move {
+                        match unlink.await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => tracing::warn!(%error, "late clear failed"),
+                            Err(error) if error.is_cancelled() => {
+                                tracing::debug!("queued clear cancelled")
+                            }
+                            Err(error) => tracing::warn!(%error, "clear worker failed"),
+                        }
+                    }),
                 );
                 Err(downloader::DownloadError::Other(format!(
                     "removing output of task {task_id}: {elapsed}"
@@ -15429,7 +15035,28 @@ impl DownloadManager {
         )]));
     }
 
+    async fn removal_blocks_resume(&self, task_id: &str) -> bool {
+        match self.db.removal_pending(task_id).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "check unfinished removal", &error);
+                true
+            }
+        }
+    }
+
     async fn resume_task_inner(&mut self, task_id: &str) {
+        self.resume_with_intent(task_id, false).await;
+    }
+
+    async fn resume_with_intent(&mut self, task_id: &str, manual: bool) {
+        if self.host_stopping()
+            || !self.restart_ready(task_id).await
+            || self.retries.awaiting_decision(task_id)
+            || self.removal_blocks_resume(task_id).await
+        {
+            return;
+        }
         if self.bt_move_running(task_id) {
             log_info!(
                 "[manager] resume {} ignored: its data is being moved",
@@ -15438,13 +15065,9 @@ impl DownloadManager {
             return;
         }
         // A failed rollback can outlive the move job. Recovery must settle the paths first.
-        match self
-            .db
-            .get_config(&crate::task_edit::storage::MovePlan::journal_key(task_id))
-            .await
-        {
-            Ok(None) => {}
-            Ok(Some(_)) => {
+        match crate::task_edit::storage::pending(&self.db, task_id).await {
+            Ok(false) => {}
+            Ok(true) => {
                 log_info!("[manager] resume {task_id} blocked by unfinished storage move");
                 return;
             }
@@ -15453,29 +15076,12 @@ impl DownloadManager {
                 return;
             }
         }
-        // 排程中的自动重试已落地（或被手动恢复抢先），解除队列占用标记。
-        self.retry_unschedule(task_id);
-        if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            pending.resume_requested = true;
+        if self.runs.request_resume(task_id) {
             return;
         }
 
-        if self.active_tasks.contains_key(task_id) {
-            // A task can be in active_tokens but already failed in the DB:
-            // this happens when the download task has finished (status=4
-            // written to DB) but the done_tx hasn't been consumed by the
-            // actor loop yet.  If we silently return here, the user's retry
-            // request is dropped and the task stays stuck in error state.
-            //
-            // Detect this race: if DB status is error (4), force-remove the
-            // stale entry so the resume proceeds. The stale done_tx will be
-            // harmlessly ignored because the new spawn increments the
-            // generation counter, making the old generation mismatch in
-            // on_task_done.
-            // 完成态（3）同样是终态残留，但完成收尾（插件后处理 / webhook）还在
-            // done 通道里，且完成任务不可再恢复（见 `resume_completed`）：保留条目、忽略。
-            // resolve 占位期间 DB 仍是 error(4)/paused：不是终态残留，重复恢复直接忽略，
-            // 否则会移除占位并再起一个并发 resolve。
+        if self.runs.active(task_id) {
+            // A failed DB row can precede the worker's final receipt.
             if self.has_pending_resolve(task_id) {
                 return;
             }
@@ -15493,12 +15099,9 @@ impl DownloadManager {
             if !is_failed {
                 return; // still active, or completion pending — do not interrupt
             }
-            log_info!(
-                "[manager] resume_task {}: stale active_tasks entry (failed in DB) — force-removing",
-                task_id
-            );
-            self.active_tasks.remove(task_id);
-            // Do NOT drain_queue here — we are about to occupy the freed slot.
+            if self.runs.defer_failed_retry(task_id) {
+                return;
+            }
         }
 
         // Also check if already in the pending queue.
@@ -15516,7 +15119,9 @@ impl DownloadManager {
         };
 
         if let Some(task) = &task_row
-            && self.resume_completed(task_id, task).await
+            && (task.status == 0 && !self.restart_admissible(task_id).await
+                || self.resume_completed(task_id, task).await
+                || !self.accept_resume(task_id, task.status, manual).await)
         {
             return;
         }
@@ -15530,16 +15135,16 @@ impl DownloadManager {
             .map(|t| t.queue_id.clone())
             .unwrap_or_default();
 
-        if is_bt || (self.has_capacity() && self.has_queue_capacity(&queue_id)) {
-            self.do_resume_task(task_id).await;
+        if let Some(receipt) = self.admit_transfer(is_bt, &queue_id) {
+            self.do_resume_task(task_id, receipt).await;
             // If do_resume_task failed early (e.g. BT session init), drain
             // the queue so pending tasks can proceed.
             self.drain_queue().await;
-        } else {
+        } else if !self.host_stopping() {
             log_info!(
                 "[manager] queuing resume for task {} (active={}, max={}, queue={})",
                 task_id,
-                self.active_tasks.len(),
+                self.runs.active_count(),
                 self.max_concurrent,
                 queue_id
             );
@@ -15604,8 +15209,118 @@ impl DownloadManager {
         });
     }
 
+    async fn transfer_permit(
+        &mut self,
+        task_id: &str,
+        receipt: mpsc::OwnedPermit<TaskDone>,
+    ) -> Option<mpsc::OwnedPermit<TaskDone>> {
+        let reason = match self.db.has_finalize_receipt(task_id).await {
+            Ok(false) => return Some(receipt),
+            Ok(true) => match self.recover_finalized_transfer(task_id, receipt).await {
+                Ok(true) => return None,
+                Ok(false) => "插件后处理已开始，无法确认交付结果，已停止重复下载".to_owned(),
+                Err(error) => format!("recover finalize: {error:#}"),
+            },
+            Err(error) => format!("load finalize receipt: {error:#}"),
+        };
+        persist_task_failure(task_id, reason, &self.db, &self.progress_tx).await;
+        None
+    }
+
+    async fn recover_finalized_transfer(
+        &mut self,
+        task_id: &str,
+        receipt: mpsc::OwnedPermit<TaskDone>,
+    ) -> Result<bool, DbError> {
+        let task = self
+            .db
+            .load_task_by_id(task_id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let installation = self.db.local_installation(task_id).await?;
+        let Some((generation, cancel)) = self.runs.begin(task_id, &task.queue_id, false, None)
+        else {
+            return Ok(true);
+        };
+        if let Some(raw) = installation {
+            let source = crate::category_route::source_address(&task.origin_url, &task.url);
+            let interceptor = self.task_interceptor(task_id, source, &task.url).await;
+            let hooks = crate::intercept::drive::LocalHooks::capture(interceptor.as_ref());
+            let db = match self
+                .runs
+                .claim_scoped_writer(&self.db, task_id, generation, Some((&raw, &hooks)))
+                .await
+            {
+                Ok(writer) => writer,
+                Err(error) => {
+                    self.runs.retire_active(task_id, generation);
+                    return Err(error);
+                }
+            };
+            let sink = self.sink.clone();
+            let progress = self.progress_tx.clone();
+            if self.host_stopping() {
+                self.runs
+                    .abort_dispatch(task_id, generation, &self.done_tx)
+                    .await;
+                return Ok(true);
+            }
+            let handle = tokio::spawn(async move {
+                let id = &task.task_id;
+                let route = crate::category_route::LocalRoute {
+                    db: &db,
+                    task_id: id,
+                    cancel_token: &cancel,
+                    interceptor: interceptor.as_ref(),
+                    sink: &sink,
+                    overwrite: &crate::file_exists::OverwritePolicy::Never,
+                };
+                match std::panic::AssertUnwindSafe(finish_installed(&task, &route))
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        persist_task_failure(id, error.to_string(), &db, &progress).await
+                    }
+                    Err(panic) => {
+                        handle_task_panic(id, panic_message(&panic), &db, &progress).await
+                    }
+                }
+                receipt.send(TaskDone::finished(task.task_id, generation));
+            });
+            self.runs.attach(task_id, generation, handle, None);
+            return Ok(true);
+        }
+        let result = {
+            let _publication = content_reuse::ReusePublication::lock(&self.db).await;
+            self.db.recover_delivery(task_id).await
+        };
+        if matches!(result, Ok(true)) {
+            let done = TaskDone::finished(task_id.to_owned(), generation);
+            Box::pin(self.on_task_done(&done)).await;
+        } else {
+            self.runs.retire_active(task_id, generation);
+        }
+        result
+    }
+
     /// Internal: actually spawn the resume (no concurrency check).
-    async fn do_resume_task(&mut self, task_id: &str) {
+    async fn do_resume_task(&mut self, task_id: &str, receipt: mpsc::OwnedPermit<TaskDone>) {
+        match self.check_restart_admission(task_id).await {
+            Ok(true) => self.start_checked_resume(task_id, receipt).await,
+            Ok(false) => {}
+            Err(error) => {
+                crate::logger::report_error("download-manager", "check immediate restart", &error)
+            }
+        }
+    }
+
+    async fn start_checked_resume(&mut self, task_id: &str, receipt: mpsc::OwnedPermit<TaskDone>) {
+        self.restart_admissions.remove(task_id);
+        let Some(receipt) = self.transfer_permit(task_id, receipt).await else {
+            return;
+        };
         if self.browser_hosted_tasks.contains_key(task_id) {
             log_info!(
                 "[manager] do_resume_task {}: task is actively hosted by browser",
@@ -15615,6 +15330,13 @@ impl DownloadManager {
         }
         #[cfg(feature = "plugins")]
         self.pending_failure_diagnostics.remove(task_id);
+        let sealed_recording = match hls_downloader::local_recording(&self.db, task_id).await {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                persist_task_failure(task_id, error.to_string(), &self.db, &self.progress_tx).await;
+                return;
+            }
+        };
         // 插件惰性解析守卫（体首，协议判定前）：命中 resolver 且非再入 → off-actor
         // resolve 后经 resume_applied 再入；对称占位防 resumeAll 并发双 resolve。
         // `resume_applied` 条目无条件在此取走：resolve 窗口内插件被卸载会清空 DB 绑定，
@@ -15622,9 +15344,24 @@ impl DownloadManager {
         #[cfg(feature = "plugins")]
         let mut resolver_identity = String::new();
         #[cfg(feature = "plugins")]
-        let plugin_applied: Option<crate::plugin::ResolveResult> = {
-            let mut resolver = self.db.get_task_resolver(task_id).await.unwrap_or_default();
-            let reentered = self.resume_applied.remove(task_id);
+        let plugin_applied: Option<crate::plugin::ResolveResult> = if sealed_recording {
+            self.clear_pending_resolve(task_id);
+            None
+        } else {
+            let (resolver, reentered) = match self.take_resolved_attempt(task_id).await {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.resolved_egress.remove(task_id);
+                    persist_task_failure(
+                        task_id,
+                        format!("load resolver: {error:#}"),
+                        &self.db,
+                        &self.progress_tx,
+                    )
+                    .await;
+                    return;
+                }
+            };
             if resolver.is_empty() {
                 // 二段解析任务（任务组成员）的链接是分享页，绝不能按原始链接下载：绑定为空
                 // （旧版 fail-closed 建档 / 卸载清绑定 / 忽略插件重试）时按创建规则重新绑定，
@@ -15652,49 +15389,53 @@ impl DownloadManager {
                 self.resolved_egress.remove(task_id);
                 None
             } else if let Some(res) = reentered {
-                resolver_identity = std::mem::take(&mut resolver);
-                Some(res) // 再入
+                resolver_identity = resolver;
+                res.result.filter(|result| !result.url.is_empty())
             } else {
                 self.begin_resolve_resume(task_id, resolver).await;
                 return;
             }
         };
         #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
-        let (mut task, source_change) = match self.db.load_task_for_resume(task_id).await {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                log_info!("[manager] do_resume_task: task {} not found in DB", task_id);
-                return;
-            }
-            Err(e) => {
-                log_info!(
-                    "[manager] do_resume_task: DB error for task {}: {}",
-                    task_id,
-                    e
-                );
-                if self
-                    .progress_tx
-                    .send(ProgressUpdate {
-                        task_id: task_id.to_string(),
-                        downloaded_bytes: 0,
-                        total_bytes: 0,
-                        status: 4,
-                        error_message: format!("database error: {e}"),
-                        file_name: String::new(),
-                        segment_details: None,
-                        ..Default::default()
-                    })
-                    .await
-                    .is_err()
-                {
-                    // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                    tracing::debug!("download-manager notification receiver closed");
+        let (mut task, source_change, range_verified, initial_http_hint) =
+            match self.db.load_task_for_resume(task_id).await {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    log_info!("[manager] do_resume_task: task {} not found in DB", task_id);
+                    return;
                 }
-                return;
-            }
-        };
-        #[cfg(feature = "bt")]
+                Err(e) => {
+                    log_info!(
+                        "[manager] do_resume_task: DB error for task {}: {}",
+                        task_id,
+                        e
+                    );
+                    if self
+                        .progress_tx
+                        .send(ProgressUpdate {
+                            task_id: task_id.to_string(),
+                            downloaded_bytes: 0,
+                            total_bytes: 0,
+                            status: 4,
+                            error_message: format!("database error: {e}"),
+                            file_name: String::new(),
+                            segment_details: None,
+                            ..Default::default()
+                        })
+                        .await
+                        .is_err()
+                    {
+                        // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
+                        tracing::debug!("download-manager notification receiver closed");
+                    }
+                    return;
+                }
+            };
         if is_bt_url(&task.url) && self.bt_move_pending(task_id).await {
+            return;
+        }
+        if let Err(error) = crate::category_route::validate_directory(&task.save_dir) {
+            persist_task_failure(task_id, error, &self.db, &self.progress_tx).await;
             return;
         }
         if !task.checksum.is_empty() {
@@ -15740,9 +15481,7 @@ impl DownloadManager {
             plugin_total_bytes,
             plugin_range_supported,
         ) = if let Some(res) = plugin_applied {
-            if !res.url.is_empty() {
-                task.url = res.url;
-            }
+            task.url = res.url;
             // A from-zero restart already has a local name, which may have been edited
             // while queued. Resolve a fresh source, not a new name for that record.
             if task.file_clear_state != FileClearState::RestartPending
@@ -15830,11 +15569,16 @@ impl DownloadManager {
                     }
                 }
                 Ok(_) => {}
-                Err(error) => crate::logger::report_error(
-                    "download-manager",
-                    "load task request method",
-                    &error,
-                ),
+                Err(error) => {
+                    persist_task_failure(
+                        task_id,
+                        format!("load task request method: {error:#}"),
+                        &self.db,
+                        &self.progress_tx,
+                    )
+                    .await;
+                    return;
+                }
             }
         }
 
@@ -15873,10 +15617,6 @@ impl DownloadManager {
             seg_count
         };
 
-        self.generation += 1;
-        let spawn_gen = self.generation;
-        let cancel_token = CancellationToken::new();
-
         // 轨对任务：从 DB 读回音频轨 URL，重建轨对下载（与 .mpd 后缀正交）。
         let audio_url = if html_only {
             None
@@ -15907,11 +15647,11 @@ impl DownloadManager {
         }
         let use_ed2k = !html_only && is_ed2k_url(&task.url);
         use crate::file_exists::ExistsDecision;
-        let decision = if use_bt || html_only {
-            ExistsDecision::None
+        let decision_record = if use_bt || html_only {
+            String::new()
         } else {
-            match self.db.get_exists_decision(task_id).await {
-                Ok(value) => ExistsDecision::from_db(&value),
+            match self.db.exists_record(task_id).await {
+                Ok(value) => value,
                 Err(error) => {
                     persist_task_failure(
                         task_id,
@@ -15924,6 +15664,7 @@ impl DownloadManager {
                 }
             }
         };
+        let decision = ExistsDecision::from_db(&decision_record);
         let fresh = if use_bt || self.checksum_preludes.contains_key(task_id) {
             false
         } else if html_only {
@@ -15944,20 +15685,25 @@ impl DownloadManager {
             }
         };
 
-        // Insert placeholder entry (handle filled in after tokio::spawn).
-        self.active_tasks.insert(
-            task_id.to_string(),
-            ActiveTaskEntry {
-                hls_discard: None,
-                token: cancel_token.clone(),
-                generation: spawn_gen,
-                handle: None,
-                is_bt: use_bt,
-                queue_id: task.queue_id.clone(),
-                site_user_agent_rules: None,
-                active_identity: None,
-            },
-        );
+        let Some((spawn_gen, cancel_token)) =
+            self.runs.begin(task_id, &task.queue_id, use_bt, None)
+        else {
+            return;
+        };
+        let run_db = match self.runs.claim_writer(&self.db, task_id, spawn_gen).await {
+            Ok(db) => db,
+            Err(error) => {
+                self.runs.retire_active(task_id, spawn_gen);
+                crate::logger::report_error("download-manager", "claim worker writer", &error);
+                self.sync_queue_occupancy();
+                return;
+            }
+        };
+        if let Err(error) = run_db.hold_task_destination(task_id, &task.save_dir).await {
+            persist_task_failure(task_id, error.to_string(), &run_db, &self.progress_tx).await;
+            receipt.send(TaskDone::finished(task_id.to_owned(), spawn_gen));
+            return;
+        }
         // Track queue membership and select the appropriate speed limiter.
         let speed_limiter =
             self.limiter_for_task(task_id, &task.queue_id, task.properties.download_limit_bps);
@@ -15969,10 +15715,10 @@ impl DownloadManager {
         #[cfg(feature = "bt")]
         let panic_task_id = tid.clone();
         #[cfg(feature = "bt")]
-        let panic_db = self.db.clone();
+        let panic_db = run_db.clone();
         let task_span = tracing::error_span!("download_task", task_id = %tid);
 
-        let mut hls_discard = None;
+        let hls_discard;
         let handle = if use_bt {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
@@ -15988,7 +15734,7 @@ impl DownloadManager {
                     reason = %download_failure_reason(&message),
                     "download failed"
                 );
-                if let Err(db_error) = self.db.update_task_status(task_id, 4, &message).await {
+                if let Err(db_error) = run_db.update_task_status(task_id, 4, &message).await {
                     crate::logger::report_error(
                         "download-manager",
                         "persist resumed BT session initialization error",
@@ -16013,7 +15759,9 @@ impl DownloadManager {
                     // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
                     tracing::debug!("download-manager notification receiver closed");
                 }
-                self.active_tasks.remove(task_id);
+                self.runs
+                    .abort_dispatch(task_id, spawn_gen, &self.done_tx)
+                    .await;
                 return;
             }
             #[cfg(feature = "bt")]
@@ -16025,7 +15773,9 @@ impl DownloadManager {
                     crate::log_error!(
                         "[manager] BUG: bt_session is None after ensure_bt_session succeeded"
                     );
-                    self.active_tasks.remove(task_id);
+                    self.runs
+                        .abort_dispatch(task_id, spawn_gen, &self.done_tx)
+                        .await;
                     return;
                 };
 
@@ -16074,13 +15824,15 @@ impl DownloadManager {
                         // can re-add it fresh with proper piece verification.
                         // session.delete also drops the {hash}.bitv fastresume
                         // file, so the re-add cannot restore phantom pieces.
-                        if let Err(error) = bt_ref.delete_task(task_id, false).await {
+                        if let Err(error) = bt_ref.detach_task(task_id).await {
                             crate::logger::report_error(
                                 "download-manager",
                                 "discard stale BT handle",
                                 &error,
                             );
-                            self.active_tasks.remove(task_id);
+                            self.runs
+                                .abort_dispatch(task_id, spawn_gen, &self.done_tx)
+                                .await;
                             return;
                         }
                         existing = None;
@@ -16102,14 +15854,16 @@ impl DownloadManager {
                             task_id
                         );
                         let msg = "torrent file bytes lost — cannot resume";
-                        if let Err(error) = self.db.update_task_status(task_id, 4, msg).await {
+                        if let Err(error) = run_db.update_task_status(task_id, 4, msg).await {
                             crate::logger::report_error(
                                 "download-manager",
                                 "persist task state",
                                 &error,
                             );
                         }
-                        self.active_tasks.remove(task_id);
+                        self.runs
+                            .abort_dispatch(task_id, spawn_gen, &self.done_tx)
+                            .await;
                         return;
                     }
                     TorrentSource::TorrentFileBytes(bytes)
@@ -16176,7 +15930,7 @@ impl DownloadManager {
                     task_id: tid.clone(),
                     torrent_source,
                     save_dir: task.save_dir,
-                    db: self.db.clone(),
+                    db: run_db,
                     progress_tx: self.progress_tx.clone(),
                     cancel_token,
                     session: bt_ref.session(),
@@ -16191,6 +15945,13 @@ impl DownloadManager {
                     upload_limit_bps,
                 };
 
+                hls_discard = None;
+                if self.host_stopping() {
+                    self.runs
+                        .abort_dispatch(&panic_task_id, spawn_gen, &self.done_tx)
+                        .await;
+                    return;
+                }
                 tokio::spawn(
                     async move {
                         let result =
@@ -16224,18 +15985,7 @@ impl DownloadManager {
                             }
                         }
 
-                        if done_tx
-                            .send(TaskDone {
-                                task_id: panic_task_id,
-                                generation: spawn_gen,
-                                phase: TaskDonePhase::Finished,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
+                        receipt.send(TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -16243,7 +15993,9 @@ impl DownloadManager {
             // 无 BT 后端：`ensure_bt_session` 恒返回错误并已在上面处理完毕。
             #[cfg(not(feature = "bt"))]
             {
-                self.active_tasks.remove(task_id);
+                self.runs
+                    .abort_dispatch(task_id, spawn_gen, &self.done_tx)
+                    .await;
                 return;
             }
         } else {
@@ -16253,7 +16005,13 @@ impl DownloadManager {
                 name.eq_ignore_ascii_case("user-agent")
                     .then(|| value.clone())
             });
-            let persisted_ua = persisted_user_agent.unwrap_or_default();
+            let (automatic_ua, automatic_referrer) = run_db.automatic_request_fields();
+            let automatic_ua = automatic_ua && task.properties.user_agent.is_empty();
+            let persisted_ua = if automatic_ua {
+                String::new()
+            } else {
+                persisted_user_agent.unwrap_or_default()
+            };
             // 与 start 路径共用 `task_http_context`：一次性备用链路（Auto）与解析钉定的出口
             // 在此消费，站点规则 / Auto 决策 / 专属 client 的取舍只有这一份实现。
             let (route_subject, forced_route, overrides, site_user_agent_rules) =
@@ -16269,9 +16027,9 @@ impl DownloadManager {
                 && match self.db.has_http_download_checkpoint(task_id).await {
                     Ok(present) => present,
                     Err(error) => {
-                        persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
+                        persist_task_failure(&tid, error.to_string(), &run_db, &self.progress_tx)
                             .await;
-                        send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                        receipt.send(TaskDone::finished(tid, spawn_gen));
                         return;
                     }
                 }
@@ -16281,12 +16039,13 @@ impl DownloadManager {
                 DownloadProtocol::for_source(&task.url, audio_url.is_some(), task.hls_hint)
             };
             // 保留原 HLS 请求身份和出口，必须在命名、占用临时文件或结算文件大小之前验证新响应。
-            let verify_hls_source = source_change == crate::db::SourceChange::Hls
+            let verify_hls_source = !sealed_recording
+                && source_change == crate::db::SourceChange::Hls
                 && !html_only
                 && !request_replaced
                 && audio_url.is_none()
                 && matches!(protocol, DownloadProtocol::Http | DownloadProtocol::Hls);
-            let protocol = if verify_hls_source {
+            let protocol = if sealed_recording || verify_hls_source {
                 DownloadProtocol::Hls
             } else {
                 protocol
@@ -16306,9 +16065,8 @@ impl DownloadManager {
             let egress = match egress {
                 Ok(egress) => egress,
                 Err(error) => {
-                    persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
-                        .await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    persist_task_failure(&tid, error.to_string(), &run_db, &self.progress_tx).await;
+                    receipt.send(TaskDone::finished(tid, spawn_gen));
                     return;
                 }
             };
@@ -16325,28 +16083,32 @@ impl DownloadManager {
                 .to_string();
             self.publish_task_route(&tid, auto_route, &task_proxy.log_endpoint())
                 .await;
-            let range_verified = self.db.get_task_range_verified(&tid).await.unwrap_or(true);
             #[cfg(feature = "plugins")]
             let range_verified = range_verified || plugin_range_supported;
 
             let restart_missing = task.file_clear_state == FileClearState::RestartPending;
             let mut resume_reservation = None;
             let mut hls_http_fallback = false;
-            let fresh = if html_only {
+            let reserve_partial = |path, fallback: bool| {
+                let hls = protocol == DownloadProtocol::Hls && !fallback;
+                let audio = audio_url.is_some() || hls || protocol == DownloadProtocol::Dash;
+                ReservedTempPath::acquire(&self.reserved_temp_paths, path, hls, audio)
+            };
+            let fresh = if sealed_recording {
+                false
+            } else if html_only {
                 task.downloaded_bytes == 0
             } else if restart_missing {
                 true
             } else if let Some(claim) = self.checksum_preludes.get(task_id) {
                 if let Err(error) = finish_checksum_claim(claim, false).await {
-                    persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
-                        .await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    persist_task_failure(&tid, error.to_string(), &run_db, &self.progress_tx).await;
+                    receipt.send(TaskDone::finished(tid, spawn_gen));
                     return;
                 }
                 if let Some(path) = checksum_temp_path(&task)
                     && checksum_partial_owned(claim, &path).await
                 {
-                    resume_reservation = ReservedTempPath::try_new(&self.reserved_temp_paths, path);
                     hls_http_fallback = !verify_hls_source
                         && matches!(
                             *claim.lock().unwrap_or_else(|error| error.into_inner()),
@@ -16355,6 +16117,20 @@ impl DownloadManager {
                                 ..
                             }
                         );
+                    resume_reservation = match reserve_partial(path, hls_http_fallback).await {
+                        Ok(reservation) => reservation,
+                        Err(error) => {
+                            persist_task_failure(
+                                &tid,
+                                error.to_string(),
+                                &run_db,
+                                &self.progress_tx,
+                            )
+                            .await;
+                            receipt.send(TaskDone::finished(tid, spawn_gen));
+                            return;
+                        }
+                    };
                 }
                 if resume_reservation.is_none() {
                     hls_http_fallback = false;
@@ -16374,7 +16150,7 @@ impl DownloadManager {
                 // downloads use a video name and their own checkpoint.
                 if !verify_hls_source
                     && protocol == DownloadProtocol::Hls
-                    && hls_downloader::is_hls_url(&task.file_name)
+                    && crate::source_kind::is_hls_url(&task.file_name)
                 {
                     match self.db.get_config(&format!("hls_resume_{task_id}")).await {
                         Ok(checkpoint) => hls_http_fallback = checkpoint.is_none(),
@@ -16382,23 +16158,27 @@ impl DownloadManager {
                             persist_task_failure(
                                 &tid,
                                 error.to_string(),
-                                &self.db,
+                                &run_db,
                                 &self.progress_tx,
                             )
                             .await;
-                            send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                            receipt.send(TaskDone::finished(tid, spawn_gen));
                             return;
                         }
                     }
                 }
-                let Some(reservation) = ReservedTempPath::try_new(&self.reserved_temp_paths, path)
-                else {
-                    let message = format!("download partial is reserved: {}", task.file_name);
-                    persist_task_failure(&tid, message, &self.db, &self.progress_tx).await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
-                    return;
+                resume_reservation = match reserve_partial(path, hls_http_fallback).await {
+                    Ok(Some(reservation)) => Some(reservation),
+                    result => {
+                        let message = match result {
+                            Err(error) => error.to_string(),
+                            Ok(_) => format!("download partial is reserved: {}", task.file_name),
+                        };
+                        persist_task_failure(&tid, message, &run_db, &self.progress_tx).await;
+                        receipt.send(TaskDone::finished(tid, spawn_gen));
+                        return;
+                    }
                 };
-                resume_reservation = Some(reservation);
             }
 
             // 普通 HTTP 续传已持久化文件大小、分段进度与原始 validator。
@@ -16414,8 +16194,19 @@ impl DownloadManager {
             // 新文件更小时分段越过 EOF 持续 416。换源状态与本次任务行一起读取。
             let source_changed =
                 is_plain_http && source_change != crate::db::SourceChange::Unchanged;
+            // A creation hint is neither observed length nor a checkpoint. Never
+            // let it override a prior writer's partial file or range evidence.
+            let first_hint = fresh
+                && is_plain_http
+                && !restart_missing
+                && !source_changed
+                && initial_http_hint != 0
+                && task.total_bytes == 0;
+            let range_verified = range_verified && !first_hint;
             let resume_hint = if restart_missing || source_changed {
                 0
+            } else if first_hint {
+                initial_http_hint
             } else if is_plain_http && task.total_bytes > 0 {
                 task.total_bytes
             } else if is_plain_http && !range_verified {
@@ -16460,10 +16251,10 @@ impl DownloadManager {
             let task_unattended = self.db.is_task_unattended(&tid).await.unwrap_or(false);
             let overwrite = if html_only || decision == ExistsDecision::Rename {
                 crate::file_exists::OverwritePolicy::Never
+            } else if decision == ExistsDecision::Overwrite && decision_record != decision.as_db() {
+                crate::file_exists::OverwritePolicy::from_record(&decision_record)
             } else if matches!(self.file_exists_behavior, FileExistsBehavior::Overwrite) {
                 crate::file_exists::OverwritePolicy::Any
-            } else if !fresh && decision == crate::file_exists::ExistsDecision::Overwrite {
-                crate::file_exists::OverwritePolicy::Only(task.file_name.clone())
             } else {
                 crate::file_exists::OverwritePolicy::Never
             };
@@ -16490,7 +16281,7 @@ impl DownloadManager {
                 // 重放的非 GET 事务从 0 重下（`is_resume: false` → 截断临时文件、不复用
                 // 上一次响应的大小与 validator），理由见 [`ReplayableRequest`]。
                 is_resume: !fresh && replay.is_none(),
-                db: self.db.clone(),
+                db: run_db,
                 client: task_client,
                 progress_tx: self.progress_tx.clone(),
                 cancel_token,
@@ -16522,11 +16313,14 @@ impl DownloadManager {
                     spec.egress = egress_router;
                     spec.site_request_headers = self.site_request_headers.clone();
                     spec.explicit_user_agent = !persisted_ua.trim().is_empty();
+                    spec.automatic = downloader::RequestPins {
+                        user_agent: automatic_ua,
+                        referrer: automatic_referrer,
+                    };
                     if !spec.explicit_user_agent {
                         spec.site_user_agent_rules = site_user_agent_rules;
-                        if let Some(entry) = self.active_tasks.get_mut(task_id) {
-                            entry.site_user_agent_rules = spec.site_user_agent_rules.clone();
-                        }
+                        self.runs
+                            .set_rules(task_id, spawn_gen, &spec.site_user_agent_rules);
                     }
                     spec
                 },
@@ -16556,7 +16350,7 @@ impl DownloadManager {
                 if matches!(protocol, DownloadProtocol::Ftp | DownloadProtocol::Ed2k) {
                     None
                 } else {
-                    self.track_active_identity(&params)
+                    self.runs.track_identity(&params)
                 };
             let reserved_set = Arc::clone(&self.reserved_temp_paths);
             let checksum_prelude = if params.checksum.is_empty() {
@@ -16580,52 +16374,57 @@ impl DownloadManager {
             };
             hls_discard = (protocol == DownloadProtocol::Hls && !hls_http_fallback)
                 .then(CancellationToken::new);
+            if self.host_stopping() {
+                self.runs
+                    .abort_dispatch(&params.task_id, spawn_gen, &self.done_tx)
+                    .await;
+                return;
+            }
             tokio::spawn(
-                run_http_family_task(HttpFamilyRun {
-                    params,
-                    active_identity,
-                    protocol,
-                    hls_discard: hls_discard.clone(),
-                    verify_hls_source,
-                    html_only,
-                    fresh_download: restart_missing || task.properties.fresh_download,
-                    prelude: fresh.then_some(PreludeCtx {
-                        global: self.file_exists_behavior,
+                run_http_family_task(
+                    HttpFamilyRun {
+                        params,
+                        active_identity,
                         protocol,
+                        hls_discard: hls_discard.clone(),
+                        verify_hls_source,
                         html_only,
-                        origin: if restart_missing {
-                            StartOrigin::RestartMissing
-                        } else {
-                            StartOrigin::Restored
-                        },
-                    }),
-                    reserved_set,
-                    checksum_prelude,
-                    hls_http_fallback,
-                    done_tx,
-                    spawn_gen,
-                    default_save_dir: self.default_save_dir.clone(),
-                    file_hash_gate: self.file_hash_gate.clone(),
-                    record_sha256: self.hash_after_download
-                        == Some(crate::file_hash::HashAlgorithm::Sha256),
-                    resolver_patch,
-                    pac_routing,
-                })
+                        fresh_download: restart_missing || task.properties.fresh_download,
+                        prelude: fresh.then_some(PreludeCtx {
+                            global: self.file_exists_behavior,
+                            protocol,
+                            html_only,
+                            origin: if restart_missing {
+                                StartOrigin::RestartMissing
+                            } else {
+                                StartOrigin::Restored
+                            },
+                        }),
+                        reserved_set,
+                        checksum_prelude,
+                        hls_http_fallback,
+                        done_tx,
+                        spawn_gen,
+                        default_save_dir: self.default_save_dir.clone(),
+                        file_hash_gate: self.file_hash_gate.clone(),
+                        record_sha256: self.hash_after_download
+                            == Some(crate::file_hash::HashAlgorithm::Sha256),
+                        resolver_patch,
+                        pac_routing,
+                    },
+                    receipt,
+                )
                 .instrument(task_span),
             )
         };
-        if let Some(entry) = self.active_tasks.get_mut(task_id) {
-            entry.handle = Some(handle);
-            entry.hls_discard = hls_discard;
-        }
+        self.runs.attach(task_id, spawn_gen, handle, hls_discard);
     }
 
     pub async fn cancel_task(&mut self, task_id: &str) {
+        self.restart_admissions.remove(task_id);
         // 清除自动重试计数，与 delete_task / resume_task 对齐。取消是用户的
         // 明确意图，必须从自动重试状态中移除，使后续 create/resume 干净起步。
-        self.auto_retry_counts.remove(task_id);
-        #[cfg(feature = "plugins")]
-        self.intercept_retry_counts.remove(task_id);
+        self.retries.reset_counts(task_id);
         self.auto_failover_pending.remove(task_id);
         self.auto_failover_attempts.remove(task_id);
         self.clear_pending_resolve(task_id);
@@ -16640,10 +16439,7 @@ impl DownloadManager {
 
         // 库已是完成态而 TaskDone 尚未消费：取消不得把成品改写成 cancelled，
         // 交给 TaskDone 走完成收尾。
-        if self
-            .active_tasks
-            .get(task_id)
-            .is_some_and(|e| e.handle.is_some())
+        if self.runs.has_worker(task_id)
             && self
                 .db
                 .load_task_by_id(task_id)
@@ -16653,45 +16449,19 @@ impl DownloadManager {
             return;
         }
 
-        if let Some(entry) = self.active_tasks.remove(task_id) {
-            entry.token.cancel();
-            // For BT tasks, explicitly pause the torrent in the session so
-            // that fast-resume data is preserved and the user can resume later.
-            // This mirrors what pause_task does for BT tasks.
+        if let Some(_stopped) = self.runs.cancel(task_id) {
             #[cfg(feature = "bt")]
-            if entry.is_bt
+            if _stopped.is_bt
                 && let Some(ref bt) = self.bt_session
                 && let Err(error) = bt.pause_task(task_id).await
             {
                 crate::logger::report_error("download-manager", "pause BT task", &error);
             }
-            // A cancelled live HLS worker can still be saving its recording. Keep it
-            // reachable so a subsequent delete can discard it and wait for it to stop.
-            if let (Some(handle), Some(discard)) = (entry.handle, entry.hls_discard) {
-                self.pending_pauses.insert(
-                    task_id.to_owned(),
-                    PendingPause {
-                        stop: PendingStop::Cancelled,
-                        generation: entry.generation,
-                        handle: Some(handle),
-                        hls_discard: Some(discard),
-                        notify: false,
-                        resume_requested: false,
-                        queue_id: entry.queue_id,
-                        is_bt: entry.is_bt,
-                    },
-                );
-            }
-        } else if let Some(pending) = self.pending_pauses.get_mut(task_id)
-            && pending.hls_discard.is_some()
-        {
-            pending.stop = PendingStop::Cancelled;
-            pending.notify = false;
-            pending.resume_requested = false;
         }
 
         if let Err(error) = self
-            .db
+            .runs
+            .control_db(&self.db, task_id)
             .update_task_status(task_id, 4, CANCELLED_ERROR_MESSAGE)
             .await
         {
@@ -16789,6 +16559,242 @@ impl DownloadManager {
         self.rss.broadcast_sources().await;
     }
 
+    /// Drain durable missing-file observations. No stop, cancellation or unlink is authorized.
+    pub async fn retire_missing_records(&mut self) -> Result<(), downloader::DownloadError> {
+        if !self.missing_file_auto_delete || self.db.missing_policy().await?.is_none() {
+            return Ok(());
+        }
+        let mut after = String::new();
+        let db = self.db.clone();
+        let (grace, release) = self.retention_grace.pending(std::time::Instant::now());
+        if let Some(release) = release {
+            self.schedule_retention_wake(release);
+        }
+        let archiving = self.in_flight_bt_archive_ids().await;
+        loop {
+            let rows: Vec<(String, String, i64, String, String, String, String)> = sqlx::query_as(
+                "SELECT m.operation_id,t.id,t.result_revision,t.save_dir,t.file_name,m.parents,t.url
+                 FROM missing_candidates m JOIN tasks t ON t.id=m.task_id
+                 WHERE m.operation_id>$1 AND t.status=3 AND t.file_missing=1
+                 AND t.result_revision=m.result_revision AND t.request_revision=m.request_revision
+                 AND t.save_dir=m.save_dir AND t.file_name=m.file_name
+                 ORDER BY m.operation_id LIMIT $2")
+                .bind(&after).bind(MISSING_CLEANUP_BATCH as i64)
+                .fetch_all(db.pool()).await.map_err(DbError::from)?;
+            let Some(last) = rows.last() else { break };
+            after.clone_from(&last.0);
+            let Some(gate) = content_reuse::ReusePublication::lock(&db).now_or_never() else {
+                break;
+            };
+            let aliases = DeletionScopes::load(&db, false).await?;
+            let mut retired = Vec::new();
+            let mut sources = Vec::new();
+            for (op, id, revision, dir, name, parents, url) in rows {
+                if self.result_in_use(&id)
+                    || grace.contains(&id)
+                    || archiving.contains(&id)
+                    || is_bt_url(&url)
+                    || self.file_unlink_in_progress(&id)
+                {
+                    continue;
+                }
+                match self
+                    .confirm_missing_delivery(&id, &dir, &name, &parents, &gate, &aliases)
+                    .await
+                {
+                    Ok(Some(true)) => {}
+                    Ok(None) => continue,
+                    Ok(Some(false)) => {
+                        if let Err(error) =
+                            sqlx::query("DELETE FROM missing_candidates WHERE operation_id=$1")
+                                .bind(&op)
+                                .execute(db.pool())
+                                .await
+                        {
+                            tracing::warn!(%error, "cannot retire obsolete missing candidate");
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "missing output not confirmed");
+                        continue;
+                    }
+                }
+                match db.retire_missing(&id, revision, op).await {
+                    Ok(changed) => {
+                        retired.push(id);
+                        sources.extend(changed);
+                    }
+                    Err(error) => tracing::warn!(%error, "missing record not retired"),
+                }
+            }
+            drop(gate);
+            self.publish_retired_results(retired, sources).await;
+        }
+        Ok(())
+    }
+
+    /// Retire only the observed history row. Never cancel work or unlink outputs.
+    pub async fn remove_task_result(
+        &mut self,
+        task_id: &str,
+        status: i32,
+        revision: i64,
+    ) -> Result<(), downloader::DownloadError> {
+        self.remove_task_result_with_id(task_id, status, revision, None)
+            .await
+    }
+
+    /// Preserve the caller's operation ID for read-only reconciliation after reply loss.
+    pub async fn remove_task_result_with_id(
+        &mut self,
+        task_id: &str,
+        status: i32,
+        revision: i64,
+        operation: Option<uuid::Uuid>,
+    ) -> Result<(), downloader::DownloadError> {
+        let busy = || downloader::DownloadError::Other("task result is still in use".to_owned());
+        if let Some(pending) = self.pending_history.get(task_id) {
+            let same = pending.status == status
+                && pending.revision == revision
+                && operation.is_none_or(|id| pending.operation == id.to_string());
+            let result = self
+                .db
+                .resolve_history_result(
+                    &pending.operation,
+                    task_id,
+                    pending.status,
+                    pending.revision,
+                    pending.retained.as_ref(),
+                )
+                .await?;
+            self.pending_history.remove(task_id);
+            if let Some(sources) = result {
+                self.publish_retired_results(vec![task_id.to_owned()], sources)
+                    .await;
+                if same {
+                    return Ok(());
+                }
+            }
+            return Err(busy());
+        }
+        if let Some(id) = operation
+            && let Some(committed) = self
+                .db
+                .history_decision(id, task_id, status, revision)
+                .await?
+        {
+            return if committed { Ok(()) } else { Err(busy()) };
+        }
+        if self.result_in_use(task_id) || self.in_flight_bt_archive_ids().await.contains(task_id) {
+            return Err(busy());
+        }
+        let publication = self.db.try_lock_reuse_publication().ok_or_else(busy)?;
+        let caller = Arc::new(());
+        let window = DeleteWindow::new(
+            tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT,
+            &caller,
+            publication,
+        );
+        let (retained, guards) = window
+            .until(self.history_retention(task_id, status, &window))
+            .await??;
+        let sources = match self
+            .db
+            .remove_history_operation(
+                operation.unwrap_or_else(uuid::Uuid::new_v4).to_string(),
+                task_id,
+                status,
+                revision,
+                retained.as_ref(),
+            )
+            .await
+        {
+            Ok(sources) => sources,
+            Err(error) => {
+                if let DbError::HistoryRemovalUnknown { operation, .. } = &error {
+                    self.pending_history.insert(
+                        task_id.to_owned(),
+                        PendingHistory {
+                            operation: operation.clone(),
+                            status,
+                            revision,
+                            retained,
+                            _guards: guards,
+                        },
+                    );
+                }
+                return Err(error.into());
+            }
+        };
+        drop(guards);
+        drop(window);
+        self.publish_retired_results(vec![task_id.to_owned()], sources)
+            .await;
+        Ok(())
+    }
+
+    fn result_in_use(&self, task_id: &str) -> bool {
+        #[cfg(feature = "bt")]
+        if self.integrity_checks.is_running(task_id)
+            || self
+                .bt_session
+                .as_ref()
+                .is_some_and(|bt| bt.is_reseeding(task_id))
+        {
+            return true;
+        }
+        #[cfg(feature = "plugins")]
+        if self.pending_failure_diagnostics.contains_key(task_id) {
+            return true;
+        }
+        self.pending_history.contains_key(task_id)
+            || self.runs.active(task_id)
+            || self.runs.flushing(task_id)
+            || self.pending_queue.iter().any(|q| q.task_id == task_id)
+            || self.has_pending_resolve(task_id)
+            || self.retries.is_pending(task_id)
+            || self.bt_move_running(task_id)
+            || self.edit_jobs.is_running(task_id)
+            || self.file_hash_jobs.is_running(task_id)
+    }
+
+    async fn publish_retired_results(&mut self, ids: Vec<String>, sources: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        for task_id in &ids {
+            self.retries.reset_counts(task_id);
+            self.auto_failover_pending.remove(task_id);
+            self.auto_failover_attempts.remove(task_id);
+            self.checksum_preludes.remove(task_id);
+            self.replayable_requests.remove(task_id);
+            self.browser_hosted_tasks.remove(task_id);
+        }
+        self.auto_paused_ids.retain(|id| !ids.contains(id));
+        if self
+            .progress_tx
+            .send(ProgressUpdate {
+                deleted_tasks: ids,
+                ..Default::default()
+            })
+            .await
+            .is_err()
+        {
+            tracing::debug!("history deletion receiver closed");
+        }
+        self.broadcast_deleted_rss_sources(sources).await;
+        match self.db.gc_empty_groups().await {
+            Ok(0) => {}
+            Ok(_) => self.send_all_groups().await,
+            Err(error) => crate::logger::report_error(
+                "download-manager",
+                "collect empty history groups",
+                &error,
+            ),
+        }
+    }
+
     /// Delete a task record and its owned partials, optionally removing its published files.
     ///
     /// If the task is actively downloading, the cancellation token is triggered
@@ -16804,23 +16810,30 @@ impl DownloadManager {
         task_id: &str,
         delete_files: bool,
     ) -> Result<(), DeleteTaskError> {
+        let deadline = tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT;
+        if self
+            .db
+            .removal_pending(task_id)
+            .await
+            .map_err(|error| DeleteTaskError::Record(error.into()))?
+        {
+            return Err(DeleteTaskError::Record(
+                DbError::InvalidConfig("unfinished file removal".into()).into(),
+            ));
+        }
         if self.bt_move_running(task_id)
             || self.edit_jobs.is_running(task_id)
-            || self
-                .db
-                .get_config(&crate::task_edit::storage::MovePlan::journal_key(task_id))
+            || crate::task_edit::storage::pending(&self.db, task_id)
                 .await
                 .map_err(|error| DeleteTaskError::Record(error.into()))?
-                .is_some()
         {
             return Err(DeleteTaskError::Cleanup(downloader::DownloadError::Other(
                 "the task's data is being moved; delete it when the move has finished".to_owned(),
             )));
         }
-        #[cfg(feature = "bt")]
         if self
             .db
-            .get_config(&crate::bt_move::journal_key(task_id))
+            .get_config(&format!("{}{task_id}", crate::db::BT_MOVE_JOURNAL_PREFIX))
             .await
             .map_err(|error| DeleteTaskError::Record(error.into()))?
             .is_some()
@@ -16838,15 +16851,19 @@ impl DownloadManager {
         };
         // Do not cancel or dequeue a task if file cleanup is already busy.
         // Release the probe before waiting for a downloader that may need the lock.
-        if delete_files && self.db.try_lock_reuse_publication().is_none() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DeleteTaskError::Cleanup(downloader::DownloadError::Other(
+                "deletion expired before stopping the task".into(),
+            )));
+        }
+        if self.db.try_lock_reuse_publication().is_none() {
             return Err(files_busy());
         }
-        self.auto_retry_counts.remove(task_id);
-        #[cfg(feature = "plugins")]
-        self.intercept_retry_counts.remove(task_id);
+        self.restart_admissions.remove(task_id);
+        self.retries.reset_counts(task_id);
         self.auto_failover_pending.remove(task_id);
         self.auto_failover_attempts.remove(task_id);
-        self.retry_unschedule(task_id);
+        self.retries.cancel(task_id);
         self.clear_pending_resolve(task_id);
 
         #[cfg(feature = "bt")]
@@ -16862,299 +16879,118 @@ impl DownloadManager {
         // Cancel the active download (if any) and wait for the spawned task
         // to exit, ensuring all network sockets and file handles are closed.
         // Mark this HLS worker for discard before normal cancellation can trigger finalization.
-        let handle = if let Some(entry) = self.active_tasks.get_mut(task_id) {
-            if let Some(discard) = &entry.hls_discard {
-                discard.cancel();
-            }
-            entry.token.cancel();
-            &mut entry.handle
-        } else if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            if let Some(discard) = &pending.hls_discard {
-                discard.cancel();
-            }
-            pending.resume_requested = false;
-            &mut pending.handle
-        } else {
-            &mut None
-        };
-        let timed_out = if let Some(handle) = handle.as_mut() {
-            wait_for_download_exit(
-                handle,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-                "wait for deleted download",
+        self.runs.request_deletion(task_id);
+        let stop = self.runs.control_db(&self.db, task_id).stop_key(task_id);
+        let Ok(retired) = self
+            .runs
+            .join_for_deletion(
+                task_id,
+                deadline.min(tokio::time::Instant::now() + DELETE_HANDLE_WAIT),
             )
             .await
-        } else {
-            false
-        };
-        if timed_out {
+        else {
             // token 已取消、worker 尚未退出：转入暂停流程（落库 status 2 并挂 PendingPause），
             // 让迟到的 TaskDone 发布暂停态，任务不会停在「下载中」却没有 worker。
             self.park_undeleted_worker(task_id, true).await;
             return Err(DeleteTaskError::Cleanup(downloader::DownloadError::Other(
                 "the download has not stopped; retry deletion after it stops".to_owned(),
             )));
-        }
-        if let Some(entry) = self.active_tasks.get_mut(task_id) {
-            entry.handle = None;
-        } else if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            pending.handle = None;
-        }
-
-        // 在 handle 等待之后加载 DB，确保获取到 spawned task 可能更新的最新 file_name。
-        let mut cleanup_error: Option<downloader::DownloadError> = None;
-        let task = match self.db.load_cleanup_task(task_id).await {
-            Ok(task) => task,
-            Err(error) => {
-                crate::logger::report_error(
-                    "download-manager",
-                    "load task before deletion",
-                    &error,
-                );
-                self.active_tasks.remove(task_id);
-                self.drain_queue().await;
-                return Err(DeleteTaskError::Record(error.into()));
-            }
         };
-        let publication = if delete_files
-            && task
-                .as_ref()
-                .is_some_and(|t| t.file_clear_state == FileClearState::None)
+        if retired.is_some() {
+            self.task_limiters.remove(task_id);
+        }
+        let result = self
+            .delete_stopped_task(task_id, delete_files, files_busy, deadline)
+            .await;
+        if result.is_err()
+            && retired.is_some()
+            && let Some(stop) = stop
         {
-            let Some(guard) = self.db.try_lock_reuse_publication() else {
-                // Keep the active entry so the pause path can still reach its BT handle.
-                if task.as_ref().is_some_and(|t| matches!(t.status, 0 | 1 | 5)) {
-                    self.park_undeleted_worker(task_id, false).await;
-                }
-                self.drain_queue().await;
-                self.sync_queue_occupancy();
-                return Err(files_busy());
-            };
-            if self.db.moving_outputs.has_live_paths() {
-                let paths = match self
-                    .plan_batch_deletion(&[task_id.to_owned()], BatchDeleteMode::Files)
-                    .await
-                {
-                    Ok(plan) => match plan.files.get(task_id) {
-                        Some(files) => Ok(files.overlaps_move(&self.db, task_id, true).await),
-                        None => Ok(false),
-                    },
-                    Err(error) => Err(DeleteTaskError::Record(error.into())),
-                };
-                if !matches!(paths, Ok(false)) {
-                    drop(guard);
-                    if task.as_ref().is_some_and(|t| matches!(t.status, 0 | 1 | 5)) {
-                        self.park_undeleted_worker(task_id, false).await;
-                    }
-                    self.drain_queue().await;
-                    self.sync_queue_occupancy();
-                    return Err(paths.err().unwrap_or_else(files_busy));
-                }
-            }
-            Some(guard)
-        } else {
-            None
-        };
-        self.active_tasks.remove(task_id);
-        if let Some(t) = task {
-            // 清理或重新绑定前保留的旧名字不能用于删除临时文件或释放预订。
-            let cleanup_named_temps = t.file_clear_state == FileClearState::None;
-            let delete_files = delete_files && cleanup_named_temps;
-            // 最终产物认领判定（详见 task_owns_final_file）：未完成任务的
-            // save_dir/file_name 可能是未 dedup 的原始名，指向早前同名任务
-            // 留下的成品，删除文件时必须跳过。
-            let exclude = [task_id.to_owned()];
-            let is_bt = is_bt_url(&t.url);
-            #[cfg(feature = "bt")]
-            let cleanup_bt_stage =
-                is_bt && cleanup_named_temps && (delete_files || !task_owns_final_file(t.status));
-            #[cfg(feature = "bt")]
-            let flat = if is_bt {
-                match bt_downloader::FlatCompletionPaths::load(&self.db, task_id)
-                    .await
-                    .and_then(|flat| flat_deletion_journal(flat, cleanup_bt_stage))
-                {
-                    Ok(flat) => flat,
-                    Err(error) => {
-                        self.drain_queue().await;
-                        return Err(DeleteTaskError::Cleanup(error.into()));
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(feature = "bt")]
-            let use_flat_deletion = flat.is_some();
-            #[cfg(not(feature = "bt"))]
-            let use_flat_deletion = false;
-            let checksum_claim = self.checksum_preludes.get(task_id);
-            let final_candidate =
-                delete_files && !use_flat_deletion && task_owns_final_file(t.status);
-            let partial_candidate =
-                cleanup_named_temps && !is_bt && owns_main_partial(&t, checksum_claim);
-            let can_remove_named_files = (final_candidate || partial_candidate)
-                && !t.unowned_path
-                && is_safe_file_name(&t.file_name)
-                && !file_name_claimed_by_others(&self.db, &t.save_dir, &t.file_name, &exclude)
-                    .await;
-            let owns_final = final_candidate
-                && can_remove_named_files
-                && !self.output_name_reserved(&t.save_dir, &t.file_name)
-                && !content_reuse::is_linked_path(
-                    &self.db,
-                    &Path::new(&t.save_dir).join(&t.file_name),
-                    &exclude,
-                )
-                .await;
-            let owns_partial = partial_candidate
-                && can_remove_named_files
-                && self.partial_name_available_for_cleanup(&t, checksum_claim)
-                && !file_name_claimed_by_others(
-                    &self.db,
-                    &t.save_dir,
-                    &format!("{}{}", t.file_name, downloader::TEMP_EXT),
-                    &exclude,
-                )
-                .await;
-
-            #[cfg(feature = "bt")]
-            if is_bt
-                && let Err(error) = remove_from_bt_session(
-                    task_id,
-                    self.bt_session.as_deref(),
-                    &self.app_data_dir,
-                    false,
-                )
-                .await
-            {
-                crate::logger::report_error("download-manager", "delete BT task", &error);
-                drop(publication);
-                self.drain_queue().await;
-                return Err(DeleteTaskError::Cleanup(error));
-            }
-
-            // Filter registered flat outputs before consuming the journal. Plugin-only
-            // artifacts still use the existing name-based cleanup below.
-            let artifact_names = if delete_files {
-                Some(self.db.load_task_artifacts(task_id).await.map(|names| {
-                    #[cfg(feature = "bt")]
-                    let names = {
-                        let mut names = names;
-                        if let Some(paths) = &flat {
-                            names.retain(|name| !paths.tracks_deletion_name(name));
-                        }
-                        names
-                    };
-                    names
-                }))
-            } else {
-                None
-            };
-
-            #[cfg(feature = "bt")]
-            if let Some(paths) = flat {
-                use bt_downloader::FlatDeletionDisposition;
-
-                let disposition = if delete_files {
-                    let mut names = HashSet::new();
-                    if !t.unowned_path {
-                        for name in paths.tracked_deletion_names() {
-                            if is_safe_file_name(name)
-                                && !self.output_name_reserved(&t.save_dir, name)
-                                && !file_name_claimed_by_others(
-                                    &self.db,
-                                    &t.save_dir,
-                                    name,
-                                    &exclude,
-                                )
-                                .await
-                                && !content_reuse::is_linked_path(
-                                    &self.db,
-                                    &Path::new(&t.save_dir).join(name),
-                                    &exclude,
-                                )
-                                .await
-                            {
-                                names.insert(name.to_owned());
-                            }
-                        }
-                    }
-                    FlatDeletionDisposition::Files(names)
-                } else {
-                    FlatDeletionDisposition::KeepOutputs
-                };
-                if let Err(error) = paths
-                    .cleanup_for_deletion(&self.db, task_id, &t.save_dir, disposition)
-                    .await
-                {
-                    self.drain_queue().await;
-                    return Err(DeleteTaskError::Cleanup(error));
-                }
-            }
-
-            if cleanup_named_temps {
-                let audio_paths = if is_bt || t.unowned_path {
-                    [None, None]
-                } else {
-                    self.audio_cleanup_paths(&t, &exclude, delete_files).await
-                };
-                let mut files = DeleteFiles {
-                    owns_partial,
-                    checksum_claim: checksum_claim.cloned(),
-                    owns_final,
-                    audio_paths,
-                    is_bt,
-                    #[cfg(feature = "bt")]
-                    cleanup_bt_stage: cleanup_bt_stage && !use_flat_deletion,
-                    #[cfg(feature = "bt")]
-                    flat_deletion: Ok(None),
-                    mode: if delete_files {
-                        BatchDeleteMode::Files
-                    } else {
-                        BatchDeleteMode::KeepOutputs
-                    },
-                    artifacts: Vec::new(),
-                    save_dir: t.save_dir,
-                    file_name: t.file_name,
-                };
-                protect_reused_outputs(&self.db, &mut files, &exclude).await;
-                if let Err(error) = remove_deleted_task_files(task_id, &files, None).await {
-                    cleanup_error = Some(error);
-                }
-                if let Some(names) = artifact_names {
-                    let result = match names {
-                        Ok(names) => {
-                            delete_task_artifact_files(&self.db, names, &files.save_dir, &exclude)
-                                .await
-                        }
-                        Err(error) => Err(error.into()),
-                    };
-                    if let Err(error) = result {
-                        crate::logger::report_error(
-                            "download-manager",
-                            "delete task artifacts",
-                            &error,
-                        );
-                        cleanup_error.get_or_insert(error);
-                    }
-                }
-            }
+            self.publish_retained_stops(&[stop]).await;
         }
+        result
+    }
 
-        drop(publication);
-        if let Some(error) = cleanup_error {
-            crate::logger::report_error("download-manager", "delete task files", &error);
+    async fn delete_stopped_task(
+        &mut self,
+        task_id: &str,
+        delete_files: bool,
+        files_busy: fn() -> DeleteTaskError,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), DeleteTaskError> {
+        let caller = Arc::new(());
+        let Some(guard) = self.db.try_lock_reuse_publication() else {
+            self.park_undeleted_worker(task_id, true).await;
+            return Err(files_busy());
+        };
+        let window = DeleteWindow::new(deadline, &caller, guard);
+        let ids = [task_id.to_owned()];
+        let mode = BatchDeleteMode::for_removal(delete_files);
+        let plan = window.until(self.stopped_delete_plan(&ids, mode)).await;
+        let (mut plans, claims) = match plan {
+            Ok(Ok(plan)) => plan,
+            error => {
+                self.runs.retire_deleted(task_id);
+                drop(window);
+                self.drain_queue().await;
+                return Err(match error {
+                    Ok(Err(error)) => DeleteTaskError::Record(error.into()),
+                    _ => files_busy(),
+                });
+            }
+        };
+        let files = plans.remove(task_id);
+        if let Some(files) = &files
+            && !matches!(
+                window
+                    .until(files.overlaps_move(&self.db, task_id, true))
+                    .await,
+                Ok(false)
+            )
+        {
+            drop(window);
+            self.park_undeleted_worker(task_id, true).await;
+            return Err(files_busy());
+        }
+        self.runs.retire_deleted(task_id);
+        let operation = uuid::Uuid::new_v4();
+        let job = DeleteCleanup {
+            operation,
+            claims,
+            task_id: task_id.to_owned(),
+            files,
+            window: window.clone(),
+            db: self.db.clone(),
+            #[cfg(feature = "bt")]
+            bt_session: self.bt_session.clone(),
+            #[cfg(feature = "bt")]
+            app_data_dir: Arc::from(self.app_data_dir.as_str()),
+            file_permits: Arc::new(Semaphore::new(1)),
+        };
+        let group_dirs = if delete_files {
+            self.group_dir_targets(&ids, &window).await
+        } else {
+            group_dirs::GroupDirs::default()
+        };
+        // A single deletion cannot release another owner's reference.
+        if let Err(error) = run_delete_cleanup(job).await {
+            drop(window);
             self.drain_queue().await;
             self.sync_queue_occupancy();
             return Err(DeleteTaskError::Cleanup(error));
         }
-        // 任务行删除后就查不到组归属：先登记组成员目录，删除成功后清理留空的组目录。
-        let group_dirs = if delete_files {
-            self.group_dir_targets(&[task_id.to_string()]).await
-        } else {
-            Vec::new()
-        };
-        match self.db.delete_task(task_id).await {
+        window
+            .check()
+            .map_err(|error| DeleteTaskError::Cleanup(error.into()))?;
+        let committed = self
+            .db
+            .commit_planned_removal(task_id, &operation.to_string())
+            .await;
+        if committed.is_ok() {
+            self.prune_group_dirs(group_dirs, &ids, &window).await;
+        }
+        drop(window);
+        match committed {
             Ok(sources) => self.broadcast_deleted_rss_sources(sources).await,
             Err(error) => {
                 crate::logger::report_error("download-manager", "delete task record", &error);
@@ -17163,6 +16999,11 @@ impl DownloadManager {
                 return Err(DeleteTaskError::Record(error.into()));
             }
         }
+        self.finish_retired_task(task_id).await;
+        Ok(())
+    }
+
+    async fn finish_retired_task(&mut self, task_id: &str) {
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
         self.browser_hosted_tasks.remove(task_id);
@@ -17172,11 +17013,9 @@ impl DownloadManager {
         if let Some(bt) = &self.bt_session {
             bt.clear_web_seeds(task_id).await;
         }
-        self.prune_group_dirs(group_dirs, &[task_id.to_string()])
-            .await;
 
         // Notify progress_reporter so it can remove its per-task HashMap
-        // entries (states, last_dart_send, last_db_save).  Without this the
+        // entries (states, last_dart_send).  Without this the
         // reporter leaks ~300-1400 bytes per deleted task indefinitely.
         if self
             .progress_tx
@@ -17218,7 +17057,6 @@ impl DownloadManager {
         self.maybe_wal_checkpoint().await;
         #[cfg(feature = "bt")]
         self.maybe_release_bt_session().await;
-        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -17242,11 +17080,8 @@ impl DownloadManager {
     ) -> Result<BatchDeleteOutcome, crate::db::DbError> {
         self.delete_batch(
             task_ids,
-            if delete_files {
-                BatchDeleteMode::Files
-            } else {
-                BatchDeleteMode::KeepOutputs
-            },
+            BatchDeleteMode::for_removal(delete_files),
+            tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT,
         )
         .await
     }
@@ -17256,12 +17091,11 @@ impl DownloadManager {
         &mut self,
         task_ids: &[String],
     ) -> Result<BatchDeleteOutcome, crate::db::DbError> {
+        let deadline = tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT;
         let mut eligible = self.db.unfinished_cleanup_ids(task_ids).await?;
-        eligible.retain(|id| {
-            !self.active_tasks.contains_key(id) && !self.pending_pauses.contains_key(id)
-        });
+        eligible.retain(|id| !self.runs.active(id) && !self.runs.flushing(id));
         let mut outcome = self
-            .delete_batch(&eligible, BatchDeleteMode::Unfinished)
+            .delete_batch(&eligible, BatchDeleteMode::Unfinished, deadline)
             .await?;
         outcome.skipped += task_ids.len() - eligible.len();
         Ok(outcome)
@@ -17271,38 +17105,11 @@ impl DownloadManager {
         &mut self,
         task_ids: &[String],
         mode: BatchDeleteMode,
+        deadline: tokio::time::Instant,
     ) -> Result<BatchDeleteOutcome, crate::db::DbError> {
-        // Keep both active moves and recoverable split moves out of file cleanup.
-        #[cfg(feature = "bt")]
-        let pending_moves = if task_ids.is_empty() {
-            Vec::new()
-        } else {
-            self.db
-                .list_config_with_prefix(crate::bt_move::JOURNAL_PREFIX)
-                .await?
-        };
-        #[cfg(feature = "bt")]
-        let pending: HashSet<&str> = pending_moves
-            .iter()
-            .filter_map(|(key, _)| key.strip_prefix(crate::bt_move::JOURNAL_PREFIX))
-            .collect();
-        let edits = self
-            .db
-            .list_config_with_prefix(crate::task_edit::storage::JOURNAL_PREFIX)
-            .await?;
-        let pending_edits: HashSet<_> = edits
-            .iter()
-            .filter_map(|(key, _)| key.strip_prefix(crate::task_edit::storage::JOURNAL_PREFIX))
-            .collect();
+        let pending = self.pending_storage_ids().await?;
         let can_delete = |id: &str| {
-            if pending_edits.contains(id) || self.edit_jobs.is_running(id) {
-                return false;
-            }
-            #[cfg(feature = "bt")]
-            if pending.contains(id) {
-                return false;
-            }
-            !self.bt_move_running(id)
+            !pending.contains(id) && !self.edit_jobs.is_running(id) && !self.bt_move_running(id)
         };
         let requested = task_ids.len();
         let kept: Vec<String>;
@@ -17323,7 +17130,7 @@ impl DownloadManager {
                 ..BatchDeleteOutcome::default()
             });
         }
-        if mode == BatchDeleteMode::Files && self.db.try_lock_reuse_publication().is_none() {
+        if self.db.try_lock_reuse_publication().is_none() {
             return Ok(BatchDeleteOutcome {
                 failed: moving + task_ids.len(),
                 files_in_use: true,
@@ -17335,7 +17142,21 @@ impl DownloadManager {
             task_ids.len(),
             mode
         );
-        let timed_out = self.stop_batch_downloads(task_ids).await;
+        let mut retired = Vec::new();
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(BatchDeleteOutcome {
+                failed: requested,
+                ..BatchDeleteOutcome::default()
+            });
+        }
+        let timed_out = self
+            .stop_batch_downloads(
+                task_ids,
+                &mut retired,
+                deadline.min(now + DELETE_HANDLE_WAIT),
+            )
+            .await;
         // 超时未停的任务保留记录：转入暂停流程，避免停在「下载中」却没有 worker（同单删）。
         // 并发槽由批量收尾统一 drain。
         for task_id in &timed_out {
@@ -17352,44 +17173,83 @@ impl DownloadManager {
                 .collect::<Vec<_>>();
             eligible.as_slice()
         };
-        let db = self.db.clone();
-        let publication = if mode == BatchDeleteMode::Files && !task_ids.is_empty() {
-            // Do not hold the lock while stopping downloaders: they may still need it.
-            let Some(guard) = db.try_lock_reuse_publication() else {
-                for task_id in task_ids {
-                    if self.active_tasks.contains_key(task_id) {
-                        self.park_undeleted_worker(task_id, false).await;
-                    }
-                }
-                self.finish_batch_deletion().await;
-                return Ok(BatchDeleteOutcome {
-                    failed: moving + timed_out.len() + task_ids.len(),
-                    files_in_use: true,
-                    ..BatchDeleteOutcome::default()
-                });
-            };
-            Some(guard)
+        let result = self
+            .delete_stopped_batch(task_ids, mode, moving + timed_out.len(), deadline)
+            .await;
+        if !retired.is_empty()
+            && !matches!(&result, Ok(outcome) if outcome.failed == 0 && outcome.skipped == 0)
+        {
+            self.publish_retained_stops(&retired).await;
+        }
+        self.finish_batch_deletion().await;
+        result
+    }
+
+    async fn stopped_delete_plan(
+        &self,
+        ids: &[String],
+        mode: BatchDeleteMode,
+    ) -> Result<(HashMap<String, DeleteFiles>, Arc<BatchDeleteClaims>), DbError> {
+        let BatchDeletePlan { files, owners } = self.plan_batch_deletion(ids, mode).await?;
+        // A record-only deletion must not depend on unrelated output volumes.
+        let needs_paths = files.values().any(|file| {
+            file.mode != BatchDeleteMode::Records
+                && (file.is_bt
+                    || file.owns_final
+                    || file.owns_partial
+                    || !file.artifacts.is_empty()
+                    || file.audio_paths.iter().any(Option::is_some))
+        });
+        let (reused, aliases) = if needs_paths {
+            (
+                content_reuse::protection::References::load(&self.db).await?,
+                DeletionScopes::load(&self.db, false).await?,
+            )
         } else {
-            None
+            Default::default()
         };
-        let plan = async {
-            let BatchDeletePlan { files, owners } =
-                self.plan_batch_deletion(task_ids, mode).await?;
-            let claims = if mode == BatchDeleteMode::Files {
-                Some(Arc::new(BatchDeleteClaims {
-                    owners,
-                    reused: self.db.reused_file_paths().await?,
-                }))
-            } else {
-                None
-            };
-            Ok::<_, DbError>((files, claims))
+        Ok((
+            files,
+            Arc::new(BatchDeleteClaims {
+                owners,
+                reused,
+                aliases,
+            }),
+        ))
+    }
+
+    async fn delete_stopped_batch(
+        &mut self,
+        task_ids: &[String],
+        mode: BatchDeleteMode,
+        rejected: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<BatchDeleteOutcome, DbError> {
+        let db = self.db.clone();
+        let caller = Arc::new(());
+        let Some(guard) = db.try_lock_reuse_publication() else {
+            for task_id in task_ids {
+                if self.runs.active(task_id) {
+                    self.park_undeleted_worker(task_id, false).await;
+                }
+            }
+            return Ok(BatchDeleteOutcome {
+                failed: rejected + task_ids.len(),
+                files_in_use: true,
+                ..BatchDeleteOutcome::default()
+            });
         };
-        let (mut plans, claims) = match plan.await {
+        let window = DeleteWindow::new(deadline, &caller, guard);
+        let plan = window
+            .until(self.stopped_delete_plan(task_ids, mode))
+            .await
+            .map_err(DbError::from)
+            .and_then(std::convert::identity);
+        let (mut plans, claims) = match plan {
             Ok(plan) => plan,
             Err(error) => {
                 for task_id in task_ids {
-                    if !self.active_tasks.contains_key(task_id) {
+                    if !self.runs.active(task_id) {
                         continue;
                     }
                     match self.db.load_task_by_id(task_id).await {
@@ -17405,32 +17265,33 @@ impl DownloadManager {
                         ),
                     }
                 }
-                drop(publication);
-                self.finish_batch_deletion().await;
                 return Err(error);
             }
         };
         // 任务行删除后就查不到组归属：先登记组成员目录，删除成功后清理留空的组目录。
         let group_dirs = if mode == BatchDeleteMode::Files {
-            self.group_dir_targets(task_ids).await
+            self.group_dir_targets(task_ids, &window).await
         } else {
-            Vec::new()
+            group_dirs::GroupDirs::default()
         };
 
         let id_set: HashSet<&str> = task_ids.iter().map(String::as_str).collect();
+        self.restart_admissions
+            .retain(|id, _| !id_set.contains(id.as_str()));
         self.pending_queue
             .retain(|q| !id_set.contains(q.task_id.as_str()));
         self.broadcast_queue_positions();
 
-        let mut publication = publication.map(Arc::new);
         let file_permits = Arc::new(Semaphore::new(DELETE_FILE_CONCURRENCY));
         #[cfg(feature = "bt")]
         let app_data_dir: Arc<str> = Arc::from(self.app_data_dir.as_str());
         let mut workers = Vec::with_capacity(task_ids.len());
-        let mut failed = moving + timed_out.len();
+        let mut failed = rejected;
         let mut skipped = 0;
         let mut files_in_use = false;
-        let check_moves = publication.is_some() && db.moving_outputs.has_live_paths();
+        let mut product_authority_required = false;
+        let operation = uuid::Uuid::new_v4();
+        let check_moves = db.moving_outputs.has_live_paths();
         for task_id in task_ids {
             // A task may have completed while its worker wound down.
             if mode == BatchDeleteMode::Unfinished && !plans.contains_key(task_id) {
@@ -17439,24 +17300,27 @@ impl DownloadManager {
             }
             if check_moves
                 && let Some(files) = plans.get(task_id)
-                && files.overlaps_move(&db, task_id, true).await
+                && !matches!(
+                    window.until(files.overlaps_move(&db, task_id, true)).await,
+                    Ok(false)
+                )
             {
-                if self.active_tasks.contains_key(task_id) {
+                if self.runs.active(task_id) {
                     self.park_undeleted_worker(task_id, false).await;
                 }
                 files_in_use = true;
                 failed += 1;
                 continue;
             }
-            self.active_tasks.remove(task_id.as_str());
-            self.auto_retry_counts.remove(task_id.as_str());
+            self.runs.retire_deleted(task_id);
+            self.retries.reset_counts(task_id.as_str());
             let files = plans.remove(task_id.as_str());
             let job = DeleteCleanup {
+                operation,
                 claims: claims.clone(),
                 task_id: task_id.clone(),
                 files,
-                publication: publication.clone(),
-                #[cfg(feature = "bt")]
+                window: window.clone(),
                 db: self.db.clone(),
                 #[cfg(feature = "bt")]
                 bt_session: self.bt_session.clone(),
@@ -17473,18 +17337,7 @@ impl DownloadManager {
             match worker.await {
                 Ok(Ok(outputs)) => {
                     deleted.push(task_id.clone());
-                    if let Some(outputs) = outputs {
-                        for (name, file) in outputs.names {
-                            match deferred.entry((outputs.save_dir.clone(), name)) {
-                                std::collections::hash_map::Entry::Occupied(mut existing) => {
-                                    DeferredDeleteFile::merge(existing.get_mut(), file);
-                                }
-                                std::collections::hash_map::Entry::Vacant(empty) => {
-                                    empty.insert(file);
-                                }
-                            }
-                        }
-                    }
+                    merge_deferred(&mut deferred, outputs);
                 }
                 Ok(Err(error)) => {
                     crate::logger::report_error(
@@ -17493,6 +17346,7 @@ impl DownloadManager {
                         &error,
                     );
                     files_in_use |= is_file_in_use_error(&error);
+                    product_authority_required |= requires_product_authority(&error);
                     failed += 1;
                 }
                 Err(error) => {
@@ -17510,18 +17364,31 @@ impl DownloadManager {
             }
         }
 
-        if deferred.is_empty() {
-            drop(publication.take());
-        }
-
         if !deleted.is_empty() {
+            window.check()?;
+            // Never replace disagreeing originals with an empty journal entry.
+            // The task rows still own both claims until a fresh selection.
+            if deferred.values().any(Option::is_none) {
+                return Err(DbError::InvalidConfig(
+                    "conflicting shared output evidence".into(),
+                ));
+            }
             let shared_outputs_failed;
-            match self.db.delete_tasks_batch(&deleted).await {
+            let operation = operation.to_string();
+            let result = if deferred.is_empty() {
+                self.db.commit_task_batch(&deleted, &operation, true).await
+            } else {
+                self.db
+                    .delete_with_shared_outputs(&deleted, &operation, shared_evidence(&deferred))
+                    .await
+            };
+            match result {
                 Ok(sources) => {
                     shared_outputs_failed = self
-                        .unlink_shared_batch_outputs(deferred, &publication, &file_permits)
+                        .unlink_shared_batch_outputs(&operation, deferred, &window, &file_permits)
                         .await;
-                    drop(publication);
+                    self.prune_group_dirs(group_dirs, &deleted, &window).await;
+                    drop(window);
                     for task_id in &deleted {
                         self.checksum_preludes.remove(task_id);
                         self.replayable_requests.remove(task_id);
@@ -17534,17 +17401,13 @@ impl DownloadManager {
                         }
                     }
                     self.broadcast_deleted_rss_sources(sources).await;
-                    self.prune_group_dirs(group_dirs, &deleted).await;
                 }
                 Err(error) => {
-                    drop(publication);
                     crate::logger::report_error(
                         "download-manager",
                         "delete batch task records",
                         &error,
                     );
-                    self.drain_queue().await;
-                    self.sync_queue_occupancy();
                     return Err(error);
                 }
             }
@@ -17552,7 +17415,7 @@ impl DownloadManager {
             self.auto_paused_ids
                 .retain(|id| !deleted_set.contains(id.as_str()));
             for task_id in &deleted {
-                self.retry_unschedule(task_id);
+                self.retries.cancel(task_id);
             }
             if self
                 .priority_task_id
@@ -17567,6 +17430,7 @@ impl DownloadManager {
                 failed,
                 skipped,
                 files_in_use,
+                product_authority_required,
             };
             // 经 reporter 发出：排在这些任务已入队的进度帧之后，并顺带清理其内部状态表。
             if self
@@ -17585,68 +17449,116 @@ impl DownloadManager {
             if gc_count > 0 {
                 self.send_all_groups().await;
             }
-            self.finish_batch_deletion().await;
             return Ok(outcome);
         }
-        drop(publication);
-        self.finish_batch_deletion().await;
         Ok(BatchDeleteOutcome {
             deleted: 0,
             failed,
             skipped,
             files_in_use,
+            product_authority_required,
             shared_outputs_failed: 0,
         })
     }
 
     async fn unlink_shared_batch_outputs(
         &self,
-        deferred: HashMap<(String, String), DeferredDeleteFile>,
-        publication: &Option<Arc<OwnedMutexGuard<()>>>,
+        operation: &str,
+        deferred: DeferredOutputs,
+        window: &DeleteWindow,
         permits: &Arc<Semaphore>,
     ) -> usize {
+        if deferred.is_empty() {
+            return 0;
+        }
         let db = &self.db;
+        // The deletion transaction has settled and publication remains excluded.
+        // Build one fresh survivor index, not one scan per deferred member.
+        let (survivors, residuals) = match window
+            .until(async {
+                let references = DeletionScopes::load(db, true).await?;
+                let residuals = cleanup_permit::Residuals::load(db).await?;
+                Ok::<_, DbError>((references, residuals))
+            })
+            .await
+        {
+            Ok(Ok(index)) => index,
+            Ok(Err(error)) => {
+                crate::logger::report_error(
+                    "download-manager",
+                    "load surviving references",
+                    &error,
+                );
+                return deferred.len();
+            }
+            Err(error) => {
+                crate::logger::report_error(
+                    "download-manager",
+                    "time out loading surviving references",
+                    &error,
+                );
+                return deferred.len();
+            }
+        };
+        let survivors = &survivors;
+        let residuals = &residuals;
         let mut cleanups: futures_util::stream::FuturesUnordered<_> = deferred
             .into_iter()
             .map(|((save_dir, name), file)| async move {
                 // Re-read committed references, not the original selection. A failed
                 // task may still claim this output (including via a path alias).
-                let path = Path::new(&save_dir).join(&name);
-                let claimed = tokio::time::timeout(DELETE_FILE_CLEANUP_TIMEOUT, async {
-                    if !db.list_task_ids_by_file(&save_dir, &name).await?.is_empty() {
-                        return Ok::<_, DbError>(true);
-                    }
-                    let base = cleanup_base_name(&name);
-                    if file.partial
-                        && base != name
-                        && !db.list_task_ids_by_file(&save_dir, base).await?.is_empty()
-                    {
-                        return Ok(true);
-                    }
-                    let reused = db.reused_file_paths().await?;
-                    Ok(content_reuse::linked_path_in(&reused, &path, &[]).await)
-                })
-                .await
-                .map_err(|error| {
-                    downloader::DownloadError::Other(format!(
-                        "checking surviving references to shared output {name}: {error}"
-                    ))
-                })??;
-                if claimed {
-                    return Ok(());
-                }
-                run_batch_file_cleanup(
-                    &name,
-                    publication.clone(),
-                    Arc::clone(permits),
-                    |deadline| async move {
-                        if partial_owned_for_cleanup(file.checksum_claim.as_ref(), &path).await? {
-                            unlink_batch_output(&path, file.allow_directory, deadline).await?;
+                let file = file.ok_or(downloader::DownloadError::UnverifiedSource)?;
+                let outcome = window
+                    .until(async {
+                        let permit = permits
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        let path = file.target.path();
+                        if residuals
+                            .conflicts(path, Some((operation, &file.target)))
+                            .await?
+                        {
+                            return Err(downloader::DownloadError::UnverifiedSource);
                         }
-                        Ok(())
-                    },
-                )
-                .await
+                        let base = cleanup_base_name(&name);
+                        // A surviving committed owner takes responsibility only
+                        // for the original object, never a later occupant.
+                        // Path equality folds redundant separators and "." but
+                        // does not mistake a containing directory for this name.
+                        if survivors.names.contains(path) {
+                            if DeleteTarget::capture(path.to_owned(), window)
+                                .await?
+                                .as_ref()
+                                != Some(&file.target)
+                            {
+                                return Err(downloader::DownloadError::UnverifiedSource);
+                            }
+                            return Ok(SharedOutcome::Transferred);
+                        }
+                        if survivors.overlaps(path, None).await?
+                            || (file.partial
+                                && base != name
+                                && survivors
+                                    .overlaps(&Path::new(&save_dir).join(base), None)
+                                    .await?)
+                            || self.output_name_reserved(&save_dir, base).await
+                            || !partial_owned_for_cleanup(file.checksum_claim.as_ref(), path)
+                                .await?
+                        {
+                            return Ok(SharedOutcome::Retained);
+                        }
+                        db.claim_shared_output(operation, &save_dir, &name).await?;
+                        file.target
+                            .remove_shared(db, window, Arc::new(permit), residuals, operation)
+                            .await?;
+                        Ok(SharedOutcome::Removed)
+                    })
+                    .await??;
+                db.settle_shared_output(operation, &save_dir, &name, outcome)
+                    .await?;
+                Ok::<_, downloader::DownloadError>(())
             })
             .collect();
         let mut failed = 0;
@@ -17664,55 +17576,95 @@ impl DownloadManager {
     }
 
     /// 先取消整批，再以同一个截止时间等待退出；清理必须读取停写后的名字。
-    async fn stop_batch_downloads<'a>(&mut self, task_ids: &'a [String]) -> HashSet<&'a str> {
-        let mut handles = Vec::new();
+    async fn stop_batch_downloads<'a>(
+        &mut self,
+        task_ids: &'a [String],
+        retired: &mut Vec<(String, String)>,
+        deadline: tokio::time::Instant,
+    ) -> HashSet<&'a str> {
         for task_id in task_ids {
             #[cfg(feature = "bt")]
             self.integrity_checks.cancel(task_id);
             self.file_hash_jobs.cancel(task_id);
-            let handle = if let Some(entry) = self.active_tasks.get_mut(task_id) {
-                if let Some(discard) = &entry.hls_discard {
-                    discard.cancel();
-                }
-                entry.token.cancel();
-                entry.handle.take()
-            } else {
-                self.pending_pauses.get_mut(task_id).and_then(|pending| {
-                    if let Some(discard) = &pending.hls_discard {
-                        discard.cancel();
-                    }
-                    pending.resume_requested = false;
-                    pending.handle.take()
-                })
-            };
-            if let Some(handle) = handle {
-                handles.push((task_id.as_str(), handle));
-            }
+            self.runs.request_deletion(task_id);
         }
-        let deadline = tokio::time::Instant::now() + DELETE_HANDLE_WAIT;
         let mut timed_out = HashSet::new();
-        for (task_id, mut handle) in handles {
-            if wait_for_download_exit(&mut handle, deadline, "wait for batch deleted download")
-                .await
-            {
-                timed_out.insert(task_id);
-                if let Some(entry) = self.active_tasks.get_mut(task_id) {
-                    entry.handle = Some(handle);
-                } else if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-                    pending.handle = Some(handle);
+        for task_id in task_ids {
+            let stop = self.runs.control_db(&self.db, task_id).stop_key(task_id);
+            match self.runs.join_for_deletion(task_id, deadline).await {
+                Ok(Some(_)) => {
+                    self.task_limiters.remove(task_id);
+                    if let Some(stop) = stop {
+                        retired.push(stop);
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    timed_out.insert(task_id.as_str());
                 }
             }
         }
         timed_out
     }
 
+    // Deletion consumed the worker's terminal permit by joining it. Reconcile
+    // only surviving rows; the queued TaskDone is now stale. Use the reporter
+    // FIFO so a final sample cannot reopen a paused transfer in the host.
+    async fn publish_retained_stops(&self, stops: &[(String, String)]) {
+        match self.db.retained_stops(stops).await {
+            Ok(tasks) => self.emit_retained_stops(tasks).await,
+            Err(error) => {
+                crate::logger::report_error(
+                    "download-manager",
+                    "load retained download facts",
+                    &error,
+                );
+                // No rows have been emitted yet. Isolate a bad row and retry
+                // even a single transient failure under the same run fence.
+                for stop in stops {
+                    match self.db.retained_stops(std::slice::from_ref(stop)).await {
+                        Ok(tasks) => self.emit_retained_stops(tasks).await,
+                        Err(error) => crate::logger::report_error(
+                            "download-manager",
+                            "recheck retained download",
+                            &error,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn emit_retained_stops(&self, tasks: Vec<TaskInfo>) {
+        for task in tasks {
+            if self.runs.writer_generation(&task.task_id).is_some() {
+                continue;
+            }
+            let update = ProgressUpdate {
+                task_id: task.task_id.clone(),
+                status: task.status,
+                file_name: task.file_name.clone(),
+                save_dir: task.save_dir.clone(),
+                downloaded_bytes: task.downloaded_bytes,
+                total_bytes: task.total_bytes,
+                uploaded_bytes: task.uploaded_bytes,
+                seeding_time_secs: task.seeding_time_secs,
+                error_message: task.error_message.clone(),
+                ..Default::default()
+            };
+            if self.progress_tx.send(update).await.is_err() {
+                tracing::debug!("retained task progress receiver closed");
+            }
+            let _order = self.db.lock_event_order().await;
+            self.sink.emit(EngineEvent::TaskChanged(Box::new(task)));
+        }
+    }
+
     /// 删除等 worker 停止超时：记录保留并转入暂停。该 worker 是被取消的（不是用户暂停），
     /// 迟到的失败按「取消后暂停」收尾：无恢复请求时显示暂停，用户随后恢复则照常重试。
     async fn park_undeleted_worker(&mut self, task_id: &str, drain_freed_slot: bool) {
         Box::pin(self.pause_task_inner(task_id, false, drain_freed_slot, false)).await;
-        if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            pending.stop = PendingStop::PauseAfterCancel;
-        }
+        self.runs.park_after_cancel(task_id);
     }
 
     /// 批量删除收尾：腾出的并发槽只在最后统一调度一次。
@@ -17772,31 +17724,34 @@ impl DownloadManager {
             let flat_deletion = if is_bt {
                 use bt_downloader::FlatDeletionDisposition;
 
-                bt_downloader::FlatCompletionPaths::decode(
+                match bt_downloader::FlatCompletionPaths::decode(
                     &task.task_id,
                     facts.flat_journals.get(&task.task_id).map(String::as_str),
                 )
                 .and_then(|flat| flat_deletion_journal(flat, cleanup_bt_stage))
-                .map(|flat| {
-                    flat.map(|paths| {
+                {
+                    Ok(Some(paths)) => {
                         let disposition = if delete_outputs {
-                            let names = paths
-                                .tracked_deletion_names()
-                                .filter(|name| {
-                                    !unowned_path
-                                        && is_safe_file_name(name)
+                            let mut names = HashSet::new();
+                            if !unowned_path {
+                                for name in paths.tracked_deletion_names() {
+                                    if is_safe_file_name(name)
                                         && !claimed_by_other(&task, name)
-                                        && !self.output_name_reserved(&task.save_dir, name)
-                                })
-                                .map(str::to_owned)
-                                .collect();
+                                        && !self.output_name_reserved(&task.save_dir, name).await
+                                    {
+                                        names.insert(name.to_owned());
+                                    }
+                                }
+                            }
                             FlatDeletionDisposition::Files(names)
                         } else {
                             FlatDeletionDisposition::KeepOutputs
                         };
-                        (paths, disposition)
-                    })
-                })
+                        Ok(Some((paths, disposition)))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
+                }
             } else {
                 Ok(None)
             };
@@ -17813,40 +17768,45 @@ impl DownloadManager {
                 && !unowned_path
                 && is_safe_file_name(&task.file_name)
                 && !claimed_by_other(&task, &task.file_name);
-            let artifacts = if delete_outputs {
-                facts
-                    .artifacts
-                    .get(&task.task_id)
-                    .into_iter()
-                    .flatten()
-                    .filter(|name| is_safe_file_name(name) && !claimed_by_other(&task, name))
-                    .filter(|_name| {
-                        #[cfg(feature = "bt")]
-                        if let Ok(Some((paths, _))) = &flat_deletion {
-                            return !paths.tracks_deletion_name(_name);
-                        }
-                        true
-                    })
-                    .map(|name| PathBuf::from(&task.save_dir).join(name))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let mut artifacts = Vec::new();
+            if delete_outputs && let Some(names) = facts.artifacts.get(&task.task_id) {
+                for name in names {
+                    #[cfg(feature = "bt")]
+                    if let Ok(Some((paths, _))) = &flat_deletion
+                        && paths.tracks_deletion_name(name)
+                    {
+                        continue;
+                    }
+                    if is_safe_file_name(name)
+                        && !claimed_by_other(&task, name)
+                        && !self.output_name_reserved(&task.save_dir, name).await
+                    {
+                        artifacts.push(PathBuf::from(&task.save_dir).join(name));
+                    }
+                }
+            }
             let audio_paths = if delete_partials && !unowned_path {
                 let output_name = if delete_outputs {
                     task.audio_output_name.as_str()
                 } else {
                     ""
                 };
-                [task.audio_partial_name.as_str(), output_name].map(|name| {
+                let mut paths = [None, None];
+                for (slot, name) in paths
+                    .iter_mut()
+                    .zip([task.audio_partial_name.as_str(), output_name])
+                {
                     let base = cleanup_base_name(name);
-                    (is_safe_file_name(name)
+                    if is_safe_file_name(name)
                         && (delete_outputs || base != name)
                         && !claimed_by_other(&task, base)
                         && (base == name || !claimed_by_other(&task, name))
-                        && !self.output_name_reserved(&task.save_dir, base))
-                    .then(|| Path::new(&task.save_dir).join(name))
-                })
+                        && !self.output_name_reserved(&task.save_dir, base).await
+                    {
+                        *slot = Some(Path::new(&task.save_dir).join(name));
+                    }
+                }
+                paths
             } else {
                 [None, None]
             };
@@ -17857,13 +17817,18 @@ impl DownloadManager {
                 #[cfg(feature = "bt")]
                 flat_deletion,
                 mode,
+                pending_clear: task.file_clear_state == FileClearState::Pending,
                 owns_final: final_candidate
                     && can_remove_named_files
-                    && !self.output_name_reserved(&task.save_dir, &task.file_name),
+                    && !self
+                        .output_name_reserved(&task.save_dir, &task.file_name)
+                        .await,
                 checksum_claim: checksum_claim.cloned(),
                 owns_partial: partial_candidate
                     && can_remove_named_files
-                    && self.partial_name_available_for_cleanup(&task, checksum_claim)
+                    && self
+                        .partial_name_available_for_cleanup(&task, checksum_claim)
+                        .await
                     && !claimed_by_other(
                         &task,
                         &format!("{}{}", task.file_name, downloader::TEMP_EXT),
@@ -17888,27 +17853,88 @@ impl DownloadManager {
     /// 尾部一次 [`EngineEvent::QueuePositionsChanged`] + 一次
     /// [`EngineEvent::TasksSnapshot`]，N 任务恒定常数条消息（此前为 2N 条）。
     pub async fn batch_resume(&mut self, task_ids: &[String]) {
+        self.resume_batch_with_intent(task_ids, true).await;
+    }
+
+    async fn resume_batch_with_intent(&mut self, task_ids: &[String], manual: bool) {
+        match self.prepare_batch_resume(task_ids).await {
+            Ok(rows) => self.dispatch_batch_resume(task_ids, rows, manual).await,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "prepare batch resume", &error)
+            }
+        }
+    }
+
+    // Non-BT builds must retain reservations from a previous BT-capable host.
+    async fn pending_storage_ids(&self) -> Result<HashSet<String>, DbError> {
+        let mut pending = crate::task_edit::storage::pending_ids(&self.db).await?;
+        pending.extend(self.db.pending_removals().await?);
+        for (key, _) in self
+            .db
+            .list_config_with_prefix(crate::db::BT_MOVE_JOURNAL_PREFIX)
+            .await?
+        {
+            if let Some(id) = key.strip_prefix(crate::db::BT_MOVE_JOURNAL_PREFIX) {
+                pending.insert(id.to_owned());
+            }
+        }
+        Ok(pending)
+    }
+
+    async fn bt_move_pending(&self, task_id: &str) -> bool {
+        let key = format!("{}{task_id}", crate::db::BT_MOVE_JOURNAL_PREFIX);
+        match self.db.get_config(&key).await {
+            Ok(value) => value.is_some(),
+            Err(error) => {
+                crate::logger::report_error(
+                    "download-manager",
+                    "check pending BT operation",
+                    &error,
+                );
+                true
+            }
+        }
+    }
+
+    // 读取失败与空批不同。启动队列前完成全部取集，不得降级成逐个确认重放。
+    async fn prepare_batch_resume(
+        &self,
+        task_ids: &[String],
+    ) -> Result<HashMap<String, TaskInfo>, DbError> {
+        if task_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let relocating = self.pending_storage_ids().await?;
+        let rows = self.db.load_tasks_by_ids(task_ids).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|task| !relocating.contains(&task.task_id))
+            .map(|task| (task.task_id.clone(), task))
+            .collect())
+    }
+
+    async fn dispatch_batch_resume(
+        &mut self,
+        task_ids: &[String],
+        mut task_map: HashMap<String, TaskInfo>,
+        manual: bool,
+    ) {
         if task_ids.is_empty() {
             return;
         }
-
-        // Batch-load all task info to avoid N separate DB queries.
-        let task_map: HashMap<String, TaskInfo> = match self.db.load_tasks_by_ids(task_ids).await {
-            Ok(tasks) => tasks.into_iter().map(|t| (t.task_id.clone(), t)).collect(),
-            Err(e) => {
-                log_info!("[manager] batch_resume: load_tasks_by_ids error: {}", e);
-                // Fallback to per-task queries.
-                for tid in task_ids {
-                    self.resume_task(tid).await;
-                }
-                return;
-            }
-        };
-
         // 收集进入 pending_queue 排队的任务，循环后统一落库/广播。
         let mut queued: Vec<String> = Vec::new();
         for tid in task_ids {
-            if let Some(task_row) = task_map.get(tid.as_str()) {
+            if self.host_stopping() {
+                break;
+            }
+            if !self.restart_ready(tid).await {
+                continue;
+            }
+            if let Some(task_row) = task_map.remove(tid.as_str()) {
+                if task_row.status == 0 && !self.restart_admissible(tid).await {
+                    continue;
+                }
                 // 批量恢复 / 全部恢复不得静默重放非 GET 表单请求，避免耗尽一次性/限次配额；
                 // 用户需单条确认后再手动重试。
                 if !task_row.request_method.is_empty() {
@@ -17919,7 +17945,7 @@ impl DownloadManager {
                     );
                     continue;
                 }
-                if self.resume_task_with_row(tid, task_row.clone()).await {
+                if self.resume_task_with_row(tid, task_row, manual).await {
                     queued.push(tid.clone());
                 }
             }
@@ -18511,8 +18537,7 @@ impl DownloadManager {
         changes: &[(u32, u8)],
     ) -> Result<(), crate::bt_task_files::BtTaskOpError> {
         use crate::bt_task_files::{
-            BtTaskOpError, apply_priority_changes, file_levels, format_priority_table,
-            parse_priority_table, selection_from_levels,
+            BtTaskOpError, apply_priority_changes, file_levels, parse_priority_table,
         };
         let task = self
             .db
@@ -18532,71 +18557,44 @@ impl DownloadManager {
                 "the download has already completed".to_owned(),
             ));
         }
-        let Some(selection) = self.db.load_bt_selected_files(task_id).await? else {
+        let writer = self.runs.control_db(&self.db, task_id);
+        if self.bt_move_pending(task_id).await {
             return Err(BtTaskOpError::StateConflict(
-                "the files to download have not been chosen yet".to_owned(),
+                "the file selection is not available for changes".to_owned(),
             ));
-        };
-        let live = match &self.bt_session {
-            Some(bt) if bt.cached_handle(task_id).await.is_some() => {
-                Some(bt.set_file_priorities(task_id, changes).await?)
-            }
-            _ => None,
-        };
-        // 不在会话里的任务没有下载循环替它刷新进度：连同已下载量一起按新选择重算。
-        let (files, next, stored_progress) = match live {
-            Some((files, next)) => (Arc::new(files), next, None),
-            None => {
-                let layout = self.stored_bt_layout(&task).await?.ok_or_else(|| {
-                    BtTaskOpError::StateConflict("the torrent metadata is not known yet".to_owned())
-                })?;
-                let (levels_text, _renames) = self
-                    .db
-                    .get_task_bt_file_state(task_id)
-                    .await?
-                    .unwrap_or_default();
-                let current = file_levels(
-                    &layout.files,
-                    Some(&selection),
-                    &parse_priority_table(&levels_text),
-                );
-                let next = apply_priority_changes(&layout.files, &current, changes)?;
-                let progress = self.stored_bt_progress(&layout).await;
-                (Arc::new(layout.files.clone()), next, Some(progress))
-            }
-        };
-        let (indices, all) = selection_from_levels(&files, &next);
-        self.db
-            .save_bt_selected_files(task_id, &indices, all)
-            .await?;
-        self.db
-            .set_task_bt_file_priorities(task_id, &format_priority_table(&next))
-            .await?;
-        // 任务大小 = 选中文件之和（与启动下载时的口径一致）。
-        let wanted = |slot: usize| next.get(slot).is_some_and(|level| *level > 0);
-        let selected_total: u64 = files
-            .iter()
-            .enumerate()
-            .filter(|(slot, file)| !file.padding && wanted(*slot))
-            .map(|(_, file)| file.size)
-            .sum();
-        self.db
-            .update_task_total_bytes(task_id, i64::try_from(selected_total).unwrap_or(i64::MAX))
-            .await?;
-        if let Some(progress) = stored_progress {
-            let downloaded: u64 = progress
-                .iter()
-                .enumerate()
-                .filter(|(slot, _)| wanted(*slot))
-                .map(|(_, bytes)| *bytes)
-                .sum();
-            self.db
-                .update_task_progress(
-                    task_id,
-                    i64::try_from(downloaded.min(selected_total)).unwrap_or(i64::MAX),
-                )
-                .await?;
         }
+        if let Some(bt) = &self.bt_session
+            && bt.cached_handle(task_id).await.is_some()
+        {
+            return bt.set_file_priorities(task_id, changes, writer).await;
+        }
+        let revision = writer.bt_priority_revision(task_id).await?;
+        let selection = writer
+            .load_bt_selected_files(task_id)
+            .await?
+            .ok_or_else(|| {
+                BtTaskOpError::StateConflict(
+                    "the files to download have not been chosen yet".into(),
+                )
+            })?;
+        let layout = self.stored_bt_layout(&task).await?.ok_or_else(|| {
+            BtTaskOpError::StateConflict("the torrent metadata is not known yet".to_owned())
+        })?;
+        let (levels_text, _renames) = self
+            .db
+            .get_task_bt_file_state(task_id)
+            .await?
+            .ok_or(BtTaskOpError::NotFound)?;
+        let current = file_levels(
+            &layout.files,
+            Some(&selection),
+            &parse_priority_table(&levels_text),
+        );
+        let next = apply_priority_changes(&layout.files, &current, changes)?;
+        let progress = self.stored_bt_progress(&layout).await;
+        writer
+            .commit_bt_priorities(task_id, revision, &layout.files, &next, &progress)
+            .await?;
         Ok(())
     }
 
@@ -18692,7 +18690,7 @@ impl DownloadManager {
     #[cfg(feature = "bt")]
     pub async fn create_local_seed(
         &mut self,
-        plan: crate::bt_local_seed::LocalSeedPlan,
+        plan: crate::bt_local_seed::LocalSeedRegistration,
         queue_id: String,
         options: crate::bt_local_seed::LocalSeedOptions,
     ) -> Result<String, crate::bt_local_seed::LocalSeedError> {
@@ -18732,77 +18730,44 @@ impl DownloadManager {
             }
         }
         let task_id = Uuid::now_v7().to_string();
-        self.db
-            .insert_task(
-                &task_id,
-                "torrent-file://local",
-                &plan.file_name,
-                &plan.save_dir,
-                1,
-                plan.total_bytes,
-                "",
-                &queue_id,
-                "",
-                3,
-            )
+        let task = creation::insert_seed(&self.db, &task_id, &plan, &queue_id, options)
             .await
             .map_err(db_error)?;
-        self.db
-            .update_task_directory(&task_id, plan.is_directory)
-            .await
-            .map_err(db_error)?;
-        self.db
-            .save_torrent_file_bytes(&task_id, &plan.torrent_bytes)
-            .await
-            .map_err(db_error)?;
-        self.db
-            .update_task_progress(&task_id, plan.total_bytes)
-            .await
-            .map_err(db_error)?;
-        self.db
-            .update_task_status(&task_id, 3, "")
-            .await
-            .map_err(db_error)?;
-        if options.unlimited {
-            self.db
-                .set_task_seed_limits(&task_id, -1, -1, -1, -1, 0)
-                .await
-                .map_err(db_error)?;
-        }
-        if options.super_seeding {
-            self.db
-                .set_task_super_seeding(&task_id, true)
-                .await
-                .map_err(db_error)?;
-        }
-        let stopped = SeedingStopReason::UserStopped;
-        self.db
-            .update_task_seeding_status(&task_id, stopped.as_i32(), stopped.message())
-            .await
-            .map_err(db_error)?;
-        let task = self
-            .db
-            .load_task_by_id(&task_id)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| LocalSeedError::Operation("local seed task vanished".to_owned()))?;
         self.sink
             .emit(EngineEvent::TaskChanged(Box::new(task.clone())));
-        if options.skip_check {
-            // 会话是惰性创建的：先拉起，免得「跳过校验」登记落空。
-            if self.bt_session.is_none() {
-                self.ensure_bt_session().await.map_err(|error| {
-                    LocalSeedError::Operation(format!("BT session init failed: {error}"))
-                })?;
+        // Registration has committed. A mount failure belongs to this ID;
+        // returning a failed creation here would invite a second registration.
+        let failure = if self.bt_session.is_none()
+            && let Err(error) = self.ensure_bt_session().await
+        {
+            Some(format!("BT session init failed: {error:#}"))
+        } else {
+            let started = if let Some(bt) = self.bt_session.clone() {
+                self.bt_paused_idle_since = None;
+                matches!(
+                    self.start_seed_mount(bt, &task, Some((plan, options.skip_check)))
+                        .await,
+                    ReseedStart::Started
+                )
+            } else {
+                false
+            };
+            (!started).then(|| "failed to start seeding".to_owned())
+        };
+        if let Some(message) = failure {
+            if let Err(error) = self
+                .db
+                .update_task_seeding_status(&task_id, task.seeding_status, &message)
+                .await
+            {
+                crate::logger::report_error(
+                    "download-manager",
+                    "persist local seed mount failure",
+                    &error,
+                );
             }
-            if let Some(bt) = &self.bt_session {
-                bt.skip_next_check(&task_id).await;
-            }
-        }
-        if !self.try_resume_seeding(&task_id, &task).await {
-            return Err(LocalSeedError::Operation(
-                "failed to start seeding".to_owned(),
-            ));
+            self.emit_progress_from_db(&task_id, 3, task.seeding_status, &message, 0)
+                .await;
         }
         Ok(task_id)
     }
@@ -18815,10 +18780,21 @@ impl DownloadManager {
     /// 中途崩溃残留的排队态由下次启动的 `reset_stale_seeding` 兜底。
     #[cfg(feature = "bt")]
     async fn spawn_reseed_from_disk(
-        &self,
+        &mut self,
         bt: Arc<SharedBtSession>,
         task: &TaskInfo,
     ) -> ReseedStart {
+        self.start_seed_mount(bt, task, None).await
+    }
+
+    #[cfg(feature = "bt")]
+    async fn start_seed_mount(
+        &mut self,
+        bt: Arc<SharedBtSession>,
+        task: &TaskInfo,
+        initial: Option<(crate::bt_local_seed::LocalSeedRegistration, bool)>,
+    ) -> ReseedStart {
+        let activity = self.borrow_seed_mount_activity();
         let stopped_status = task.seeding_status;
         let stopped_message = task.seeding_message.clone();
         let task_id = task.task_id.clone();
@@ -18847,19 +18823,19 @@ impl DownloadManager {
             }
             TorrentSource::TorrentFileBytes(bytes)
         };
-        // 文件选择：completed 任务必然确认过；子集烘焙进 add options。
-        let only_files = match self
-            .db
-            .load_bt_selected_files(&task_id)
-            .await
-            .unwrap_or(None)
-        {
-            Some(list) if !list.is_empty() => Some(
+        // A damaged subset must not widen to all files. Legacy completed rows
+        // without a selection can only use the read-only verification path.
+        let only_files = match self.db.load_bt_selected_files(&task_id).await {
+            Ok(Some(list)) if !list.is_empty() => Some(
                 list.into_iter()
-                    .map(|i| i.max(0) as usize)
-                    .collect::<Vec<usize>>(),
+                    .map(|index| index as usize)
+                    .collect::<Vec<_>>(),
             ),
-            _ => None,
+            Ok(_) => None,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "read seeding selection", &error);
+                return ReseedStart::DecidedStop;
+            }
         };
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
         // 路径打开、未选文件路由到边车 blob，不在 save_dir 重建任何占位
@@ -18918,17 +18894,29 @@ impl DownloadManager {
         let grace = self.retention_grace.clone();
         let grace_period = self.retention_grace_period;
         bt.clone().runtime_handle().spawn(async move {
+            let _activity = activity;
             let _reseed_guard = reseed_guard;
-            let readd = tokio::select! {
-                () = closing.cancelled() => return,
-                result = bt.readd_for_seeding(
+            let mount = async {
+                if initial.is_some() && parts_factory.is_some() {
+                    return Err("unexpected sidecar on first seed mount".to_owned());
+                }
+                let add = bt.readd_for_seeding(
                     &task_id,
                     source,
                     output_folder,
                     only_files,
                     upload_limit_bps,
                     parts_factory,
-                ) => result,
+                );
+                match initial {
+                    Some((plan, skip)) => plan.mount(&bt, &task_id, skip, add).await,
+                    None => add.await,
+                }
+            };
+            let readd = tokio::select! {
+                biased;
+                () = closing.cancelled() => return,
+                result = mount => result,
             };
             if closing.is_cancelled() {
                 return;
@@ -18941,14 +18929,13 @@ impl DownloadManager {
                     // 注册做种成幽灵条目（占做种位、阻止 BT 会话释放）。
                     // 句柄已在 readd 内 store：pending 若写得更晚，由 manager
                     // 删除路径的「二次检查」兜底消费，两侧合并闭合竞态窗口。
-                    if let Some(del_files) = bt.take_pending_delete(&task_id).await {
-                        log_info!(
-                            "[manager] reseed {}: pending delete applied after local-data check (delete_files={})",
-                            task_id,
-                            del_files
-                        );
-                        if let Err(error) = bt.delete_task(&task_id, del_files).await {
-                            crate::logger::report_error("download-manager", "delete reseed handle", &error);
+                    if bt.take_pending_delete(&task_id).await {
+                        if let Err(error) = bt.detach_task(&task_id).await {
+                            crate::logger::report_error(
+                                "download-manager",
+                                "delete reseed handle",
+                                &error,
+                            );
                         }
                         return;
                     }
@@ -18974,9 +18961,14 @@ impl DownloadManager {
                                 if let Some(seed) = bt.unregister_seeder(&task_id).await
                                     && let Err(error) = db
                                         .set_task_seeding_time(&task_id, seed.seed_time_secs)
-                                        .await {
-                                        crate::logger::report_error("download-manager", "persist task state", &error);
-                                    }
+                                        .await
+                                {
+                                    crate::logger::report_error(
+                                        "download-manager",
+                                        "persist task state",
+                                        &error,
+                                    );
+                                }
                                 // 写库前就进宽限：写完到发出停止帧之间的清理也不能删。
                                 grace.hold([task_id.as_str()], grace_period);
                                 if let Err(error) = db
@@ -18985,8 +18977,13 @@ impl DownloadManager {
                                         stopped_status,
                                         &stopped_message,
                                     )
-                                    .await {
-                                    crate::logger::report_error("download-manager", "persist task state", &error);
+                                    .await
+                                {
+                                    crate::logger::report_error(
+                                        "download-manager",
+                                        "persist task state",
+                                        &error,
+                                    );
                                 } else {
                                     request_retention_purge(&purge_tx);
                                 }
@@ -19002,10 +18999,21 @@ impl DownloadManager {
                             }
                             if let Err(error) = db
                                 .set_task_seeding_active(&task_id, chrono::Local::now().timestamp())
-                                .await {
-                                crate::logger::report_error("download-manager", "persist seeding state", &error);
-                                if let Err(rollback_error) = rollback_seeding_registration(&bt, &db, &task_id).await {
-                                    crate::logger::report_error("download-manager", "roll back seeding activation", &rollback_error);
+                                .await
+                            {
+                                crate::logger::report_error(
+                                    "download-manager",
+                                    "persist seeding state",
+                                    &error,
+                                );
+                                if let Err(rollback_error) =
+                                    rollback_seeding_registration(&bt, &db, &task_id).await
+                                {
+                                    crate::logger::report_error(
+                                        "download-manager",
+                                        "roll back seeding activation",
+                                        &rollback_error,
+                                    );
                                 }
                                 return;
                             }
@@ -19014,9 +19022,19 @@ impl DownloadManager {
                         }
                         SeedingRegistration::Queued => {
                             if let Err(error) = db.set_task_seeding_queued(&task_id).await {
-                                crate::logger::report_error("download-manager", "persist seeding state", &error);
-                                if let Err(rollback_error) = rollback_seeding_registration(&bt, &db, &task_id).await {
-                                    crate::logger::report_error("download-manager", "roll back seeding activation", &rollback_error);
+                                crate::logger::report_error(
+                                    "download-manager",
+                                    "persist seeding state",
+                                    &error,
+                                );
+                                if let Err(rollback_error) =
+                                    rollback_seeding_registration(&bt, &db, &task_id).await
+                                {
+                                    crate::logger::report_error(
+                                        "download-manager",
+                                        "roll back seeding activation",
+                                        &rollback_error,
+                                    );
                                 }
                                 return;
                             }
@@ -19035,16 +19053,21 @@ impl DownloadManager {
                     log_info!("[manager] reseed {}: {}", task_id, msg);
                     // 校验窗口期若有删除请求，torrent 已在 readd 失败路径中
                     // 移出会话——只需清掉挂起的 pending 条目（防残留）。
-                    if let Some(delete_files) = bt.take_pending_delete(&task_id).await {
-                        tracing::debug!(delete_files, "cleared pending deletion after reseed failed");
+                    if bt.take_pending_delete(&task_id).await {
+                        tracing::debug!("cleared pending deletion after reseed failed");
                     }
                     // 回退停止态：状态码保留原停止原因，说明换成失败原因。
                     // 写库前就进宽限：写完到发出停止帧之间的清理也不能删。
                     grace.hold([task_id.as_str()], grace_period);
                     if let Err(error) = db
                         .update_task_seeding_status(&task_id, stopped_status, &msg)
-                        .await {
-                        crate::logger::report_error("download-manager", "persist task state", &error);
+                        .await
+                    {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "persist task state",
+                            &error,
+                        );
                     } else {
                         request_retention_purge(&purge_tx);
                     }
@@ -19059,7 +19082,15 @@ impl DownloadManager {
     ///
     /// 返回 `true` = 任务已进入 `pending_queue` 排队。本函数不发任何事件：
     /// 状态持久化与广播由调用方 [`Self::batch_resume`] 在循环后统一完成。
-    async fn resume_task_with_row(&mut self, task_id: &str, task_row: TaskInfo) -> bool {
+    async fn resume_task_with_row(
+        &mut self,
+        task_id: &str,
+        task_row: TaskInfo,
+        manual: bool,
+    ) -> bool {
+        if self.retries.awaiting_decision(task_id) || self.edit_jobs.is_running(task_id) {
+            return false;
+        }
         if self.bt_move_running(task_id) {
             log_info!(
                 "[manager] resume {} ignored: its data is being moved",
@@ -19067,20 +19098,11 @@ impl DownloadManager {
             );
             return false;
         }
-        // 批量手动 resume 与单任务 resume_task 语义对齐：用户手动恢复应重置
-        // 自动重试计数，给一个全新的重试配额。否则一个已耗尽配额的任务被批量
-        // 恢复后，下次可重试错误会立刻命中"已耗尽"分支、停在 error，与单任务
-        // 手动恢复行为不一致（BUG-BATCH-RESUME-NO-RETRY-RESET）。
-        self.auto_retry_counts.remove(task_id);
-        #[cfg(feature = "plugins")]
-        self.intercept_retry_counts.remove(task_id);
-        self.retry_unschedule(task_id);
-        if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            pending.resume_requested = true;
+        if self.runs.request_resume(task_id) {
             return false;
         }
 
-        if self.active_tasks.contains_key(task_id) {
+        if self.runs.active(task_id) {
             if self.has_pending_resolve(task_id) {
                 return false;
             }
@@ -19089,33 +19111,36 @@ impl DownloadManager {
             if task_row.status != 4 {
                 return false; // still active, or completion pending — do not interrupt
             }
-            log_info!(
-                "[manager] resume_task {}: stale active_tasks entry (failed in DB) — force-removing",
-                task_id
-            );
-            self.active_tasks.remove(task_id);
+            if self.runs.defer_failed_retry(task_id) {
+                return false;
+            }
         }
 
         if self.pending_queue.iter().any(|q| q.task_id == task_id) {
             return false;
         }
 
-        if self.resume_completed(task_id, &task_row).await {
+        if self.host_stopping()
+            || self.resume_completed(task_id, &task_row).await
+            || !self.accept_resume(task_id, task_row.status, manual).await
+        {
             return false;
         }
 
         let is_bt = is_bt_url(&task_row.url);
         let queue_id = task_row.queue_id.clone();
 
-        if is_bt || (self.has_capacity() && self.has_queue_capacity(&queue_id)) {
-            self.do_resume_task(task_id).await;
+        if let Some(receipt) = self.admit_transfer(is_bt, &queue_id) {
+            self.do_resume_task(task_id, receipt).await;
             self.drain_queue().await;
+            false
+        } else if self.host_stopping() {
             false
         } else {
             log_info!(
                 "[manager] queuing resume for task {} (active={}, max={}, queue={})",
                 task_id,
-                self.active_tasks.len(),
+                self.runs.active_count(),
                 self.max_concurrent,
                 queue_id
             );
@@ -19154,14 +19179,33 @@ impl DownloadManager {
     /// 优先任务被暂停时，Boost 让位暂停的任务保持暂停（丢弃登记），而不是被
     /// 恢复——否则用户点全部暂停反而会拉起一批任务。
     pub async fn batch_pause_all(&mut self, task_ids: &[String]) {
-        self.batch_pause_impl(task_ids, false, FailedPause::RetryPending)
+        let mut ids = match self.db.failed_in_scope(None).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "read stop-all failures", &error);
+                return;
+            }
+        };
+        ids.extend_from_slice(task_ids);
+        self.pause_host_tasks(&ids).await;
+    }
+
+    /// Pause only this host's tasks without restoring unrelated Boost yielders.
+    ///
+    /// ```no_run
+    /// # async fn stop(manager: &mut fluxdown_engine::download_manager::DownloadManager) {
+    /// manager.pause_host_tasks(&["local".to_owned()]).await;
+    /// # }
+    /// ```
+    pub async fn pause_host_tasks(&mut self, ids: &[String]) {
+        self.batch_pause_impl(ids, false, FailedPause::RetryPending)
             .await;
     }
 
     /// 正在等待自动重试（或备用链路重试）的失败任务。「全部暂停」/ 停止队列
     /// 必须把它们纳入作用对象，否则暂停后重试到点又把任务拉起来。
     pub fn retry_pending_task_ids(&self) -> Vec<String> {
-        self.retry_scheduled.keys().cloned().collect()
+        self.retries.pending_task_ids()
     }
 
     async fn batch_pause_impl(
@@ -19174,6 +19218,9 @@ impl DownloadManager {
             return;
         }
         let idset: HashSet<&str> = task_ids.iter().map(|s| s.as_str()).collect();
+        for id in &idset {
+            self.edit_jobs.cancel(id);
+        }
         // 优先任务在本批内：先摘掉 Boost 登记，避免 pause_task_inner 的 Boost
         // 守卫在循环中途无条件恢复 auto-paused 任务（其中可能正属于刚停止的队列）。
         let boost_released: Option<Vec<String>> = if self
@@ -19199,11 +19246,15 @@ impl DownloadManager {
             }
             if let Err(e) = self.db.update_tasks_status_batch(&queued, 2).await {
                 log_info!("[manager] batch_pause: persist paused error: {}", e);
+            } else {
+                for id in &queued {
+                    self.restart_admissions.remove(id);
+                }
             }
         }
         let active: Vec<String> = self
-            .active_tasks
-            .keys()
+            .runs
+            .active_ids()
             .filter(|id| idset.contains(id.as_str()))
             .cloned()
             .collect();
@@ -19253,7 +19304,7 @@ impl DownloadManager {
         let failed_paused = self.pause_failed_batch(&candidates, failed_scope).await;
         if let Some(paused) = boost_released {
             if restore_boost_paused {
-                self.restore_boost_paused_after_batch(paused, &idset).await;
+                self.restore_boost_paused(paused, &idset).await;
             } else {
                 log_info!(
                     "[manager] batch_pause_all: boost cancelled, {} auto-paused task(s) stay paused",
@@ -19284,10 +19335,25 @@ impl DownloadManager {
     async fn pause_failed_batch(&mut self, candidates: &[&str], scope: FailedPause) -> bool {
         let mut failed: Vec<String> = Vec::new();
         for &id in candidates {
-            if scope == FailedPause::RetryPending && !self.retry_scheduled.contains_key(id) {
-                continue;
-            }
             match self.db.load_task_by_id(id).await {
+                Ok(Some(task))
+                    if task.status == 4
+                        && scope == FailedPause::RetryPending
+                        && !self.retries.is_pending(id) =>
+                {
+                    match self.db.block_retry_cycle(id).await {
+                        Ok(()) => {
+                            self.retries.block_cycle(id);
+                            #[cfg(feature = "plugins")]
+                            self.retry_callbacks.remove(id);
+                        }
+                        Err(error) => crate::logger::report_error(
+                            "download-manager",
+                            "revoke failed retry",
+                            &error,
+                        ),
+                    }
+                }
                 Ok(Some(task)) if task.status == 4 => failed.push(task.task_id),
                 Ok(_) => {}
                 Err(error) => {
@@ -19303,7 +19369,9 @@ impl DownloadManager {
             return false;
         }
         for id in &failed {
-            self.retry_unschedule(id);
+            self.retries.cancel(id);
+            #[cfg(feature = "plugins")]
+            self.retry_callbacks.remove(id);
             self.auto_failover_pending.remove(id);
         }
         true
@@ -19311,15 +19379,11 @@ impl DownloadManager {
 
     /// 批量暂停取消 Boost 后恢复让位任务：跳过本批内的任务、已完成的任务和
     /// 所在队列已停止的任务（与 `resume_all_eligible` 的准入一致）。
-    async fn restore_boost_paused_after_batch(
-        &mut self,
-        paused: Vec<String>,
-        idset: &HashSet<&str>,
-    ) {
-        let candidates: Vec<String> = paused
-            .into_iter()
-            .filter(|id| !idset.contains(id.as_str()))
-            .collect();
+    async fn restore_boost_paused(&mut self, paused: Vec<String>, idset: &HashSet<&str>) {
+        let mut candidates = paused;
+        if !idset.is_empty() {
+            candidates.retain(|id| !idset.contains(id.as_str()));
+        }
         if candidates.is_empty() {
             return;
         }
@@ -19335,22 +19399,60 @@ impl DownloadManager {
             let Some(t) = info.get(id.as_str()) else {
                 continue;
             };
-            if t.status == 3 {
+            // Boost restoration is automatic, not consent to replay a form.
+            if t.status == 3 || !t.request_method.is_empty() {
                 continue;
             }
-            let running = self
-                .queues
-                .get(t.queue_id.as_str())
-                .map(|q| q.is_running)
-                .unwrap_or(true);
-            if running {
-                self.resume_task(id).await;
+            if admission::running(&self.queues, &t.queue_id) {
+                self.resume_task_inner(id).await;
             }
         }
     }
 
     /// 取消所有在途任务并等待下载 task 与 BT/DHT 持久化退出。
     pub async fn shutdown(&mut self) {
+        let done = self.done_rx.take();
+        if let Err(error) = self.stop_workers(done).await {
+            tracing::error!(%error, "download shutdown incomplete");
+        }
+    }
+
+    /// Drain terminal receipts while joining workers. Do not run scheduling
+    /// callbacks after the host has closed admission.
+    ///
+    /// ```no_run
+    /// # async fn stop(manager: &mut fluxdown_engine::download_manager::DownloadManager) -> Result<(), String> {
+    /// let done = manager.take_done_rx();
+    /// manager.stop_workers(done).await
+    /// # }
+    /// ```
+    pub async fn stop_workers(
+        &mut self,
+        mut done: Option<mpsc::Receiver<TaskDone>>,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        let stop = self.shutdown_inner(deadline);
+        tokio::pin!(stop);
+        if let Some(rx) = &mut done {
+            loop {
+                tokio::select! {
+                    result = &mut stop => return result,
+                    receipt = rx.recv() => if receipt.is_none() { break; },
+                }
+            }
+        }
+        stop.await
+    }
+
+    async fn shutdown_inner(&mut self, deadline: tokio::time::Instant) -> Result<(), String> {
+        #[cfg(feature = "bt")]
+        self.integrity_checks.cancel_all();
+        self.file_hash_jobs.cancel_all();
+        self.edit_jobs.cancel_all();
+        self.retries.shutdown();
+        self.restart_wakes.clear();
+        self.restart_admissions.clear();
+        self.runs.cancel_all();
         // The actor stops consuming plugin retry events when shutdown begins.
         // Diagnose unresolved failures without waiting for, or classifying
         // as terminal, a retry decision the actor has not processed.
@@ -19362,29 +19464,16 @@ impl DownloadManager {
                 log_pending_task_failure(&task, pending.generation, "shutdown");
             }
         }
-        // 做种时长平时只在状态迁移/顺带写/30 分钟兜底时落库，正常关机在此结算。
+        // 余额排空和下载 worker 共享退出截止点，不中断已提交的事务。
         #[cfg(feature = "bt")]
-        self.flush_seed_times().await;
-        #[cfg(feature = "bt")]
-        self.integrity_checks.cancel_all();
-        self.file_hash_jobs.cancel_all();
-        let mut handles = Vec::new();
-        for (_task_id, entry) in self.active_tasks.drain() {
-            entry.token.cancel();
-            if let Some(handle) = entry.handle {
-                handles.push(handle);
-            }
-        }
+        self.flush_seed_times(deadline).await;
+        let handles = self.runs.shutdown();
+        #[cfg(all(feature = "bt", feature = "plugins"))]
+        self.archive_workers.drain().await;
         self.pending_queue.clear();
         // 整体等待设上限（小于 daemon 的 10s 关停超时）：个别 spawn 卡住时不能拖死
         // 关停流程，使 actor 被整体 abort 而来不及落盘活动日志。
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-        for mut handle in handles {
-            if wait_for_download_exit(&mut handle, deadline, "wait for download shutdown").await {
-                handle.abort();
-                tracing::debug!("download shutdown deadline reached; worker aborted");
-            }
-        }
+        let retired = self.runs.join_shutdown(handles, deadline).await;
         #[cfg(feature = "bt")]
         if let Some(bt) = self.bt_session.take()
             && let Err(error) = tokio::task::spawn_blocking(move || match Arc::try_unwrap(bt) {
@@ -19402,15 +19491,17 @@ impl DownloadManager {
         // BT 会话已关停（含其 Disconnected 回调）：停泵并做防吸血最终落库。
         #[cfg(feature = "bt")]
         self.bt_guard.shutdown().await;
+        if !retired {
+            return Err("download writer retirement not confirmed".into());
+        }
+        Ok(())
     }
 }
 
 impl Drop for DownloadManager {
     fn drop(&mut self) {
         // Cancel all active downloads (non-blocking, just sets atomic flags).
-        for (_tid, entry) in self.active_tasks.drain() {
-            entry.token.cancel();
-        }
+        self.runs.cancel_all();
         self.pending_queue.clear();
         #[cfg(feature = "bt")]
         self.integrity_checks.cancel_all();
@@ -19484,6 +19575,7 @@ impl DownloadManager {
             log_info!("[manager] insert_queue error: {}", e);
             return;
         }
+        self.webhook.register_queue(&id);
         // Sync in-memory cache.
         self.queues.insert(
             id.clone(),
@@ -19569,37 +19661,28 @@ impl DownloadManager {
 
     /// Delete a named queue (tasks move to the builtin main queue) and
     /// broadcast.  Builtin queues (`main`/`later`) are protected.
-    pub async fn delete_queue(&mut self, queue_id: String) {
-        if is_builtin_queue(&queue_id) {
-            log_info!(
-                "[manager] delete_queue: builtin '{}' is protected",
-                queue_id
-            );
-            return;
-        }
-        let moved_ids = match self.db.delete_queue(&queue_id).await {
-            Ok(ids) => ids,
-            Err(e) => {
-                log_info!("[manager] delete_queue error: {}", e);
-                return;
-            }
-        };
+    pub async fn delete_queue(
+        &mut self,
+        queue_id: String,
+    ) -> Result<Option<HashMap<String, String>>, crate::db::DbError> {
+        let deletion = self.db.delete_queue(&queue_id).await?;
+        self.webhook.revoke_queue(&queue_id);
         // DB 已把任务迁到主队列；调度缓存和事件流必须在同一操作内跟进。
-        for entry in self.active_tasks.values_mut() {
-            if entry.queue_id == queue_id {
-                entry.queue_id = MAIN_QUEUE_ID.to_owned();
-            }
-        }
-        for pending in self.pending_pauses.values_mut() {
-            if pending.queue_id == queue_id {
-                pending.queue_id = MAIN_QUEUE_ID.to_owned();
-            }
-        }
+        let retired_kbps = self.queues.get(&queue_id).map_or(0, |q| q.speed_limit_kbps);
+        self.runs.reassign_queue(&queue_id, MAIN_QUEUE_ID);
         self.pending_queue.reassign_queue(&queue_id, MAIN_QUEUE_ID);
+        for id in &deletion.members {
+            self.retries.move_to_queue(id, MAIN_QUEUE_ID);
+        }
+        self.sync_queue_occupancy();
         self.queues.remove(&queue_id);
-        self.queue_limiters.remove(&queue_id);
-        self.schedule_fired.retain(|(qid, _), _| qid != &queue_id);
-        for task_id in moved_ids {
+        if let Some(limiter) = self.queue_limiters.remove(&queue_id) {
+            self.retired_limits.retain(|(binding, _)| binding.is_live());
+            self.retired_limits.push((limiter.binding(), retired_kbps));
+        }
+        self.schedule_through.remove(&queue_id);
+        self.queue_revisions.remove(&queue_id);
+        for task_id in deletion.members {
             self.sink.emit(EngineEvent::TaskQueueChanged {
                 task_id,
                 queue_id: MAIN_QUEUE_ID.to_owned(),
@@ -19614,6 +19697,7 @@ impl DownloadManager {
         self.send_tasks_snapshot().await;
         log_info!("[manager] deleted queue: {}", queue_id);
         self.send_all_queues().await;
+        Ok(deletion.config)
     }
 
     // -----------------------------------------------------------------------
@@ -19637,6 +19721,22 @@ impl DownloadManager {
     /// `archive_metadata` 为组级来源信息，插件只在组根调用一次。
     /// 清单为空或持久化失败时返回 `None`。
     pub async fn create_task_group(&mut self, spec: CreateGroupSpec) -> Option<GroupCreation> {
+        match self.admit_task_group(spec).await {
+            Ok(created) => Some(created),
+            Err(error) => {
+                crate::logger::report_error("download-manager", "create group", &error);
+                None
+            }
+        }
+    }
+
+    /// Preserve an unknown commit outcome for hosts that report creation errors.
+    pub async fn admit_task_group(
+        &mut self,
+        spec: CreateGroupSpec,
+    ) -> Result<GroupCreation, DbError> {
+        crate::category_route::validate_directory(&spec.base_save_dir)
+            .map_err(DbError::InvalidConfig)?;
         if let [item] = spec.items.as_slice() {
             return self
                 .create_manifest_task(&spec, item)
@@ -19644,7 +19744,7 @@ impl DownloadManager {
                 .map(GroupCreation::Task);
         }
         if spec.items.is_empty() {
-            return None;
+            return Err(DbError::InvalidConfig("empty manifest".into()));
         }
         let common_dir =
             group_dirs::common_member_dir(spec.items.iter().map(|item| item.rel_path.as_str()));
@@ -19663,51 +19763,45 @@ impl DownloadManager {
             let interceptor = self
                 .task_interceptor("", &spec.source_url, &spec.source_url)
                 .await;
-            group_save_dir = crate::category_route::archive_group_root(
+            group_save_dir = match crate::category_route::archive_group_root(
+                &self.db,
                 &group_save_dir,
-                &group_name,
-                &item_names,
-                &spec.source_url,
-                spec.archive_metadata.as_ref(),
+                crate::category_route::ArchiveGroup {
+                    name: &group_name,
+                    items: &item_names,
+                    source: &spec.source_url,
+                    metadata: spec.archive_metadata.as_ref(),
+                },
                 &route,
                 interceptor.as_ref(),
             )
-            .await;
+            .await
+            {
+                Ok(directory) => directory,
+                Err(error) => return Err(DbError::InvalidConfig(error.to_string())),
+            };
         }
         let group_base_dir = group_save_dir;
         let group_save_dir = group_dirs::join_member_dir(&group_base_dir, &common_dir);
         let group_id = Uuid::new_v4().to_string();
-        if let Err(e) = self
-            .db
-            .insert_group(
-                &group_id,
-                &group_name,
-                &spec.source_url,
-                &group_save_dir,
-                &group_base_dir,
-            )
-            .await
-        {
-            log_info!("[manager] insert_group error: {}", e);
-            return None;
-        }
-        // 抑制逐成员广播：N 成员的 create_task 各发一条 TaskProgress + 每次
-        // 排队一条全量队列位置（O(N²) 载荷）；尾部快照 + 单次位置广播覆盖。
-        self.suppress_bulk_broadcasts = true;
-        let mut task_ids = Vec::with_capacity(spec.items.len());
-        for item in &spec.items {
-            let rel_path = group_dirs::strip_member_dir(&item.rel_path, common_dir.len());
-            let save_dir = if rel_path.is_empty() {
-                group_save_dir.clone()
-            } else {
-                PathBuf::from(&group_save_dir)
-                    .join(&rel_path)
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let direct = item.is_direct();
-            let task_id = self
-                .create_task(NewTaskSpec {
+        let member_dirs: Vec<_> = spec
+            .items
+            .iter()
+            .map(|item| {
+                let rel = group_dirs::strip_member_dir(&item.rel_path, common_dir.len());
+                join_manifest_path(&group_save_dir, &rel)
+            })
+            .collect();
+        let destinations =
+            std::iter::once(group_save_dir.as_str()).chain(member_dirs.iter().map(String::as_str));
+        self.db.hold_destinations(destinations).await?;
+        let members = spec
+            .items
+            .iter()
+            .zip(member_dirs)
+            .map(|(item, save_dir)| {
+                let direct = item.is_direct();
+                NewTaskSpec {
                     url: item.member_url(&spec),
                     save_dir,
                     file_name: item.file_name.clone(),
@@ -19737,16 +19831,41 @@ impl DownloadManager {
                     // 在这里显式无人值守。
                     unattended_selection: direct,
                     ..Default::default()
-                })
-                .await;
-            task_ids.push(task_id);
-        }
+                }
+            })
+            .collect();
+        let group = crate::db::CreationEffect::Group {
+            id: &group_id,
+            receipt: String::new(),
+            name: &group_name,
+            source: &spec.source_url,
+            directory: &group_save_dir,
+            base: &group_base_dir,
+        };
+        self.suppress_bulk_broadcasts = true;
+        let result = self
+            .create_tasks_inner(
+                None,
+                members,
+                CreationAnnounce::Single,
+                false,
+                None,
+                Some(group),
+            )
+            .await;
         self.suppress_bulk_broadcasts = false;
+        let task_ids = result?
+            .into_iter()
+            .map(|outcome| match outcome {
+                BatchItemOutcome::Created(id) => Some(id),
+                BatchItemOutcome::Existing(_) | BatchItemOutcome::Rejected(_) => None,
+            })
+            .collect();
         // 逐成员抑制后统一广播一次队列位置（此前每入队一个成员就全量广播一次）。
         self.broadcast_queue_positions();
         self.send_tasks_snapshot().await;
         self.send_all_groups().await;
-        Some(GroupCreation::Group { group_id, task_ids })
+        Ok(GroupCreation::Group { group_id, task_ids })
     }
 
     /// 清单只选了一个条目：建普通任务，落在 `基础目录/rel_path`。无子路径时沿用分类路由
@@ -19756,7 +19875,7 @@ impl DownloadManager {
         &mut self,
         spec: &CreateGroupSpec,
         item: &GroupItemSpec,
-    ) -> Option<String> {
+    ) -> Result<String, DbError> {
         let rel_path = group_dirs::strip_member_dir(&item.rel_path, 0);
         let category_route = if rel_path.is_empty() {
             spec.category_route.clone().map(|mut route| {
@@ -19821,7 +19940,9 @@ impl DownloadManager {
             category_route,
             ..Default::default()
         };
-        self.create_single_task(task, true).await.map(|(id, _)| id)
+        self.create_single_task(task, true, None)
+            .await
+            .map(|(id, _)| id)
     }
 
     /// 暂停组内成员（批量路径：排队成员批量摘除落库、活跃成员逐个取消，
@@ -19884,8 +20005,10 @@ impl DownloadManager {
         group_id: &str,
         delete_files: bool,
     ) -> Result<BatchDeleteOutcome, crate::db::DbError> {
+        let deadline = tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT;
         let ids = self.db.group_member_ids(group_id).await?;
-        self.delete_tasks_batch(&ids, delete_files).await
+        self.delete_batch(&ids, BatchDeleteMode::for_removal(delete_files), deadline)
+            .await
     }
 
     /// 重命名任务组。`name` trim 后为空则忽略（不清空组名）。
@@ -19907,8 +20030,7 @@ impl DownloadManager {
         match task.file_clear_state {
             FileClearState::Pending => Err("file-clear-pending".into()),
             FileClearState::RestartPending
-                if self.active_tasks.contains_key(&task.task_id)
-                    || self.pending_pauses.contains_key(&task.task_id) =>
+                if self.runs.active(&task.task_id) || self.runs.flushing(&task.task_id) =>
             {
                 Err("edit-busy".into())
             }
@@ -19935,14 +20057,23 @@ impl DownloadManager {
     ///   清洗会改写的名字（Windows 非法字符、保留设备名、首尾点 / 空格、超长）
     ///   改名后续传找不到临时文件，进度归零并遗留孤儿临时文件。
     pub async fn rename_task(&mut self, task_id: &str, new_name: &str) -> Result<(), String> {
-        if self.edit_jobs.is_running(task_id) {
+        if self.edit_jobs.is_running(task_id)
+            || self
+                .db
+                .removal_pending(task_id)
+                .await
+                .map_err(|e| format!("db: {e}"))?
+            || crate::task_edit::storage::pending(&self.db, task_id)
+                .await
+                .map_err(|e| format!("db: {e}"))?
+        {
             return Err("edit-busy".into());
         }
         let new_name = new_name.trim();
         if !is_safe_file_name(new_name) {
             return Err("invalid-name".to_string());
         }
-        if self.active_tasks.contains_key(task_id) {
+        if self.runs.active(task_id) {
             return Err("task-active".to_string());
         }
         let t = match self.db.load_task_by_id(task_id).await {
@@ -19961,6 +20092,9 @@ impl DownloadManager {
             return Ok(());
         }
         self.check_file_clear_path_edit(&t)?;
+        if self.db.staging().is_some() && t.status == 3 && !t.file_clear_state.retains_path_only() {
+            return Err(PRODUCT_AUTHORITY_REQUIRED.into());
+        }
         recover_offline_audio(&self.db, task_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -19982,24 +20116,19 @@ impl DownloadManager {
         if naming::sanitize_filename(new_name) != new_name {
             return Err("invalid-name".to_string());
         }
-        let mut t = t;
-        t.properties.name_explicit = true;
-        if t.file_clear_state.retains_path_only() {
-            self.db
-                .rename_task_outputs(&t, new_name, &[], None)
-                .await
-                .map_err(|error| format!("db: {error}"))?;
+        let edit = crate::task_edit::PreparedEdit::rename(&self.db, t, new_name).await?;
+        if edit.relocate {
+            self.rename_task_files(&edit).await?;
         } else {
-            self.rename_task_files(&t, new_name).await?;
-        }
-        // 名字由用户改定：此前的逐任务「文件已存在」决定绑定的是旧名，作废。
-        if let Err(error) = self.db.set_exists_decision(task_id, "").await {
-            crate::logger::report_error("download-manager", "clear file-exists decision", &error);
+            self.db
+                .commit_task_edit(&edit, None)
+                .await
+                .map_err(|error| error.message())?;
         }
         log_info!(
             "[manager] rename_task {}: '{}' -> '{}'",
             task_id,
-            t.file_name,
+            edit.original.file_name,
             new_name
         );
         self.send_tasks_snapshot().await;
@@ -20022,7 +20151,7 @@ impl DownloadManager {
         let mut audio = owned.audio_output_name;
         if rename && audio.is_empty() && !task.file_name.is_empty() {
             // Older downloads may have registered the canonical companion only as an artifact.
-            let legacy = dash_downloader::build_audio_path(Path::new(&task.file_name));
+            let legacy = crate::media::build_audio_path(Path::new(&task.file_name));
             let name = crate::output::file_name(&legacy).map_err(|_| "invalid-artifact-name")?;
             if self
                 .db
@@ -20038,7 +20167,7 @@ impl DownloadManager {
         let audio = is_safe_file_name(&audio).then_some(audio);
         let partial = is_safe_file_name(&partial).then_some(partial);
         let mut renamed_audio = (rename && (audio.is_some() || partial.is_some()))
-            .then(|| dash_downloader::build_audio_path(&new_dir.join(new_name)));
+            .then(|| crate::media::build_audio_path(&new_dir.join(new_name)));
         let renamed_partial = partial.as_ref().and_then(|_| {
             let path = if audio.is_some() {
                 renamed_audio.clone()
@@ -20139,65 +20268,24 @@ impl DownloadManager {
         }
     }
 
-    async fn rename_task_files(&self, t: &TaskInfo, new_name: &str) -> Result<(), String> {
+    async fn rename_task_files(&self, edit: &crate::task_edit::PreparedEdit) -> Result<(), String> {
+        use crate::task_edit::{TaskEditCommitError, storage::MovePlan};
+        let t = &edit.original;
+        let new_name = edit.updated.file_name.as_str();
         let task_id = &t.task_id;
-        async fn rollback_rename(
-            db: &Db,
-            task: &TaskInfo,
-            video: Option<&crate::db::DashRawVideo>,
-            paths: &[Option<(&Path, &Path)>; 4],
-            moved: &[Option<rename::Source>; 4],
-            mut primary: String,
-        ) -> String {
-            let mut incomplete = false;
-            for (index, pair) in paths.iter().enumerate().rev() {
-                let (Some(source), Some((old, new))) = (&moved[index], pair) else {
-                    continue;
-                };
-                if let Err(error) = source.publish(new, old).await {
-                    crate::logger::report_error(
-                        "download-manager",
-                        "roll back task rename",
-                        &error,
-                    );
-                    incomplete = true;
-                    primary.push_str(&format!(
-                        "; rollback {} -> {}: {error}",
-                        new.display(),
-                        old.display()
-                    ));
-                } else if index == 0
-                    && let Some(video) = video
-                {
-                    let rebound = async {
-                        let video = video.renamed(old).await?;
-                        db.record_dash_video_output(
-                            &task.task_id,
-                            &task.file_name,
-                            &video.encode()?,
-                        )
-                        .await
-                    };
-                    if let Err(error) = rebound.await {
-                        incomplete = true;
-                        primary.push_str(&format!("; restore DASH checkpoint: {error}"));
-                    }
-                }
-            }
-            if incomplete && let Err(error) = db.quarantine_failed_rename(&task.task_id).await {
-                primary.push_str(&format!("; quarantine: {error:#}"));
-            }
-            primary
-        }
-
         let dir = PathBuf::from(&t.save_dir);
         let old_path = dir.join(&t.file_name);
         let new_path = dir.join(new_name);
         let old_temp = download_temp_path(&t.save_dir, &t.file_name);
-        let reservation = ReservedTempPath::try_new(
+        let [audio, audio_partial] = self.registered_audio_moves(t, &dir, new_name).await?;
+        let reservation = ReservedTempPath::acquire(
             &self.reserved_temp_paths,
             download_temp_path(&t.save_dir, new_name),
+            false,
+            audio.is_some() || audio_partial.is_some(),
         )
+        .await
+        .map_err(|error| format!("rename: {error}"))?
         .ok_or("target-exists")?;
         let safe_source = is_safe_file_name(&t.file_name);
         if safe_source {
@@ -20205,10 +20293,9 @@ impl DownloadManager {
                 .await
                 .map_err(|error| format!("rename: {error}"))?;
         }
-        let [audio, audio_partial] = self.registered_audio_moves(t, &dir, new_name).await?;
         let paths: [Option<(&Path, &Path)>; 4] = [
             Some((&old_path, &new_path)),
-            Some((&old_temp, &reservation.path)),
+            Some((&old_temp, reservation.path())),
             audio
                 .as_ref()
                 .map(|(old, new)| (old.as_path(), new.as_path())),
@@ -20216,8 +20303,8 @@ impl DownloadManager {
                 .as_ref()
                 .map(|(old, new)| (old.as_path(), new.as_path())),
         ];
-        let mut planned: [Option<rename::Source>; 4] = std::array::from_fn(|_| None);
-        let mut moved = std::array::from_fn(|_| None);
+        let mut pairs = Vec::new();
+        let mut aliases = Vec::new();
         // Validate every destination before moving any source.
         for (index, pair) in paths.iter().enumerate() {
             if let Some((old, new)) = pair
@@ -20255,70 +20342,35 @@ impl DownloadManager {
                 }
                 let alias = Self::check_rename_destination(old, new, present).await?;
                 if present {
-                    planned[index] = Some(
-                        rename::Source::open(old, alias)
-                            .await
-                            .map_err(|e| format!("rename: {e}"))?,
-                    );
+                    pairs.push((old.to_path_buf(), new.to_path_buf()));
+                    aliases.push(alias);
                 }
             }
         }
-        let raw_video = if planned[0].is_some() {
-            self.db
-                .dash_pair_video_checkpoint(task_id)
-                .await
-                .map_err(|error| format!("db: {error}"))?
-                .validated(&old_path)
-                .await
-                .map_err(|error| format!("rename: {error}"))?
-        } else {
-            None
+        let mut plan = MovePlan::new(
+            t,
+            &edit.updated,
+            pairs,
+            #[cfg(feature = "bt")]
+            crate::task_edit::storage::FlatEditCopies::new(Default::default()),
+        );
+        plan.bind_inputs().await?;
+        plan.bind_rename(aliases).await?;
+        let result = plan
+            .publish_edit(&self.db, edit, &tokio_util::sync::CancellationToken::new())
+            .await;
+        let message = match result {
+            Err(error) => error,
+            Ok(()) => match self.db.commit_task_edit(edit, Some(&mut plan)).await {
+                Ok(_) => return plan.clean_sources(&self.db).await,
+                Err(error @ TaskEditCommitError::Unconfirmed(_)) => return Err(error.message()),
+                Err(error) => error.message(),
+            },
         };
-        for (index, pair) in paths.iter().enumerate() {
-            if let Some(source) = planned[index].take()
-                && let Some((old, new)) = pair
-            {
-                if let Err(error) = source.publish(old, new).await {
-                    let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        "target-exists".to_owned()
-                    } else {
-                        format!("rename: {error}")
-                    };
-                    return Err(rollback_rename(
-                        &self.db,
-                        t,
-                        raw_video.as_ref(),
-                        &paths,
-                        &moved,
-                        message,
-                    )
-                    .await);
-                }
-                moved[index] = Some(source);
-            }
+        match plan.rollback(&self.db).await {
+            Ok(()) => Err(message),
+            Err(error) => Err(format!("{message}; rollback: {error}")),
         }
-        let renamed: [_; 4] = std::array::from_fn(|i| moved[i].as_ref().and(paths[i]));
-        let persist = async {
-            let new_video = match &raw_video {
-                Some(video) => Some(video.renamed(&new_path).await?),
-                None => None,
-            };
-            self.db
-                .rename_task_outputs(t, new_name, &renamed, new_video.as_ref())
-                .await
-        };
-        if let Err(error) = persist.await {
-            return Err(rollback_rename(
-                &self.db,
-                t,
-                raw_video.as_ref(),
-                &paths,
-                &moved,
-                format!("rename: {error}"),
-            )
-            .await);
-        }
-        Ok(())
     }
 
     /// 更换任务下载源地址。HTTP 只在实际数据响应证实同一版本时复用断点；
@@ -20348,14 +20400,23 @@ impl DownloadManager {
         new_url: &str,
         new_audio_url: Option<&str>,
     ) -> Result<(), String> {
-        if self.edit_jobs.is_running(task_id) {
+        if self.edit_jobs.is_running(task_id)
+            || self
+                .db
+                .removal_pending(task_id)
+                .await
+                .map_err(|e| format!("db: {e}"))?
+            || crate::task_edit::storage::pending(&self.db, task_id)
+                .await
+                .map_err(|e| format!("db: {e}"))?
+        {
             return Err("edit-busy".into());
         }
         let new_url = new_url.trim();
         if new_url.is_empty() {
             return Err("invalid-url".to_string());
         }
-        if self.active_tasks.contains_key(task_id) {
+        if self.runs.active(task_id) {
             return Err("task-active".to_string());
         }
         let t = match self.db.load_task_by_id(task_id).await {
@@ -20386,6 +20447,11 @@ impl DownloadManager {
             return Err("protocol-mismatch".to_string());
         }
         normalize_task_url_scheme(&mut decoded_new);
+        let previous_audio = self
+            .db
+            .load_audio_url(task_id)
+            .await
+            .map_err(|e| format!("db: {e:#}"))?;
         let new_audio = match new_audio_url.map(str::trim) {
             None => None,
             Some("") => return Err("invalid-url".to_string()),
@@ -20393,11 +20459,8 @@ impl DownloadManager {
                 if task_url_protocol(audio) != Some(old_protocol) {
                     return Err("protocol-mismatch".to_string());
                 }
-                let current = self
-                    .db
-                    .load_audio_url(task_id)
-                    .await
-                    .map_err(|e| format!("db: {e}"))?
+                let current = previous_audio
+                    .as_deref()
                     .ok_or_else(|| "audio-unsupported".to_string())?;
                 let mut audio = audio.to_owned();
                 normalize_task_url_scheme(&mut audio);
@@ -20408,14 +20471,9 @@ impl DownloadManager {
             return Ok(());
         }
         if old_protocol == "http" {
-            let audio = self
-                .db
-                .load_audio_url(task_id)
-                .await
-                .map_err(|error| format!("db: {error:#}"))?;
             let primary = std::iter::once((t.url.as_str(), decoded_new.as_str()));
             let mut crosses_origin = false;
-            for (old, new) in primary.chain(audio.as_deref().zip(new_audio.as_deref())) {
+            for (old, new) in primary.chain(previous_audio.as_deref().zip(new_audio.as_deref())) {
                 let old_url = reqwest::Url::parse(old).map_err(|_| "invalid-url".to_owned())?;
                 let new_url = reqwest::Url::parse(new).map_err(|_| "invalid-url".to_owned())?;
                 if !new_url.username().is_empty() || new_url.password().is_some() {
@@ -20445,11 +20503,11 @@ impl DownloadManager {
             if !resolver_item.is_empty() {
                 return Err(CHANGE_URL_CHECKPOINT_ERROR.to_owned());
             }
-            let dash_or_pair = audio.is_some()
-                || dash_downloader::is_dash_url(&t.url)
-                || dash_downloader::is_dash_url(&decoded_new);
-            let new_hls = hls_downloader::is_hls_url(&decoded_new);
-            if (dash_or_pair || new_hls || hls_downloader::is_hls_url(&t.url))
+            let dash_or_pair = previous_audio.is_some()
+                || crate::source_kind::is_dash_url(&t.url)
+                || crate::source_kind::is_dash_url(&decoded_new);
+            let new_hls = crate::source_kind::is_hls_url(&decoded_new);
+            if (dash_or_pair || new_hls || crate::source_kind::is_hls_url(&t.url))
                 && !self
                     .never_started(&t)
                     .await
@@ -20477,61 +20535,27 @@ impl DownloadManager {
         }
         if let Err(e) = self
             .db
-            .replace_task_sources(task_id, &decoded_new, new_audio.as_deref())
+            .replace_task_sources(
+                &t,
+                previous_audio.as_deref(),
+                &decoded_new,
+                new_audio.as_deref(),
+                old_protocol == "http",
+            )
             .await
         {
             log_info!("[manager] change_task_url {} db error: {}", task_id, e);
             return Err(format!("db: {e}"));
         }
-        if let Some(queued) = self
-            .pending_queue
-            .items
-            .iter_mut()
-            .find(|q| q.task_id == task_id)
-        {
-            // 未起跑的排队项也得从持久化状态恢复，不能再拿入队时的地址和提示启动。
-            queued.is_resume = true;
-            queued.url.clone_from(&decoded_new);
-        }
-        if !t.error_message.is_empty()
-            && let Err(e) = self.db.update_task_status(task_id, t.status, "").await
-        {
-            log_info!(
-                "[manager] change_task_url {} clear error_message error: {}",
-                task_id,
-                e
-            );
-        }
-        if old_protocol != "http"
-            && let Err(e) = self.db.set_task_validator(task_id, "", "").await
-        {
-            log_info!(
-                "[manager] change_task_url {} clear validator error: {}",
-                task_id,
-                e
-            );
-        }
-        if let Err(e) = self.db.clear_task_response_naming(task_id).await {
-            log_info!(
-                "[manager] change_task_url {} clear response naming evidence error: {}",
-                task_id,
-                e
-            );
-        }
-        self.auto_retry_counts.remove(task_id);
-        #[cfg(feature = "plugins")]
-        self.intercept_retry_counts.remove(task_id);
+        self.pending_queue.replace_source(task_id, &decoded_new);
+        self.retries.cancel(task_id);
+        self.sync_queue_occupancy();
+        self.retries.reset_counts(task_id);
         self.auto_failover_pending.remove(task_id);
         self.auto_failover_attempts.remove(task_id);
         // 换上的是普通链接（库里的非 GET 方法已随换源清空）：旧表单事务不再适用。
         self.replayable_requests.remove(task_id);
-        self.pending_queue.reload_on_start(task_id);
-        log_info!(
-            "[manager] change_task_url {}: '{}' -> '{}'",
-            task_id,
-            t.url,
-            decoded_new
-        );
+        log_info!("[manager] change_task_url {}", task_id);
         self.send_tasks_snapshot().await;
         Ok(())
     }
@@ -20552,8 +20576,8 @@ impl DownloadManager {
                 || url.host_str().is_none()
                 || !url.username().is_empty()
                 || url.password().is_some()
-                || hls_downloader::is_hls_url(url.as_str())
-                || dash_downloader::is_dash_url(url.as_str())
+                || crate::source_kind::is_hls_url(url.as_str())
+                || crate::source_kind::is_dash_url(url.as_str())
             {
                 return Err("invalid-url".into());
             }
@@ -20579,6 +20603,12 @@ impl DownloadManager {
         if task.offline_failure_revision != expected_revision {
             return Err("offline-attempt-changed".into());
         }
+        if self.retries.is_pending(task_id) || self.retries.awaiting_decision(task_id) {
+            return Ok(OfflineRenewalOutcome::TaskBusy);
+        }
+        if self.retries.is_blocked(task_id) {
+            return Err("offline-attempt-changed".into());
+        }
         if task.status != 4
             || task.error_message.is_empty()
             || task_url_protocol(&task.url) != Some("http")
@@ -20594,6 +20624,14 @@ impl DownloadManager {
         }
         if self.redownload_worker_generation(task_id).is_some()
             || self.edit_jobs.is_running(task_id)
+            || self
+                .db
+                .removal_pending(task_id)
+                .await
+                .map_err(|e| format!("db: {e}"))?
+            || crate::task_edit::storage::pending(&self.db, task_id)
+                .await
+                .map_err(|e| format!("db: {e}"))?
         {
             return Ok(OfflineRenewalOutcome::TaskBusy);
         }
@@ -20736,6 +20774,35 @@ impl DownloadManager {
         if audio_lease.is_none() {
             files.audio_paths[0] = None;
         }
+        // Bind the old inputs before committing the reset. Keep the existing
+        // per-file leases through the actual worker, including on cancellation.
+        let caller = Arc::new(());
+        let Some(gate) = self.db.try_lock_reuse_publication() else {
+            return Ok(OfflineRenewalOutcome::PublicationBusy);
+        };
+        let window = DeleteWindow::new(
+            tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT,
+            &caller,
+            gate,
+        );
+        let mut pending = Vec::new();
+        for (path, lease) in [
+            (
+                files.owns_partial.then_some(primary_path),
+                primary_lease.as_ref(),
+            ),
+            (files.audio_paths[0].take(), audio_lease.as_ref()),
+        ] {
+            if let (Some(path), Some(lease)) = (path, lease) {
+                let target = window
+                    .until(DeleteTarget::capture(path, &window))
+                    .await
+                    .and_then(|result| result)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("offline-input-changed")?;
+                pending.push((target, lease.clone()));
+            }
+        }
         if !self
             .db
             .reset_offline_delivery(
@@ -20753,13 +20820,23 @@ impl DownloadManager {
         }
         // Only unlink after the durable reset; cleanup failure must not make
         // an already committed issuance look uncommitted.
-        if let Err(error) = remove_deleted_task_files(task_id, &files, None).await {
-            crate::logger::report_warning(
-                "download-manager",
-                "clean renewed offline partial",
-                &error,
-            );
+        for (target, lease) in pending {
+            let result = window
+                .until(target.remove(&self.db, &window, None, Some(lease), None))
+                .await;
+            if let Err(error) = result
+                .map_err(downloader::DownloadError::from)
+                .and_then(|r| r)
+            {
+                crate::logger::report_warning(
+                    "download-manager",
+                    "clean renewed offline partial",
+                    &error,
+                );
+            }
         }
+        drop(window);
+        drop((primary_lease, audio_lease));
         if !cleanup.is_empty()
             && let Err(error) = recover_offline_audio(&self.db, task_id).await
         {
@@ -20769,7 +20846,6 @@ impl DownloadManager {
                 &error,
             );
         }
-        drop((primary_lease, audio_lease));
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
         self.pending_queue.reload_on_start(task_id);
@@ -20799,13 +20875,13 @@ impl DownloadManager {
     }
 
     /// Move a task to a different queue and broadcast the updated queue list.
-    pub async fn move_task_to_queue(&mut self, task_id: String, queue_id: String) {
+    pub async fn move_task_to_queue(
+        &mut self,
+        task_id: String,
+        queue_id: String,
+    ) -> Result<(), String> {
         if self.edit_jobs.is_running(&task_id) {
-            log_info!(
-                "[task-edit] task {} queue change rejected while saving properties",
-                task_id
-            );
-            return;
+            return Err("edit-busy".into());
         }
         // '' 已不是有效归属：兜底重映射到主队列（兼容旧客户端信号）。
         let queue_id = if queue_id.is_empty() {
@@ -20813,20 +20889,15 @@ impl DownloadManager {
         } else {
             queue_id
         };
-        if let Err(e) = self.db.move_task_to_queue(&task_id, &queue_id).await {
-            log_info!("[manager] move_task_to_queue error: {}", e);
-            return;
-        }
+        self.db
+            .move_task_to_queue(&task_id, &queue_id)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
         // If the task is currently active, update its tracked queue.
         // Note: the existing speed limiter runs to completion; the new
         // queue limiter takes effect on next resume.
-        if let Some(entry) = self.active_tasks.get_mut(&task_id) {
-            entry.queue_id = queue_id.clone();
-        }
-        // flush 窗口内挂起恢复的任务同样按新队列占槽。
-        if let Some(pending) = self.pending_pauses.get_mut(&task_id) {
-            pending.queue_id = queue_id.clone();
-        }
+        self.runs.move_to_queue(&task_id, &queue_id);
+        self.retries.move_to_queue(&task_id, &queue_id);
         // 若任务仍在 pending_queue 等待中,同步更新其 queue_id;否则 drain_queue 会用
         // 陈旧 queue_id 做 has_queue_capacity 门控,do_start_task 又据其选定限速器与
         // 写入 active 条目,导致任务实际跑在旧队列下、并发/限速归错队列且与 DB/UI 不一致。
@@ -20840,58 +20911,92 @@ impl DownloadManager {
         self.send_all_queues().await;
         // 目标队列若有空位，排队中的任务（含刚移入的）应立即起跑。
         self.drain_queue().await;
+        self.sync_queue_occupancy();
+        Ok(())
     }
 
     /// 启动队列：置运行态并按队列内顺序（`queue_order` → `created_at`）
     /// 恢复其中所有 pending/paused 任务，经全局/队列并发门控依次开跑或
     /// 排队等待。幂等：已在运行时仅补启动未跑的任务。
-    pub async fn start_queue(&mut self, queue_id: String) {
-        if !self.queues.contains_key(&queue_id) {
-            log_info!("[manager] start_queue: unknown queue '{}'", queue_id);
-            return;
-        }
-        if let Err(e) = self.db.set_queue_running(&queue_id, true).await {
-            log_info!("[manager] start_queue: persist error: {}", e);
-            return;
-        }
-        if let Some(q) = self.queues.get_mut(&queue_id) {
-            q.is_running = true;
-        }
-        let ids = match self.db.queue_startable_task_ids(&queue_id).await {
-            Ok(ids) => ids,
-            Err(e) => {
-                log_info!("[manager] start_queue: load tasks error: {}", e);
-                Vec::new()
-            }
-        };
-        log_info!(
-            "[manager] start_queue '{}': resuming {} task(s)",
-            queue_id,
-            ids.len()
-        );
-        self.batch_resume(&ids).await;
-        self.send_all_queues().await;
+    pub async fn start_queue(&mut self, queue_id: String) -> Result<(), DbError> {
+        self.control_queue(queue_id, true, None).await
     }
 
     /// 停止队列：置停止态并暂停其中所有排队中与活跃的任务。任务保持
     /// paused，等待下次「启动队列」按序恢复；其他队列不受影响（释放的
     /// 并发槽位立即让给它们）。恒运行队列（主队列）拒绝停止。
-    pub async fn stop_queue(&mut self, queue_id: String) {
-        if !self.queues.contains_key(&queue_id) {
-            log_info!("[manager] stop_queue: unknown queue '{}'", queue_id);
-            return;
+    pub async fn stop_queue(&mut self, queue_id: String) -> Result<(), DbError> {
+        self.control_queue(queue_id, false, None).await
+    }
+
+    async fn control_queue(
+        &mut self,
+        queue_id: String,
+        start: bool,
+        edge: Option<ScheduleMinute>,
+    ) -> Result<(), DbError> {
+        if !self.queues.contains_key(&queue_id) || (!start && is_always_running_queue(&queue_id)) {
+            return Err(DbError::InvalidConfig(
+                "queue missing or cannot be stopped".into(),
+            ));
         }
-        if is_always_running_queue(&queue_id) {
-            log_info!("[manager] stop_queue: '{}' always runs; ignored", queue_id);
-            return;
-        }
-        if let Err(e) = self.db.set_queue_running(&queue_id, false).await {
-            log_info!("[manager] stop_queue: persist error: {}", e);
-            return;
-        }
+        let batch = if start {
+            let ids = self.db.queue_startable_task_ids(&queue_id).await?;
+            let rows = self.prepare_batch_resume(&ids).await?;
+            Some((ids, rows))
+        } else {
+            None
+        };
+        let through = self.queues[&queue_id].schedule_enabled.then(|| {
+            let at = edge.unwrap_or_else(ScheduleMinute::now);
+            self.schedule_through
+                .get(&queue_id)
+                .copied()
+                .map_or(at, |old| old.max(at))
+        });
+        let revision = self
+            .queue_revisions
+            .get(&queue_id)
+            .copied()
+            .unwrap_or_default();
+        let members = batch.as_ref().map_or(&[][..], |(ids, _)| ids.as_slice());
+        let next = self
+            .db
+            .commit_queue_control(
+                &queue_id,
+                revision,
+                start,
+                through.map_or(-1, ScheduleMinute::encode),
+                members,
+            )
+            .await?;
+        self.queue_revisions.insert(queue_id.clone(), next);
         if let Some(q) = self.queues.get_mut(&queue_id) {
-            q.is_running = false;
+            q.is_running = start;
         }
+        if let Some(through) = through {
+            self.schedule_through.insert(queue_id.clone(), through);
+        }
+        let acknowledgement = if let Some((ids, rows)) = batch {
+            self.dispatch_batch_resume(&ids, rows, false).await;
+            let result = if ids.is_empty() {
+                Ok(())
+            } else {
+                self.db.finish_queue_control(&queue_id, next).await
+            };
+            self.drain_queue().await;
+            result
+        } else {
+            self.pause_queue_members(&queue_id).await;
+            Ok(())
+        };
+        // The control decision is already durable even if its acknowledgement failed.
+        self.sync_queue_occupancy();
+        self.send_all_queues().await;
+        acknowledgement
+    }
+
+    async fn pause_queue_members(&mut self, queue_id: &str) {
         // 先摘排队中的、再暂停活跃的——顺序由 batch_pause 内部保证（反了会
         // 让 pause 触发的 drain_queue 把本队列仍在排队的任务顶进刚释放的槽位）。
         let mut to_pause: Vec<String> = self
@@ -20901,39 +21006,33 @@ impl DownloadManager {
             .map(|entry| entry.task_id.clone())
             .collect();
         to_pause.extend(
-            self.active_tasks
-                .iter()
-                .filter(|(_, entry)| entry.queue_id == queue_id)
+            self.runs
+                .queue_members()
+                .filter(|(_, queue)| queue.as_str() == queue_id)
                 .map(|(id, _)| id.clone()),
         );
         // 等待自动重试的失败任务：不暂停的话重试到点会在已停止的队列里重新跑起来。
-        to_pause.extend(
-            self.retry_scheduled
-                .iter()
-                .filter(|(_, queue)| **queue == queue_id)
-                .map(|(id, _)| id.clone()),
-        );
-        // 重建连接 flush 窗口内的任务（已不在 active_tasks）：不暂停的话旧 writer 收尾后
-        // 会在已停止的队列里自动恢复。
-        to_pause.extend(
-            self.pending_pauses
-                .iter()
-                .filter(|(_, pending)| pending.resume_requested && pending.queue_id == queue_id)
-                .map(|(id, _)| id.clone()),
-        );
+        to_pause.extend(self.retries.pending_in_queue(queue_id).map(str::to_owned));
+        match self.db.failed_in_scope(Some(queue_id)).await {
+            Ok(ids) => to_pause.extend(ids),
+            Err(error) => crate::logger::report_error(
+                "download-manager",
+                "read stopped queue failures",
+                &error,
+            ),
+        }
         log_info!(
             "[manager] stop_queue '{}': pausing {} task(s)",
             queue_id,
             to_pause.len()
         );
         self.batch_pause(&to_pause).await;
-        self.send_all_queues().await;
     }
 
     /// 更新队列的每日定时计划并广播。`start`/`stop` 为 `HH:MM`（空 = 该
     /// 边沿不定时，两者彼此独立：只停不启/只启不停均合法）；`days` 为
     /// 星期位掩码（bit0=周一 … bit6=周日），0 视作每天。非法时间格式
-    /// 忽略本次更新；恒运行队列（主队列）不可定时，同样忽略。
+    /// 或对主队列设置定时均返回错误。
     pub async fn set_queue_schedule(
         &mut self,
         queue_id: String,
@@ -20941,59 +21040,77 @@ impl DownloadManager {
         start: String,
         stop: String,
         days: i32,
-    ) {
+    ) -> Result<(), DbError> {
         if is_always_running_queue(&queue_id) {
-            log_info!(
-                "[manager] set_queue_schedule: '{}' always runs and cannot be scheduled",
-                queue_id
-            );
-            return;
+            return if !enabled && start.is_empty() && stop.is_empty() {
+                Ok(())
+            } else {
+                Err(DbError::InvalidConfig(
+                    "main queue cannot be scheduled".into(),
+                ))
+            };
         }
         if (!start.is_empty() && parse_hhmm(&start).is_none())
             || (!stop.is_empty() && parse_hhmm(&stop).is_none())
         {
-            log_info!(
-                "[manager] set_queue_schedule: invalid time '{}'/'{}' for '{}'",
-                start,
-                stop,
-                queue_id
-            );
-            return;
+            return Err(DbError::InvalidConfig("invalid queue schedule time".into()));
         }
         let days = if days & 0x7f == 0 { 0x7f } else { days & 0x7f };
         // 两个时刻都为空的「启用」没有任何可执行的动作——规范化为未启用，
         // 杜绝「已启用但永不触发」的僵尸状态（侧栏定时图标等 UI 均以
         // schedule_enabled 判定，必须真实）。
         let enabled = enabled && !(start.is_empty() && stop.is_empty());
-        if let Err(e) = self
-            .db
-            .set_queue_schedule(&queue_id, enabled, &start, &stop, days)
-            .await
+        let current = self
+            .queues
+            .get(&queue_id)
+            .ok_or_else(|| DbError::InvalidConfig("queue missing".into()))?;
+        if (
+            current.schedule_enabled,
+            &current.schedule_start,
+            &current.schedule_stop,
+            current.schedule_days,
+        ) == (enabled, &start, &stop, days)
         {
-            log_info!("[manager] set_queue_schedule error: {}", e);
-            return;
+            return Ok(());
         }
-        if let Some(q) = self.queues.get_mut(&queue_id) {
-            q.schedule_enabled = enabled;
-            q.schedule_start = start;
-            q.schedule_stop = stop;
-            q.schedule_days = days;
-        }
-        // 计划变更后清空该队列的边沿账本，让新时刻当天仍可触发。
-        self.schedule_fired.retain(|(qid, _), _| qid != &queue_id);
+        let mut updated = current.clone();
+        updated.schedule_enabled = enabled;
+        updated.schedule_start = start;
+        updated.schedule_stop = stop;
+        updated.schedule_days = days;
+        let through = ScheduleMinute::now();
+        let revision = self
+            .queue_revisions
+            .get(&queue_id)
+            .copied()
+            .unwrap_or_default();
+        let next = self
+            .db
+            .install_queue_schedule(&updated, revision, through.encode())
+            .await?;
+        self.queue_revisions.insert(queue_id.clone(), next);
+        self.schedule_through.insert(queue_id.clone(), through);
+        self.queues.insert(queue_id.clone(), updated);
         log_info!("[manager] updated schedule for queue '{}'", queue_id);
         self.send_all_queues().await;
+        Ok(())
     }
 
-    /// 持久化队列内任务顺序（写为 1..N 的 `queue_order`），「启动队列」
-    /// 按此顺序恢复。调用方传入该队列任务的完整新顺序。
-    pub async fn reorder_queue_tasks(&mut self, queue_id: String, ordered_ids: Vec<String>) {
-        if ordered_ids.is_empty() {
-            return;
+    /// 仅调整下次启动时的等待位，不打断当前运行或已领取的批次。
+    pub async fn reorder_queue_tasks(
+        &mut self,
+        queue_id: String,
+        ordered_ids: Vec<String>,
+        scope: crate::db::QueueOrderScope,
+    ) -> Result<(), DbError> {
+        if self
+            .db
+            .reorder_queue_tasks(&queue_id, &ordered_ids, scope)
+            .await?
+        {
+            self.send_tasks_snapshot().await;
         }
-        if let Err(e) = self.db.reorder_queue_tasks(&queue_id, &ordered_ids).await {
-            log_info!("[manager] reorder_queue_tasks error: {}", e);
-        }
+        Ok(())
     }
 
     /// 队列定时调度 tick（宿主每 20~30s 调用一次）。
@@ -21003,31 +21120,46 @@ impl DownloadManager {
     /// 启停后同一天不会重复触发；休眠/重启错过的边沿在当天恢复运行后补
     /// 触发一次。同天两个边沿都新近越过时只执行时间靠后的那个。
     pub async fn tick_queue_schedules(&mut self) {
-        use chrono::{Datelike, Timelike};
-        let now = chrono::Local::now();
-        let today = now.date_naive();
-        let day_bit = 1i32 << now.weekday().num_days_from_monday();
-        let now_min = now.hour() * 60 + now.minute();
-        let (passed_edges, actions) = due_schedule_actions(
-            self.queues.values(),
-            &self.schedule_fired,
-            today,
-            day_bit,
-            now_min,
-        );
-        for (key, date) in passed_edges {
-            self.schedule_fired.insert(key, date);
+        if self.host_stopping() {
+            return;
         }
-        for (queue_id, is_start) in actions {
-            log_info!(
-                "[manager] queue schedule fired: '{}' → {}",
-                queue_id,
-                if is_start { "start" } else { "stop" }
-            );
-            if is_start {
-                self.start_queue(queue_id).await;
-            } else {
-                self.stop_queue(queue_id).await;
+        if !self.restart_wakes.is_empty() {
+            let now = tokio::time::Instant::now();
+            let mut due = Vec::new();
+            self.restart_wakes.retain(|ticket, (attempt, at)| {
+                if !self.retries.owns(ticket) {
+                    return false;
+                }
+                if *attempt < 3 && now >= *at {
+                    *attempt += 1;
+                    *at = now + std::time::Duration::from_secs(2 << *attempt);
+                    due.push(ticket.clone());
+                }
+                true
+            });
+            for ticket in due {
+                self.resume_task_auto(ticket).await;
+            }
+        }
+        self.tick_queues_at(ScheduleMinute::now()).await;
+    }
+
+    async fn tick_queues_at(&mut self, now: ScheduleMinute) {
+        let due: Vec<_> = self
+            .queues
+            .values()
+            .filter_map(|queue| {
+                let through = self.schedule_through.get(&queue.queue_id).copied();
+                let (at, start) = due_schedule_action(queue, through, now)?;
+                Some((queue.queue_id.clone(), start, at))
+            })
+            .collect();
+        for (id, start, at) in due {
+            if self.host_stopping() {
+                break;
+            }
+            if let Err(error) = self.control_queue(id, start, Some(at)).await {
+                crate::logger::report_error("download-manager", "scheduled queue control", &error);
             }
         }
     }
@@ -21037,6 +21169,9 @@ impl DownloadManager {
     /// 与 [`Self::tick_queue_schedules`] 同款——宿主只提供节拍，判定与派发
     /// 全在引擎内；抓取本身不在 actor 上跑，本方法立即返回。
     pub fn tick_rss_sources(&mut self) {
+        if self.host_stopping() {
+            return;
+        }
         self.rss.tick(
             crate::rss::unix_now(),
             &self.proxy_config,
@@ -21298,6 +21433,24 @@ impl DownloadManager {
         impl Future<Output = crate::file_hash::FileHashOutcome> + Send + use<>,
         crate::file_hash::FileHashError,
     > {
+        self.register_file_hash(task_id, algorithm, expected_hex, false, None)
+            .await
+    }
+
+    async fn register_file_hash(
+        &self,
+        task_id: &str,
+        algorithm: crate::file_hash::HashAlgorithm,
+        expected_hex: Option<&str>,
+        automatic: bool,
+        archive: Option<(
+            crate::db::HashRevision,
+            crate::file_hash::PersistentFileVersion,
+        )>,
+    ) -> Result<
+        impl Future<Output = crate::file_hash::FileHashOutcome> + Send + use<>,
+        crate::file_hash::FileHashError,
+    > {
         use crate::file_hash::{FileHashError, FileHashOutcome, hash_spec, hash_verified_file};
 
         let expected_hash = expected_hex
@@ -21321,7 +21474,7 @@ impl DownloadManager {
         if task.status != 3 || task.file_missing || task.is_directory {
             return Err(FileHashError::NotEligible);
         }
-        if self.active_tasks.contains_key(task_id) || self.bt_move_running(task_id) {
+        if self.runs.active(task_id) || self.bt_move_running(task_id) {
             return Err(FileHashError::Busy);
         }
         // A matching digest for the primary file says nothing about other
@@ -21336,6 +21489,20 @@ impl DownloadManager {
         }
         let path =
             task_target_path(&task.save_dir, &task.file_name).ok_or(FileHashError::NotEligible)?;
+        if automatic && !task.file_hash.is_empty() {
+            return Err(FileHashError::NotEligible);
+        }
+        let revision = self
+            .db
+            .hash_revision(&task)
+            .await
+            .map_err(|error| FileHashError::Failed(format!("{error:#}")))?
+            .ok_or(FileHashError::Stale)?;
+        let target = match archive {
+            Some((expected, version)) if revision == expected => Some(version),
+            Some(_) => return Err(FileHashError::Stale),
+            None => None,
+        };
         let guard = self
             .file_hash_jobs
             .begin(task_id)
@@ -21347,6 +21514,7 @@ impl DownloadManager {
         let local_work = crate::transfer_activity::LocalWorkGuard::new(self.sink.clone());
         let mut outcome = FileHashOutcome {
             task_id: task.task_id,
+            revision,
             completed_at: task.completed_at,
             save_dir: task.save_dir,
             file_name: task.file_name,
@@ -21385,6 +21553,19 @@ impl DownloadManager {
                 },
                 () = token.cancelled() => return outcome,
             };
+            if let Some(expected) = &target {
+                match crate::file_hash::PersistentFileVersion::capture(&path).await {
+                    Ok(Some(current)) if &current == expected => {}
+                    Ok(_) => {
+                        outcome.result = Err(FileHashError::Stale);
+                        return outcome;
+                    }
+                    Err(error) => {
+                        outcome.result = Err(FileHashError::Failed(format!("{error:#}")));
+                        return outcome;
+                    }
+                }
+            }
             log_info!(
                 "[manager] file hash started: task={} algorithm={}",
                 outcome.task_id,
@@ -21392,9 +21573,16 @@ impl DownloadManager {
             );
             let worker_token = token.clone();
             let joined = tokio::task::spawn_blocking(move || {
+                let _hash_slot = _permit;
                 let _local_work = local_work;
-                hash_verified_file(&path, algorithm, || worker_token.is_cancelled())
-                    .map(|(hex, verified)| (hex, verified, path))
+                let (hex, verified) =
+                    hash_verified_file(&path, algorithm, || worker_token.is_cancelled())?;
+                if let Some(target) = target
+                    && verified.persistent_version().as_ref() != Some(&target)
+                {
+                    return Err(FileHashError::Stale);
+                }
+                Ok((hex, verified, path))
             })
             .await;
             outcome.result = match joined {
@@ -21434,6 +21622,7 @@ impl DownloadManager {
 
         let crate::file_hash::FileHashOutcome {
             task_id,
+            revision,
             completed_at,
             save_dir,
             file_name,
@@ -21455,6 +21644,18 @@ impl DownloadManager {
                     && task.file_name == file_name
                     && task.file_hash == spec =>
             {
+                let current = self
+                    .db
+                    .hash_revision(&task)
+                    .await
+                    .map_err(|error| FileHashError::Failed(format!("{error:#}")))?
+                    .ok_or(FileHashError::Stale)?;
+                if current.run != revision.run
+                    || current.request != revision.request
+                    || current.result != revision.result
+                {
+                    return Err(FileHashError::Stale);
+                }
                 self.sink.emit(EngineEvent::TaskChanged(Box::new(task)));
             }
             Ok(_) => return Err(FileHashError::Stale),
@@ -21477,11 +21678,17 @@ impl DownloadManager {
         &self,
         task_id: &str,
         algorithm: crate::file_hash::HashAlgorithm,
-        source_mark: Option<tokio::task::JoinHandle<()>>,
+        archive: Option<(
+            crate::db::HashRevision,
+            crate::file_hash::PersistentFileVersion,
+        )>,
     ) {
         use crate::file_hash::FileHashError;
 
-        let job = match self.file_hash_future(task_id, algorithm, None).await {
+        let job = match self
+            .register_file_hash(task_id, algorithm, None, true, archive)
+            .await
+        {
             Ok(job) => job,
             Err(FileHashError::NotEligible | FileHashError::Busy) => return,
             Err(error) => {
@@ -21491,11 +21698,6 @@ impl DownloadManager {
         };
         let tx = self.file_hash_tx.clone();
         tokio::spawn(async move {
-            if let Some(mark) = source_mark
-                && let Err(error) = mark.await
-            {
-                tracing::warn!(%error, "Could not finish download source marking before hashing");
-            }
             if tx.send(job.await).is_err() {
                 tracing::debug!("auto file hash receiver closed before commit");
             }
@@ -21541,7 +21743,18 @@ impl DownloadManager {
     /// 抓取失败时**不**退化成「把 .torrent 当普通文件下下来」——那正是要修的
     /// 老毛病；条目留在 `New` 并进入指数退避，到期后自动重试（临时网络抖动自愈）。
     async fn on_rss_torrent_ready(&mut self, outcome: crate::rss::RssTorrentOutcome) {
+        let Some(outcome) = self
+            .rss
+            .consume_torrent(outcome, &self.proxy_config, &self.global_user_agent)
+            .await
+        else {
+            return;
+        };
         let plan = *outcome.plan;
+        if !self.rss_queue_available(&plan) {
+            self.rss.release_download(&plan).await;
+            return;
+        }
         if !outcome.error.is_empty() {
             log_info!(
                 "[rss] torrent fetch failed, item backs off before the next auto attempt: {} ({})",
@@ -21551,7 +21764,7 @@ impl DownloadManager {
             // 记录失败码与失败次数而非静默：条目保持 New，指数退避期内不参与自动派发，
             // 到期后排在没失败过的条目之后，失效种子不会长期占住 max_per_fetch 的名额。
             self.rss
-                .record_torrent_failure(&plan.source_id, &plan.guid)
+                .fail_claim(&plan.source_id, &plan.guid, &plan.download_claim)
                 .await;
             return;
         }
@@ -21572,11 +21785,18 @@ impl DownloadManager {
         let notify = plan.notify;
         let title = plan.title.clone();
         let source_id = plan.source_id.clone();
-        if self.finish_rss_task(&plan, spec).await.is_none() {
+        let Some(created) = self.finish_rss_task(&plan, spec).await else {
             return;
-        }
+        };
         self.rss
-            .broadcast_items(&source_id, if notify { vec![title] } else { Vec::new() })
+            .broadcast_items(
+                &source_id,
+                if notify && created {
+                    vec![title]
+                } else {
+                    Vec::new()
+                },
+            )
             .await;
         self.rss.broadcast_sources().await;
     }
@@ -21587,7 +21807,9 @@ impl DownloadManager {
         let Some(plan) = self.rss.manual_download(source_id, guid).await else {
             return;
         };
-        self.rss.clear_item_backoff(source_id, guid).await;
+        if !self.rss_queue_available(&plan) {
+            return;
+        }
         self.create_rss_tasks(vec![*plan]).await;
         self.rss.broadcast_items(source_id, Vec::new()).await;
         self.rss.broadcast_sources().await;
@@ -21601,9 +21823,18 @@ impl DownloadManager {
     async fn create_rss_tasks(&mut self, plans: Vec<crate::rss::RssDownloadPlan>) -> Vec<String> {
         let mut notify_titles = Vec::new();
         let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
-        for plan in plans {
+        for mut plan in plans {
+            if self.host_stopping() {
+                break;
+            }
+            if !self.rss_queue_available(&plan) || !self.rss.claim_download(&mut plan).await {
+                continue;
+            }
+            if self.host_stopping() {
+                break;
+            }
             if plan.is_torrent_file() {
-                self.rss.spawn_torrent_fetch(Box::new(plan), &proxy, &ua);
+                self.rss.queue_torrent(Box::new(plan), &proxy, &ua);
                 continue;
             }
             let spec = NewTaskSpec {
@@ -21622,7 +21853,7 @@ impl DownloadManager {
             };
             let notify = plan.notify;
             let title = plan.title.clone();
-            if self.finish_rss_task(&plan, spec).await.is_some() && notify {
+            if self.finish_rss_task(&plan, spec).await == Some(true) && notify {
                 notify_titles.push(title);
             }
         }
@@ -21634,21 +21865,49 @@ impl DownloadManager {
         &mut self,
         plan: &crate::rss::RssDownloadPlan,
         spec: NewTaskSpec,
-    ) -> Option<String> {
-        let task_id = self.create_task(spec).await?;
-        if let Err(e) = self.db.set_task_rss_source(&task_id, &plan.source_id).await {
-            log_info!("[rss] set_task_rss_source error: {}", e);
+    ) -> Option<bool> {
+        if !self.rss.owns_download(plan) {
+            log_info!("[rss] rejected stale or changed creation intent");
+            return None;
         }
-        self.rss
-            .mark_downloaded(&plan.source_id, &plan.guid, &task_id)
-            .await;
-        // 补一次全量任务快照：`create_task` 只发单条 `TaskProgress`，而该事件
-        // **不带 queue_id**——客户端「按进度新建任务」只能拿到一个 queue_id 为
-        // 空的条目，于是新任务不属于任何队列、队列视图里根本看不见，得手动
-        // 停/启队列触发全量刷新才归位。客户端自己发起的创建不受影响（它本来
-        // 就知道队列），RSS 是引擎自发的，必须由引擎把归属补上。
-        self.send_tasks_snapshot().await;
-        Some(task_id)
+        match self
+            .db
+            .rss_creation_decision(&plan.source_id, &plan.guid, &plan.download_claim)
+            .await
+        {
+            Ok(None) => {}
+            // A receipt confirms association, but is not a fresh publication.
+            Ok(Some(_)) => return Some(false),
+            Err(error) => {
+                crate::logger::report_error("download-manager", "check RSS operation", &error);
+                return None;
+            }
+        }
+        let created = match self.create_single_task(spec, false, Some(plan)).await {
+            Ok((_, created)) => created,
+            // Another claimant committed after preflight. Its association is
+            // final; this caller owns neither publication nor claim release.
+            Err(DbError::RssReplay { .. }) => return Some(false),
+            Err(error) => {
+                if !matches!(error, DbError::CreationUnknown(_)) {
+                    self.rss.release_download(plan).await;
+                }
+                crate::logger::report_error("download-manager", "create RSS task", &error);
+                return None;
+            }
+        };
+        if created {
+            self.send_tasks_snapshot().await;
+        }
+        Some(created)
+    }
+
+    fn rss_queue_available(&self, plan: &crate::rss::RssDownloadPlan) -> bool {
+        if plan.queue_id.is_empty() || self.queues.contains_key(&plan.queue_id) {
+            return true;
+        }
+        log_info!("[rss] explicit queue unavailable; item remains unclaimed");
+        false
     }
 
     /// 保存目录兜底链：订阅目录 → 队列默认目录 → 全局默认目录（§3.1）。
@@ -21757,10 +22016,6 @@ impl DownloadManager {
     }
 }
 
-/// Minimum interval between forwarding progress to the host (per task) to avoid
-/// flooding the signal channel when many segments report simultaneously.
-const MIN_DART_INTERVAL_MS: u128 = 500;
-
 /// 供 BT runtime 上的做种恢复任务发进度事件（读最新行，status 恒 3）。
 #[cfg(feature = "bt")]
 async fn emit_seeding_progress(
@@ -21772,7 +22027,7 @@ async fn emit_seeding_progress(
 ) {
     // 读库 + 发出同样要与在途整表快照互斥，见 `Db::lock_event_order`。
     let _order = db.lock_event_order().await;
-    match db.load_task_by_id(task_id).await {
+    match db.load_task_snapshot(task_id).await {
         Ok(Some(t)) => {
             sink.emit(EngineEvent::TaskProgress {
                 task_id: task_id.to_string(),
@@ -21796,555 +22051,6 @@ async fn emit_seeding_progress(
             let span = tracing::error_span!("seeding_progress", task_id);
             let _guard = span.enter();
             crate::logger::report_error("download-manager", "load seeding progress", &error);
-        }
-    }
-}
-
-pub async fn progress_reporter(
-    mut rx: mpsc::Receiver<ProgressUpdate>,
-    db: Db,
-    sink: Arc<dyn EventSink>,
-) {
-    let mut states: HashMap<String, TaskSpeedState> = HashMap::new();
-    // Track last time we forwarded progress to the host per task (rate limiting).
-    let mut last_dart_send: HashMap<String, std::time::Instant> = HashMap::new();
-    // Track last DB persistence per task (independent of host updates).
-    let mut last_db_save: HashMap<String, std::time::Instant> = HashMap::new();
-    // BT 数据完成通知去重:每个 task_id 只发一次 `EngineEvent::BtDataFinished`
-    // (完成搬移失败后的重试路径可能再次进入 finished 分支)。
-    let mut bt_finish_notified: HashSet<String> = HashSet::new();
-
-    while let Some(update) = rx.recv().await {
-        if !update.deleted_tasks.is_empty() {
-            let deleted = update.deleted_tasks;
-            for task_id in &deleted {
-                states.remove(task_id);
-                last_dart_send.remove(task_id);
-                last_db_save.remove(task_id);
-                bt_finish_notified.remove(task_id);
-            }
-            crate::speed_history::forget(&db, &deleted).await;
-            // 与终态帧同理：必须排在任何「删除前读库」的快照之后，否则快照会让已删任务复活。
-            let _order = db.lock_event_order().await;
-            sink.emit(EngineEvent::TasksDeleted(deleted));
-            continue;
-        }
-        let now = std::time::Instant::now();
-        let previous_downloaded_bytes = update
-            .download_baseline
-            .and_then(|_| states.get(&update.task_id).map(|state| state.latest_bytes));
-
-        // 测速计数器：下载器上报了传输层接收字节时用它，否则用落盘字节。
-        let speed_counter = update.transfer_bytes.unwrap_or(update.downloaded_bytes);
-        let speed_from_transfer = update.transfer_bytes.is_some();
-
-        // Latch file_name: once we get a non-empty name, remember it.
-        let state = states.entry(update.task_id.clone()).or_insert_with(|| {
-            TaskSpeedState {
-                ema_speed: 0.0,
-                sample_bytes: speed_counter,
-                sample_time: now,
-                latest_speed_bytes: speed_counter,
-                speed_from_transfer,
-                last_transfer_bytes: None,
-                unsent_transfer_bytes: 0,
-                staged_download: false,
-                latest_bytes: update.downloaded_bytes,
-                file_name: String::new(),
-                cached_segments: None,
-                cached_runtime: None,
-                last_sent_status: -1, // never sent yet
-                last_raw_status: update.status,
-                awaiting_first_growth: update.status == 1,
-                sent_nonzero_speed: false,
-                logged_missing_segments: false,
-                has_estimate: false,
-                upload_rate: CounterRate::default(),
-                last_uploaded_snapshot: 0,
-                cumulative_uploaded: 0,
-            }
-        });
-
-        // HLS writers enqueue their final checkpoint before TaskDone (pause) or
-        // the failure update. Keep the FIFO order without re-emitting status 1.
-        if update.cache_runtime_only {
-            state.cached_runtime = update.runtime;
-            continue;
-        }
-
-        // BT upload accounting: a newly created state has no baseline. Seed it
-        // from the persisted DB value so pause/resume cycles (or reporter
-        // restarts) don't briefly flash zero in the UI before the next delta.
-        if state.cumulative_uploaded == 0
-            && let Ok(db_total) = db.get_task_uploaded_bytes(&update.task_id).await
-        {
-            state.cumulative_uploaded = db_total;
-        }
-
-        if !update.file_name.is_empty() {
-            state.file_name = update.file_name.clone();
-        }
-
-        // Always cache the latest segment snapshot, regardless of rate-limiting.
-        if update.segment_details.is_some() {
-            state.cached_segments = update.segment_details.clone();
-        }
-        if let Some(runtime) = update.runtime {
-            state.cached_runtime = Some(runtime);
-        }
-
-        // 接收字节在同一次运行内单调；比上次小 = 新一轮运行的计数器（从 0 起）。
-        // 未转发的部分攒着，随下一次转发的进度帧交给宿主统计流量。
-        if let Some(transfer) = update.transfer_bytes {
-            let fresh = match state.last_transfer_bytes {
-                Some(previous) if transfer >= previous => transfer - previous,
-                _ => transfer,
-            };
-            state.unsent_transfer_bytes = state.unsent_transfer_bytes.saturating_add(fresh.max(0));
-            state.last_transfer_bytes = Some(transfer);
-        }
-        state.staged_download |= update.staged_download;
-
-        // -----------------------------------------------------------------
-        // Fixed-window speed calculation
-        //
-        // Instead of computing instant speed on every incoming update
-        // (which is noisy for multi-segment downloads where dt can be as
-        // short as 5 ms due to interleaved worker reports), we accumulate
-        // bytes and compute speed once per SPEED_SAMPLE_INTERVAL_MS.
-        //
-        // Resume / status-transition handling:
-        // - Entering downloading (5/2 -> 1) may carry baseline jumps.
-        // - Some sources send an initial status=1 with downloaded=0, then
-        //   quickly jump to resumed bytes on the next update.
-        // - 首个「有增长」的更新被吸收为测量基线（awaiting_first_growth），
-        //   之后的增量才计入速度——跳变永远进不了速度计算。
-        // -----------------------------------------------------------------
-        let entered_downloading = update.status == 1 && state.last_raw_status != 1;
-        if entered_downloading {
-            state.ema_speed = 0.0;
-            state.sample_bytes = speed_counter;
-            state.sample_time = now;
-            state.awaiting_first_growth = true;
-            state.sent_nonzero_speed = false;
-            state.has_estimate = false;
-        }
-
-        if update.status == 1 {
-            // Non-monotonic check (e.g. server reset, re-probe); switching
-            // between written and received counters is a new baseline too.
-            if speed_counter < state.latest_speed_bytes
-                || speed_from_transfer != state.speed_from_transfer
-            {
-                state.ema_speed = 0.0;
-                state.sample_bytes = speed_counter;
-                state.sample_time = now;
-                state.awaiting_first_growth = true;
-                state.has_estimate = false;
-            }
-
-            state.latest_speed_bytes = speed_counter;
-            state.speed_from_transfer = speed_from_transfer;
-
-            // 首增长基线吸收：进入下载态后第一个「有增长」的更新可能携带
-            // resume 基线跳变，其 delta 不代表真实传输。把它仅用作测量基线
-            // （代价：丢弃至多一条更新 ≈ 200ms 的真实增量），后续增量即纯
-            // 传输字节。
-            if state.awaiting_first_growth && speed_counter > state.sample_bytes {
-                state.awaiting_first_growth = false;
-                state.sample_bytes = speed_counter;
-                state.sample_time = now;
-            }
-
-            // Only compute speed when the sampling window expires.
-            // 本次下载态尚无估计时用种子短窗尽快出第一个值并直接采用；之后一律
-            // 1s 稳态窗 + EMA 平滑——包括停顿衰减到 0 后的恢复，否则限速器空闲期
-            // 攒下的突发会被短窗直接显示成超限速度。
-            let window_ms = if state.has_estimate {
-                SPEED_SAMPLE_INTERVAL_MS
-            } else {
-                SPEED_SEED_INTERVAL_MS
-            };
-            let window_elapsed_ms = now.duration_since(state.sample_time).as_millis();
-            if window_elapsed_ms >= window_ms {
-                let dt = now.duration_since(state.sample_time).as_secs_f64();
-                let delta = speed_counter - state.sample_bytes;
-
-                if delta > 0 && dt > 0.01 {
-                    let window_speed = delta as f64 / dt;
-                    if state.has_estimate {
-                        state.ema_speed =
-                            EMA_ALPHA * window_speed + (1.0 - EMA_ALPHA) * state.ema_speed;
-                    } else {
-                        // First valid sample — adopt directly for instant feedback.
-                        state.ema_speed = window_speed;
-                        state.has_estimate = true;
-                    }
-                } else {
-                    // No new bytes in this window — connection may be stalling.
-                    // Decay aggressively so the UI reflects actual throughput.
-                    state.ema_speed *= SPEED_DECAY_FACTOR;
-                    if state.ema_speed < SPEED_ZERO_FLOOR {
-                        state.ema_speed = 0.0;
-                    }
-                }
-
-                // Advance sampling window baseline.
-                state.sample_bytes = speed_counter;
-                state.sample_time = now;
-            }
-            // Within the window: just accumulate bytes, no speed recalc.
-        } else {
-            // Non-downloading state: reset everything.
-            state.ema_speed = 0.0;
-            state.awaiting_first_growth = false;
-            state.sent_nonzero_speed = false;
-            state.has_estimate = false;
-            state.sample_bytes = speed_counter;
-            state.sample_time = now;
-            state.latest_speed_bytes = speed_counter;
-            state.speed_from_transfer = speed_from_transfer;
-        }
-        state.latest_bytes = update.downloaded_bytes;
-        state.last_raw_status = update.status;
-        state
-            .upload_rate
-            .observe(u64::try_from(update.uploaded_bytes).unwrap_or(0), now);
-
-        // -----------------------------------------------------------------
-        // BT upload cumulative accounting (download + seeding phases).
-        //
-        // librqbit's `stats.live.snapshot.uploaded_bytes` is a per-session
-        // counter that resets to zero whenever the torrent is paused and
-        // resumed (or the whole BT session is rebuilt). To keep the UI's
-        // "uploaded bytes / ratio" correct across these resets, we delta-
-        // accumulate against the DB column `tasks.uploaded_bytes`.
-        //
-        // A task is treated as a BT uploader once it has ever reported a
-        // non-zero upload snapshot. On the first such
-        // observation (or after a state reset on resume) we load the DB
-        // baseline so we can continue from the previous cumulative value.
-        // -----------------------------------------------------------------
-        let mut cumulative_uploaded = update.uploaded_bytes;
-        let is_bt_upload = update.uploaded_bytes > 0 || state.last_uploaded_snapshot > 0;
-        if is_bt_upload {
-            let snapshot = update.uploaded_bytes;
-            let delta = if snapshot >= state.last_uploaded_snapshot {
-                snapshot - state.last_uploaded_snapshot
-            } else {
-                // Counter reset (pause/resume or session rebuild). Do not
-                // subtract a negative delta; the new session's counter starts
-                // from zero and will be accumulated going forward.
-                0
-            };
-            state.last_uploaded_snapshot = snapshot;
-
-            if delta > 0 {
-                state.cumulative_uploaded =
-                    match db.add_task_uploaded_bytes(&update.task_id, delta).await {
-                        Ok(total) => total,
-                        Err(e) => {
-                            log_info!(
-                                "[progress-reporter] add_task_uploaded_bytes error for {}: {}",
-                                &update.task_id,
-                                e
-                            );
-                            state.cumulative_uploaded.saturating_add(delta)
-                        }
-                    };
-            }
-
-            cumulative_uploaded = state.cumulative_uploaded;
-        }
-
-        // BT 数据下载完成标记:绕过节流立即上报(一次性事件,节流可能吞掉),
-        // 按 task_id 去重。
-        if update.bt_data_finished && bt_finish_notified.insert(update.task_id.clone()) {
-            sink.emit(EngineEvent::BtDataFinished {
-                task_id: update.task_id.clone(),
-            });
-        }
-
-        let smoothed_speed = state.ema_speed as i64;
-        // 任务速度曲线：下载态逐秒累计平滑速度（与界面显示同源），离开下载态落库。
-        crate::speed_history::observe(
-            &db,
-            &update.task_id,
-            update.status == 1,
-            smoothed_speed,
-            now,
-        )
-        .await;
-        let resolved_name = state.file_name.clone();
-
-        // For terminal states (completed / error / paused) always send immediately.
-        // For downloading (status=1) and preparing (status=5), rate-limit to avoid flooding the host.
-        // BT tasks that are actively seeding (status=3, seeding_status=1) are also
-        // treated as live so the UI keeps receiving upload speed updates.
-        let is_seeding = update.seeding_status == SEEDING_STATUS_ACTIVE;
-        let is_terminal = update.status != 1 && update.status != 5 && !is_seeding;
-        // Status transitions (e.g. preparing→downloading) must also be sent
-        // immediately so the UI never skips an intermediate state.
-        let is_status_change = update.status != state.last_sent_status;
-        // 速度从 0 → 非零的首次转变（起步/恢复后的第一个速度估计）视同
-        // 状态变更立即推送：不被 500ms 节流吞掉，速度与 ETA 即刻可见。
-        let speed_now_visible =
-            update.status == 1 && smoothed_speed > 0 && !state.sent_nonzero_speed;
-        let should_send = is_terminal || is_status_change || speed_now_visible || {
-            let last = last_dart_send.get(&update.task_id);
-            last.is_none()
-                || now.duration_since(*last.unwrap_or(&now)).as_millis() >= MIN_DART_INTERVAL_MS
-        };
-
-        // Always send if this update carries a newly resolved file_name.
-        let has_new_name = !update.file_name.is_empty();
-
-        if should_send
-            || has_new_name
-            || update.download_baseline.is_some()
-            || update.end_transfer_measurement
-        {
-            // Terminal states (completed / error / paused) should report zero
-            // speed so the UI doesn't show a stale EMA value. Active seeders keep
-            // their upload speed so the list/detail panels remain accurate.
-            let report_speed = if is_terminal { 0 } else { smoothed_speed };
-            if report_speed > 0 {
-                state.sent_nonzero_speed = true;
-            }
-            {
-                // Terminal and authoritative baseline frames must follow any
-                // snapshot whose DB read preceded this transfer boundary.
-                let _order = if (update.status != 1 && update.status != 5)
-                    || update.download_baseline.is_some()
-                {
-                    Some(db.lock_event_order().await)
-                } else {
-                    None
-                };
-                if let Some(downloaded_bytes) = update.download_baseline {
-                    sink.emit(EngineEvent::TaskTransferBaseline {
-                        task_id: update.task_id.clone(),
-                        downloaded_bytes,
-                        previous_downloaded_bytes,
-                    });
-                }
-                if state.unsent_transfer_bytes > 0 {
-                    sink.emit(EngineEvent::TaskTransferred {
-                        task_id: update.task_id.clone(),
-                        bytes: std::mem::take(&mut state.unsent_transfer_bytes),
-                    });
-                }
-                if state.staged_download && matches!(update.status, 2..=4) {
-                    // All staged traffic was accounted above. The terminal
-                    // value may restore the old checkpoint, not represent I/O.
-                    sink.emit(EngineEvent::TaskTransferBaseline {
-                        task_id: update.task_id.clone(),
-                        downloaded_bytes: update.downloaded_bytes,
-                        previous_downloaded_bytes: None,
-                    });
-                }
-                sink.emit(EngineEvent::TaskProgress {
-                    task_id: update.task_id.clone(),
-                    status: update.status,
-                    downloaded_bytes: update.downloaded_bytes,
-                    total_bytes: update.total_bytes,
-                    speed: report_speed,
-                    file_name: resolved_name,
-                    save_dir: update.save_dir,
-                    url: String::new(),
-                    error_message: update.error_message.clone(),
-                    upload_speed_bps: if is_terminal {
-                        0
-                    } else {
-                        state.upload_rate.bps()
-                    },
-                    uploaded_bytes: cumulative_uploaded,
-                    seeding_status: update.seeding_status,
-                    seeding_message: update.seeding_message.clone(),
-                    seeding_time_secs: update.seeding_time_secs,
-                });
-                if update.end_transfer_measurement {
-                    sink.emit(EngineEvent::TaskTransferMeasurementEnded {
-                        task_id: update.task_id.clone(),
-                    });
-                    state.last_transfer_bytes = None;
-                }
-            }
-            if let Some(mut runtime) = state.cached_runtime.clone() {
-                if is_terminal {
-                    runtime.sampled_at_ms = chrono::Utc::now().timestamp_millis();
-                    runtime.sample_sequence = crate::transfer_activity::next_sample_sequence();
-                    if update.total_bytes > 0 {
-                        runtime.total_bytes = update.total_bytes;
-                    }
-                    runtime.active_transfers = runtime.active_transfers.map(|_| 0);
-                    for segment in &mut runtime.segments {
-                        segment.active = segment.active.map(|_| false);
-                        if update.status == 3 {
-                            segment.downloaded_bytes = segment.end_byte - segment.start_byte + 1;
-                        }
-                    }
-                }
-                sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
-            }
-
-            // Send segment-level progress for IDM-style visualization.
-            // Use the cached snapshot (updated on every incoming update)
-            // instead of the current update's segment_details, because
-            // rate-limiting may cause the current update to lack details.
-            if let Some(ref segs) = state.cached_segments {
-                // When task is completed (status==3), fix up each segment's
-                // downloaded_bytes to its full size so the detail panel
-                // displays 100% even if the last segment update was stale
-                // (e.g. download finished too fast for an intermediate update).
-                let final_segs: Vec<SegmentDetail> = if update.status == 3 {
-                    segs.iter()
-                        .map(|s| {
-                            let full_size = s.end_byte - s.start_byte + 1;
-                            SegmentDetail {
-                                index: s.index,
-                                start_byte: s.start_byte,
-                                end_byte: s.end_byte,
-                                downloaded_bytes: full_size,
-                            }
-                        })
-                        .collect()
-                } else {
-                    segs.iter()
-                        .map(|s| SegmentDetail {
-                            index: s.index,
-                            start_byte: s.start_byte,
-                            end_byte: s.end_byte,
-                            downloaded_bytes: s.downloaded_bytes,
-                        })
-                        .collect()
-                };
-
-                // Routine per-send logging is intentionally omitted here:
-                // this branch fires up to twice per second per task and the
-                // resulting "sending SegmentProgress" lines carry no
-                // diagnostic value while dominating the log volume.
-                sink.emit(EngineEvent::SegmentProgress {
-                    task_id: update.task_id.clone(),
-                    total_bytes: update.total_bytes,
-                    segment_count: segs.len() as i32,
-                    segments: final_segs,
-                });
-                state.logged_missing_segments = false;
-            } else if !state.logged_missing_segments {
-                // Genuine anomaly (segment panel will stay empty), but it
-                // repeats on every rate-limited send — log once per task
-                // until segments appear again.
-                log_info!(
-                    "[seg-vis] NO cached segments for task {}, segment_details in update: {}",
-                    update.task_id,
-                    update.segment_details.is_some()
-                );
-                state.logged_missing_segments = true;
-            }
-
-            state.last_sent_status = update.status;
-            last_dart_send.insert(update.task_id.clone(), now);
-        }
-
-        // Persist progress to DB periodically (per-task timer, matches
-        // segment persistence interval for crash-recovery consistency).
-        //
-        // DB writes are fire-and-forget (spawned, not awaited) so they don't
-        // block the progress consumption loop.  Under high throughput (many
-        // HTTP segments + BT) the channel would back-pressure and stall BT
-        // progress reporting if we awaited each DB write synchronously.
-        if update.status == 1 && !update.staged_download {
-            let task_last_save = last_db_save.entry(update.task_id.clone()).or_insert(now);
-            if task_last_save.elapsed().as_secs() >= downloader::DB_SAVE_INTERVAL_SECS {
-                let db_clone = db.clone();
-                let tid = update.task_id.clone();
-                let dl = update.downloaded_bytes;
-                tokio::spawn(async move {
-                    // F009：单调写入。fire-and-forget 的 status=1 进度写入与下方
-                    // awaited 的 status=3 完成写入竞争同一把 DB Connection 锁，
-                    // 落库顺序不确定。一个先发起、携带中途较小 downloaded_bytes
-                    // 的后台写入可能在完成写入之后才抢到锁，把 100% 覆盖回中途值。
-                    // 用 MAX 语义的单调写入彻底消除该顺序依赖（进度只前进不回退）。
-                    if let Err(error) = db_clone.update_task_progress_monotonic(&tid, dl).await {
-                        let span = tracing::error_span!("progress_persistence", task_id = %tid);
-                        let _guard = span.enter();
-                        crate::logger::report_error(
-                            "download-manager",
-                            "persist active progress",
-                            &error,
-                        );
-                    }
-                });
-                *task_last_save = now;
-            }
-        }
-
-        // When a task completes, persist final downloaded_bytes *and*
-        // total_bytes to DB so that subsequent app restarts load correct
-        // 100% progress.  For unknown-size downloads the total_bytes was 0
-        // during transfer but gets resolved to the actual file size upon
-        // completion — we must persist that final value too.
-        // Completion writes are awaited (not fire-and-forget) to guarantee
-        // the final values are persisted before we clean up state.
-        if update.status == 3 {
-            if update.downloaded_bytes > 0 {
-                // F009：同样走单调写入。完成写入是该任务进度的最终权威值
-                // （= 文件总大小），用 MAX 语义后，任何在其之后才落库的陈旧
-                // status=1 后台写入（携带更小的中途值）都会被钳制为 no-op，
-                // 不会把已显示的 100% 覆盖回中途进度。
-                if let Err(error) = db
-                    .update_task_progress_monotonic(&update.task_id, update.downloaded_bytes)
-                    .await
-                {
-                    let span = tracing::error_span!(
-                        "progress_persistence",
-                        task_id = %update.task_id
-                    );
-                    let _guard = span.enter();
-                    crate::logger::report_error(
-                        "download-manager",
-                        "persist completed progress",
-                        &error,
-                    );
-                }
-            }
-            // Use total_bytes when available; fall back to downloaded_bytes
-            // for unknown-size downloads where total_bytes may still be 0.
-            let final_total = if update.total_bytes > 0 {
-                update.total_bytes
-            } else {
-                update.downloaded_bytes
-            };
-            if final_total > 0
-                && let Err(error) = db
-                    .update_task_total_bytes(&update.task_id, final_total)
-                    .await
-            {
-                let span = tracing::error_span!(
-                    "progress_persistence",
-                    task_id = %update.task_id
-                );
-                let _guard = span.enter();
-                crate::logger::report_error(
-                    "download-manager",
-                    "persist completed total bytes",
-                    &error,
-                );
-            }
-        }
-
-        // Clean up tasks that are no longer actively downloading.
-        // Status 2 (paused): speed state is stale; a fresh one will be
-        //   created via `or_insert_with` when the task resumes.
-        // Status 3 (completed) / 4 (error/cancelled/deleted): terminal.
-        // 做种期的实时上传统计不经 reporter（由 manager 直接 sink.emit），
-        // 完成帧之后不会再有本任务的 ProgressUpdate，保留状态只会泄漏。
-        let should_remove_state = update.status == 2 || update.status == 3 || update.status == 4;
-        if should_remove_state {
-            states.remove(&update.task_id);
-            last_dart_send.remove(&update.task_id);
-            last_db_save.remove(&update.task_id);
         }
     }
 }
@@ -22659,9 +22365,15 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                collapse_resolve_variants("t1", &mut res, &NoopSelection, false)
-                    .await
-                    .is_ok()
+                resolve_route::collapse_resolve_variants(
+                    "t1",
+                    &mut res,
+                    Some(&NoopSelection),
+                    "mp4",
+                    false
+                )
+                .await
+                .is_ok()
             );
             assert_eq!(res.url, "https://v.example.com/mid");
             assert!(res.variants.is_empty());
@@ -22676,9 +22388,15 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                collapse_resolve_variants("t1", &mut res, &NoopSelection, false)
-                    .await
-                    .is_ok()
+                resolve_route::collapse_resolve_variants(
+                    "t1",
+                    &mut res,
+                    Some(&NoopSelection),
+                    "mp4",
+                    false
+                )
+                .await
+                .is_ok()
             );
             assert_eq!(res.url, "https://v.example.com/a");
         }
@@ -22701,9 +22419,15 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                collapse_resolve_variants("t1", &mut res, &NoopSelection, false)
-                    .await
-                    .is_ok()
+                resolve_route::collapse_resolve_variants(
+                    "t1",
+                    &mut res,
+                    Some(&NoopSelection),
+                    "mp4",
+                    false
+                )
+                .await
+                .is_ok()
             );
             assert_eq!(res.url, "https://v.example.com/audio");
             assert_eq!(res.file_name.as_deref(), Some("base.mp4"));
@@ -22756,8 +22480,14 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let selection =
-                collapse_resolve_variants("t1", &mut res, &CancelSelection, false).await;
+            let selection = resolve_route::collapse_resolve_variants(
+                "t1",
+                &mut res,
+                Some(&CancelSelection),
+                "mp4",
+                false,
+            )
+            .await;
             assert!(selection.is_err());
             assert_eq!(res.url, "https://old.example.com");
         }
@@ -23025,7 +22755,7 @@ mod tests {
         .expect("construct manager");
         mgr.set_max_auto_retries(0);
         let mut retry_rx = mgr.take_retry_rx().expect("retry receiver");
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "t-auto-failover".to_string(),
             ActiveTaskEntry {
                 hls_discard: None,
@@ -23057,7 +22787,7 @@ mod tests {
             ))
         );
         assert!(
-            !mgr.auto_retry_counts.contains_key("t-auto-failover"),
+            mgr.retries.auto_attempt("t-auto-failover").is_none(),
             "备用链路不得消耗用户配置的通用自动重试配额"
         );
         let (selected_proxy, route, ctx) = mgr
@@ -23140,7 +22870,9 @@ mod tests {
     }
 
     /// 构造一个刚以可重试错误失败、已排程自动重试的任务（#947 场景）。
-    async fn manager_with_retry_pending(ids: &[&str]) -> (DownloadManager, mpsc::Receiver<String>) {
+    async fn manager_with_retry_pending(
+        ids: &[&str],
+    ) -> (DownloadManager, mpsc::Receiver<Arc<str>>) {
         let db = Db::connect("sqlite::memory:")
             .await
             .expect("connect mem db");
@@ -23184,7 +22916,7 @@ mod tests {
         mgr.set_auto_retry_delay_secs(0);
         let retry_rx = mgr.take_retry_rx().expect("retry receiver");
         for (generation, id) in (1u64..).zip(ids) {
-            mgr.active_tasks.insert(
+            mgr.runs.fixture_active().insert(
                 id.to_string(),
                 ActiveTaskEntry {
                     hls_discard: None,
@@ -23203,10 +22935,7 @@ mod tests {
                 phase: TaskDonePhase::Finished,
             })
             .await;
-            assert!(
-                mgr.retry_scheduled.contains_key(*id),
-                "前置：{id} 已排程自动重试"
-            );
+            assert!(mgr.retries.is_pending(id), "前置：{id} 已排程自动重试");
         }
         (mgr, retry_rx)
     }
@@ -23229,9 +22958,14 @@ mod tests {
 
     #[cfg(feature = "plugins")]
     impl FailureDiagnosticLog {
-        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        fn capture(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            // With one registered dispatcher, tracing-core asks the thread that
+            // first touches each callsite. A sibling without a subscriber can
+            // then cache `never` for our ERROR. Keep the multi-dispatch path
+            // active for this guard only; never install a global subscriber.
+            let anchor = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
             let log = self.clone();
-            tracing::subscriber::set_default(
+            let guard = tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
                     .with_writer(move || log.clone())
                     .with_max_level(tracing::Level::WARN)
@@ -23239,7 +22973,8 @@ mod tests {
                     .with_target(false)
                     .without_time()
                     .finish(),
-            )
+            );
+            (guard, anchor)
         }
 
         fn text(&self) -> String {
@@ -23250,9 +22985,31 @@ mod tests {
     }
 
     #[cfg(feature = "plugins")]
+    #[test]
+    fn download_failure_diagnostics_capture_after_unsubscribed_first_hit() {
+        fn report() {
+            tracing::error!("terminal diagnostic capture probe");
+        }
+        let log = FailureDiagnosticLog::default();
+        let _subscriber = log.capture();
+        std::thread::spawn(report).join().expect("first caller");
+        assert!(log.text().is_empty());
+        report();
+        let captured = log.text();
+        assert_eq!(
+            captured
+                .matches("terminal diagnostic capture probe")
+                .count(),
+            1,
+            "{captured}"
+        );
+        assert!(captured.contains("ERROR"), "{captured}");
+    }
+
+    #[cfg(feature = "plugins")]
     async fn diagnostic_manager(
         tasks: &[(&str, &str)],
-    ) -> (DownloadManager, mpsc::Receiver<String>) {
+    ) -> (DownloadManager, mpsc::Receiver<Arc<str>>) {
         let (mgr, retry_rx) = manager_with_retry_pending(&[]).await;
         for &(id, reason) in tasks {
             mgr.db
@@ -23337,14 +23094,27 @@ mod tests {
         assert!(!pending.contains("download failed"), "{pending}");
 
         release.send(()).expect("callback is still alive");
-        mgr.handle_plugin_retry_event(next_diagnostic_event(&mut events).await)
-            .await;
+        let settled = next_diagnostic_event(&mut events).await;
+        assert!(matches!(
+            &settled,
+            PluginRetryEvent::FailureSettled { task_id, generation: 7 } if task_id == "failed-task"
+        ));
+        assert!(
+            mgr.current_failure_for_diagnostic("failed-task")
+                .await
+                .is_some()
+        );
+        mgr.handle_plugin_retry_event(settled).await;
+        assert!(!mgr.pending_failure_diagnostics.contains_key("failed-task"));
+        let first = log.text();
+        assert_eq!(first.matches("download failed").count(), 1, "{first}");
         mgr.handle_plugin_retry_event(PluginRetryEvent::FailureSettled {
             task_id: "failed-task".to_owned(),
             generation: 7,
         })
         .await;
         let logs = log.text();
+        assert_eq!(logs, first, "duplicate settlement changed the log");
         let terminal: Vec<_> = logs
             .lines()
             .filter(|line| line.contains("download failed"))
@@ -23379,6 +23149,13 @@ mod tests {
         let _subscriber = log.capture();
 
         let (release, held) = oneshot::channel::<()>();
+        let expected = mgr
+            .db
+            .retry_budget("retry-task")
+            .await
+            .expect("failure budget");
+        mgr.retry_callbacks
+            .insert("retry-task".into(), (9, expected));
         mgr.defer_failure_diagnostic(
             "retry-task",
             9,
@@ -23388,6 +23165,8 @@ mod tests {
                     .send(PluginRetryEvent::Retry {
                         task_id: "retry-task".to_owned(),
                         delay_ms: 0,
+                        generation: 9,
+                        interceptor: false,
                     })
                     .expect("deliver onError retry");
             })],
@@ -23552,8 +23331,11 @@ mod tests {
         .expect("construct manager");
         mgr.set_hash_after_download(Some(crate::file_hash::HashAlgorithm::Sha256));
         let mut hashes = mgr.take_file_hash_rx().expect("file hash receiver");
+        #[cfg(any(windows, target_os = "macos"))]
+        let shared_version =
+            crate::file_hash::VerifiedFile::capture(&dir.join("hello.txt")).unwrap();
         for (generation, id) in (1u64..).zip(["plain", "verified", "folder", "flat-bt"]) {
-            mgr.active_tasks.insert(
+            mgr.runs.fixture_active().insert(
                 id.to_string(),
                 ActiveTaskEntry {
                     hls_discard: None,
@@ -23624,6 +23406,10 @@ mod tests {
             async move { db.load_task_by_id(id).await.expect("load").expect("row") }
         };
         assert_eq!(row("plain").await.file_hash, expected);
+        #[cfg(any(windows, target_os = "macos"))]
+        shared_version
+            .recheck(&dir.join("hello.txt"))
+            .expect("other completions must not mark a shared output");
         assert_eq!(
             row("verified").await.file_hash,
             "md5=5d41402abc4b2a76b9719d911017c592"
@@ -23682,6 +23468,7 @@ mod tests {
         )
         .expect("hash original file");
         let outcome = crate::file_hash::FileHashOutcome {
+            revision: mgr.db.hash_revision(&verified).await.unwrap().unwrap(),
             task_id: verified.task_id,
             completed_at: verified.completed_at,
             save_dir: verified.save_dir,
@@ -23867,9 +23654,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_retry_cannot_consume_a_new_deadline_for_the_same_failed_task() {
+        let (mut mgr, mut rx) = manager_with_retry_pending(&["t"]).await;
+        let old = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let current = mgr.retries.register("t", "later".into());
+        mgr.resume_task_auto(old).await;
+        assert!(mgr.is_task_in_error("t").await);
+        assert_eq!(mgr.retries.pending_in_queue("later").next(), Some("t"));
+        assert!(mgr.retries.consume(&current));
+    }
+
+    #[tokio::test]
+    async fn removing_history_does_not_cancel_a_scheduled_retry() {
+        let (mut mgr, _rx) = manager_with_retry_pending(&["retry"]).await;
+        let (_, status, revision) = mgr.db.task_results().await.expect("snapshot").remove(0);
+        assert!(
+            mgr.remove_task_result("retry", status, revision)
+                .await
+                .is_err()
+        );
+        assert!(mgr.retries.is_pending("retry"));
+        assert!(
+            mgr.db
+                .load_task_by_id("retry")
+                .await
+                .expect("load")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn host_stop_preserves_unclaimed_retry_and_due_schedule() {
+        let (mut mgr, mut rx) = manager_with_retry_pending(&["t"]).await;
+        let ticket = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let stop = CancellationToken::new();
+        mgr.bind_host_stop(stop.clone());
+        mgr.scheduled_tasks.insert("t".into(), 1);
+        stop.cancel();
+        mgr.resume_task_auto(ticket.clone()).await;
+        mgr.tick_queue_schedules().await;
+        mgr.tick_task_schedules().await;
+        mgr.batch_resume(&["t".into()]).await;
+        assert!(mgr.retries.owns(&ticket));
+        assert!(mgr.scheduled_tasks.contains_key("t"));
+        assert!(mgr.is_task_in_error("t").await);
+        assert!(!mgr.runs.active("t"));
+        assert!(mgr.pending_queue.is_empty());
+    }
+
+    #[tokio::test]
     async fn pausing_retry_pending_failed_task_stops_the_scheduled_retry() {
         let (mut mgr, mut retry_rx) = manager_with_retry_pending(&["t"]).await;
+        let fired = tokio::time::timeout(std::time::Duration::from_secs(1), retry_rx.recv())
+            .await
+            .expect("timer fires")
+            .expect("ticket");
         mgr.pause_task("t").await;
+        mgr.resume_task_auto(fired).await;
 
         let row = mgr
             .db
@@ -23879,11 +23726,6 @@ mod tests {
             .expect("row");
         assert_eq!(row.status, 2, "失败任务暂停后落为已暂停");
         assert!(mgr.retry_pending_task_ids().is_empty());
-        // 定时器仍会到点：宿主的守卫必须拒绝重启。
-        let fired = tokio::time::timeout(std::time::Duration::from_secs(1), retry_rx.recv())
-            .await
-            .expect("retry timer fires");
-        assert_eq!(fired.as_deref(), Some("t"));
         assert!(
             !mgr.is_task_in_error("t").await,
             "到点的重试不得再拉起已暂停任务"
@@ -23913,9 +23755,15 @@ mod tests {
             .await
             .expect("set terminal failure");
 
-        let mut ids = mgr.retry_pending_task_ids();
-        ids.push("done-failing".to_string());
+        let ids = mgr.retry_pending_task_ids();
         mgr.batch_pause_all(&ids).await;
+        assert!(
+            mgr.db
+                .retry_budget("done-failing")
+                .await
+                .expect("budget")
+                .blocked
+        );
 
         let status = |row: Option<TaskInfo>| row.expect("row").status;
         assert_eq!(
@@ -24008,7 +23856,7 @@ mod tests {
             ..Default::default()
         };
         mgr.set_max_auto_retries(-1);
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             ID.into(),
             ActiveTaskEntry {
                 hls_discard: None,
@@ -24035,11 +23883,8 @@ mod tests {
             mgr.plugin_request_retry(ID, 0).await;
             assert!(mgr.retry_pending_task_ids().is_empty());
 
-            mgr.intercept_retry_marks
-                .lock()
-                .expect("marks")
-                .insert(ID.into());
-            mgr.plugin_request_retry(ID, 0).await;
+            let expected = mgr.db.retry_budget(ID).await.expect("budget");
+            mgr.request_failure_retry(ID, 0, true, expected).await;
             assert!(mgr.retry_pending_task_ids().is_empty());
         }
     }
@@ -24142,9 +23987,11 @@ mod tests {
     /// 正常文件名必须解析为 `save_dir` 下的直接子路径。
     #[test]
     fn task_target_path_joins_safe_name_onto_save_dir() {
+        assert_eq!(task_target_path("save/dir", "movie.mp4"), None);
+        let directory = std::env::temp_dir();
         assert_eq!(
-            task_target_path("save/dir", "movie.mp4"),
-            Some(PathBuf::from("save/dir").join("movie.mp4"))
+            task_target_path(directory.to_str().unwrap(), "movie.mp4"),
+            Some(directory.join("movie.mp4"))
         );
     }
 
@@ -24377,7 +24224,7 @@ mod tests {
 
     /// 文件跟踪测试用的空清理通道发送端：`auto_delete = false` 的用例不会
     /// 触碰它，只是为了填满 `scan_missing_files` 的形参。
-    fn noop_cleanup_tx() -> mpsc::Sender<Vec<String>> {
+    fn noop_cleanup_tx() -> mpsc::Sender<()> {
         mpsc::channel(8).0
     }
 
@@ -24414,10 +24261,8 @@ mod tests {
 
     #[tokio::test]
     async fn pr1241_remaining_cleanup_removes_only_owned_partial_files() {
-        let dir = unique_filetrack_test_dir("unfinished_cleanup");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (_root, db, dir) = Db::isolated_output().await;
         let save_dir = dir.to_string_lossy();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         insert_task_at_status(&db, "paused", &save_dir, "movie.mp4", 2).await;
         insert_task_at_status(&db, "failed", &save_dir, "unstarted.bin", 4).await;
         insert_task_at_status(&db, "completed", &save_dir, "completed.bin", 3).await;
@@ -24473,15 +24318,74 @@ mod tests {
 
     #[cfg(feature = "bt")]
     #[tokio::test]
+    async fn bt_rename_recovery_commits_only_the_original_member() -> anyhow::Result<()> {
+        for replaced in [false, true] {
+            let (_root, db, dir) = Db::isolated_output().await;
+            let save = dir.to_str().unwrap();
+            let id = "rename-replay";
+            let key = crate::bt_move::journal_key(id);
+            db.insert_task(
+                id,
+                "torrent-file://fixture",
+                "payload.bin",
+                save,
+                1,
+                0,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await?;
+            db.update_task_status(id, 2, "").await?;
+            db.save_torrent_file_bytes(id, b"d4:infod6:lengthi7e4:name11:payload.bin12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee").await?;
+            db.save_bt_selected_files(id, &[], true).await?;
+            let stage = bt_downloader::bt_stage_dir(save, id);
+            std::fs::create_dir(&stage)?;
+            std::fs::write(stage.join("payload.bin"), b"partial")?;
+            sqlx::query("CREATE TRIGGER reject_rename BEFORE UPDATE OF bt_file_renames ON tasks BEGIN SELECT RAISE(ABORT,'reject layout'); END")
+                .execute(db.pool()).await?;
+            let mut manager = sched_manager(&db, 1);
+            assert!(manager.rename_bt_file(id, 0, "sub/new").await.is_err());
+            let raw = db.get_config(&key).await?.unwrap();
+            assert!(db.bt_move_fence(id).await?.renames.is_empty());
+            let moved = stage.join("sub/new");
+            assert_eq!(std::fs::read(&moved)?, b"partial");
+            assert!(manager.recheck_bt_task(id).await.is_err());
+            sqlx::query("DROP TRIGGER reject_rename")
+                .execute(db.pool())
+                .await?;
+            if replaced {
+                std::fs::rename(&moved, stage.join("detached"))?;
+                std::fs::write(&moved, b"foreign")?;
+            }
+            for _ in 0..2 {
+                sched_manager(&db, 1).recover_bt_moves().await?;
+                let table = db.bt_move_fence(id).await?.renames;
+                if replaced {
+                    assert!(table.is_empty());
+                    assert_eq!(db.get_config(&key).await?.as_deref(), Some(raw.as_str()));
+                    assert_eq!(std::fs::read(&moved)?, b"foreign");
+                    assert_eq!(std::fs::read(stage.join("detached"))?, b"partial");
+                } else {
+                    assert_eq!(table, r#"{"0":"sub/new"}"#);
+                    assert_eq!(db.get_config(&key).await?, None);
+                    assert_eq!(std::fs::read(&moved)?, b"partial");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
     async fn pr1241_remaining_cleanup_removes_bt_staging_not_published_payload() {
-        let dir = unique_filetrack_test_dir("unfinished_bt_cleanup");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (_root, db, dir) = Db::isolated_output().await;
         let save_dir = dir.to_string_lossy();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let id = "paused-bt";
         db.insert_task(
             id,
-            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+            "torrent-file://payload.torrent",
             "payload.bin",
             &save_dir,
             1,
@@ -24494,6 +24398,8 @@ mod tests {
         .await
         .unwrap();
         db.update_task_status(id, 2, "").await.unwrap();
+        db.save_torrent_file_bytes(id, b"d4:infod6:lengthi7e4:name11:payload.bin12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee").await.unwrap();
+        db.save_bt_selected_files(id, &[], true).await.unwrap();
         let stage = bt_downloader::bt_stage_dir(&save_dir, id);
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(stage.join("payload.bin"), b"partial").unwrap();
@@ -24540,9 +24446,9 @@ mod tests {
         use bt_downloader::{FlatCompletionPaths, FlatFileStamp, FlatMoveDir};
 
         for (batch, delete_files) in [(false, true), (true, true), (false, false), (true, false)] {
-            let dir = tempfile::tempdir().unwrap();
+            let (_root, db, output) = Db::isolated_output().await;
+            let dir = tempfile::tempdir_in(output).unwrap();
             let save_dir = dir.path().to_str().unwrap();
-            let db = Db::connect("sqlite::memory:").await.unwrap();
             let id = "parked";
             let name = "payload.bin";
             insert_flat_delete_test_task(&db, id, save_dir, name, 2).await;
@@ -24631,9 +24537,9 @@ mod tests {
         use bt_downloader::{FlatCompletionPaths, FlatFileStamp};
 
         for batch in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let (_root, db, output) = Db::isolated_output().await;
+            let dir = tempfile::tempdir_in(output).unwrap();
             let save_dir = dir.path().to_str().unwrap();
-            let db = Db::connect("sqlite::memory:").await.unwrap();
             let id = "published";
             let main = "main.bin";
             let artifact = "artifact.bin";
@@ -24668,8 +24574,15 @@ mod tests {
             db.set_config(&key, &journal.to_string()).await.unwrap();
 
             let mut manager = sched_manager(&db, 1);
-            lock_reserved(&manager.reserved_temp_paths)
-                .insert(download_temp_path(save_dir, reserved));
+            let _held = ReservedTempPath::acquire(
+                &manager.reserved_temp_paths,
+                download_temp_path(save_dir, reserved),
+                false,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             if batch {
                 let outcome = manager
                     .delete_tasks_batch(&[id.to_owned()], true)
@@ -24858,6 +24771,50 @@ mod tests {
         .expect("construct manager")
     }
 
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn seed_window_skips_rejected_row_and_drains_after_recovery() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let manager = retention_test_manager(db.clone(), "/out");
+        let seeds = Arc::new(crate::bt_seeding::SeedingManager::new());
+        *db.seed_projection.lock().await = Some(seeds.clone());
+        for id in ["a", "b", "c", "d"] {
+            insert_task_at_status(&db, id, "/out", id, 3).await;
+            db.add_task_uploaded_bytes(id, 100).await?;
+            seeds.detached_sample(id, 29, 46).await;
+        }
+        sqlx::query("CREATE TRIGGER reject_seed BEFORE UPDATE ON tasks WHEN OLD.id='b' BEGIN SELECT RAISE(ABORT,'bad row'); END").execute(db.pool()).await?;
+        for _ in 0..4 {
+            manager.account_seeding_tick().await;
+        }
+        for id in ["a", "b", "c", "d"] {
+            let raw = db.load_task_by_id(id).await?.unwrap();
+            assert_eq!(raw.uploaded_bytes, if id == "b" { 100 } else { 129 });
+            assert_eq!(
+                db.load_task_snapshot(id).await?.unwrap().uploaded_bytes,
+                129
+            );
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+        manager.flush_seed_times(deadline).await;
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert_eq!(
+            seeds.pending_uploads().await.unwrap().marks(),
+            &[("b".to_owned(), 29)]
+        );
+        sqlx::query("DROP TRIGGER reject_seed")
+            .execute(db.pool())
+            .await?;
+        manager
+            .flush_seed_times(tokio::time::Instant::now() + std::time::Duration::from_secs(1))
+            .await;
+        let row = db.load_task_by_id("b").await?.unwrap();
+        assert_eq!((row.uploaded_bytes, row.seeding_time_secs), (129, 46));
+        assert!(seeds.pending_uploads().await.unwrap().marks().is_empty());
+        db.close().await;
+        Ok(())
+    }
+
     /// `-1` 删掉刚完成的非做种记录但留下文件；做种中 / 排队做种、保留期 0、
     /// 未超期的按天记录都不动。删除被占用时记录留下。
     #[tokio::test]
@@ -24945,7 +24902,8 @@ mod tests {
         );
         assert!(db.load_task_by_id("second").await.expect("load").is_some());
 
-        mgr.on_task_done(&TaskDone::finished("unrelated".to_owned(), 0))
+        mgr.runs.begin("unrelated", "", false, None).unwrap();
+        mgr.on_task_done(&TaskDone::finished("unrelated".to_owned(), 1))
             .await;
         assert!(
             db.load_task_by_id("second").await.expect("load").is_none(),
@@ -24980,7 +24938,8 @@ mod tests {
         mgr.retention_grace_period = std::time::Duration::from_secs(1);
         mgr.set_completed_record_retention_days(-1);
 
-        mgr.on_task_done(&TaskDone::finished("done".to_owned(), 0))
+        mgr.runs.begin("done", "", false, None).unwrap();
+        mgr.on_task_done(&TaskDone::finished("done".to_owned(), 1))
             .await;
         assert!(
             db.load_task_by_id("done").await.expect("load").is_some(),
@@ -25071,7 +25030,9 @@ mod tests {
         let mut mgr = retention_test_manager(db.clone(), &save_dir);
         mgr.set_completed_record_retention_days(-1);
 
-        mgr.load_and_send_all_tasks().await;
+        mgr.load_and_send_all_tasks()
+            .await
+            .expect("load startup state");
         assert!(
             db.load_task_by_id("done").await.expect("load").is_none(),
             "非做种的已完成记录在启动时清掉"
@@ -25135,7 +25096,9 @@ mod tests {
 
         let mut mgr = bt_test_manager(db.clone(), &work, bt_test_config(port));
         mgr.set_completed_record_retention_days(-1);
-        mgr.load_and_send_all_tasks().await;
+        mgr.load_and_send_all_tasks()
+            .await
+            .expect("load startup state");
 
         assert!(
             db.load_task_by_id("done").await.expect("load").is_none(),
@@ -25164,7 +25127,7 @@ mod tests {
         insert_task_at_status(&db, "idle", &save_dir, "idle.bin", 3).await;
         let mut mgr = retention_test_manager(db.clone(), &save_dir);
         mgr.set_completed_record_retention_days(-1);
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "live".to_string(),
             ActiveTaskEntry {
                 hls_discard: None,
@@ -25189,7 +25152,7 @@ mod tests {
             "不在 active_tasks 的已完成记录仍应清掉"
         );
 
-        mgr.active_tasks.remove("live");
+        mgr.runs.fixture_active().remove("live");
         assert_eq!(mgr.purge_expired_completed_records(true).await, 1);
         assert!(db.load_task_by_id("live").await.expect("load").is_none());
     }
@@ -25264,7 +25227,9 @@ mod tests {
         let mut mgr = bt_test_manager(db.clone(), &work, bt_test_config(port));
         mgr.set_completed_record_retention_days(-1);
 
-        mgr.load_and_send_all_tasks().await;
+        mgr.load_and_send_all_tasks()
+            .await
+            .expect("load startup state");
 
         let seed = db.load_task_by_id("seed").await.expect("load");
         assert_eq!(
@@ -25286,7 +25251,10 @@ mod tests {
         mgr.shutdown().await;
         let mut restarted = bt_test_manager(db.clone(), &work, bt_test_config(port));
         restarted.set_completed_record_retention_days(-1);
-        restarted.load_and_send_all_tasks().await;
+        restarted
+            .load_and_send_all_tasks()
+            .await
+            .expect("load startup state");
         let again = db.load_task_by_id("seed").await.expect("load");
         assert_eq!(
             again.as_ref().map(|task| task.seeding_status),
@@ -25360,7 +25328,8 @@ mod tests {
             .await
             .insert("archive".to_owned(), super::bt_archive::WorkResult::Pending);
 
-        mgr.on_task_done(&TaskDone::finished("archive".to_owned(), 0))
+        mgr.runs.begin("archive", "", false, None).unwrap();
+        mgr.on_task_done(&TaskDone::finished("archive".to_owned(), 1))
             .await;
         assert!(
             db.load_task_by_id("archive").await.expect("load").is_some(),
@@ -25591,7 +25560,7 @@ mod tests {
 
         mgr.resume_task(&bt_task_id).await;
         assert!(
-            !mgr.active_tasks.contains_key(&bt_task_id),
+            !mgr.runs.active(&bt_task_id),
             "BT task must not be spawned in active_tasks when BT is disabled"
         );
         let loaded = mgr
@@ -25610,9 +25579,11 @@ mod tests {
             .set_config("auto_resume_on_start", "true")
             .await
             .expect("set config");
-        mgr.auto_resume_on_start(vec![bt_task_id.clone()]).await;
+        mgr.db.update_task_status(&bt_task_id, 1, "").await.unwrap();
+        let claim = mgr.db.claim_startup().await.unwrap();
+        mgr.resume_on_start(&claim).await.unwrap();
         assert!(
-            !mgr.active_tasks.contains_key(&bt_task_id),
+            !mgr.runs.active(&bt_task_id),
             "auto_resume_on_start must skip BT task when BT is disabled"
         );
     }
@@ -25886,7 +25857,7 @@ mod tests {
         mgr.pending_queue.push_back(queued_bt("bt-queued"));
         mgr.drain_queue().await;
         assert!(mgr.pending_queue.is_empty(), "BT item must leave the queue");
-        assert!(!mgr.active_tasks.contains_key("bt-queued"));
+        assert!(!mgr.runs.active("bt-queued"));
         assert_eq!(status_of(&mgr.db, "bt-queued").await, 2);
         assert!(
             sink.events().iter().any(|event| matches!(
@@ -25905,7 +25876,7 @@ mod tests {
         // 恢复：停在「下载中」假象的任务落回暂停；暂停 / 失败任务保持原状。
         for id in ["bt-stuck", "bt-paused", "bt-failed"] {
             mgr.resume_task(id).await;
-            assert!(!mgr.active_tasks.contains_key(id), "{id} must not spawn");
+            assert!(!mgr.runs.active(id), "{id} must not spawn");
         }
         assert_eq!(status_of(&mgr.db, "bt-stuck").await, 2);
         assert_eq!(status_of(&mgr.db, "bt-paused").await, 2);
@@ -26014,6 +25985,58 @@ mod tests {
             port_end: port,
             ..Default::default()
         }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn startup_preserves_unproven_torrent_residue_and_location() -> anyhow::Result<()> {
+        let (_root, db, output) = Db::isolated_output().await;
+        let dir = output.to_str().unwrap();
+        db.seed_builtin_queues().await?;
+        for id in ["missing", "landed"] {
+            db.insert_task(
+                id,
+                "torrent-file://fixture",
+                id,
+                dir,
+                1,
+                7,
+                "",
+                crate::model::MAIN_QUEUE_ID,
+                "",
+                3,
+            )
+            .await?;
+            let stage = crate::bt_downloader::bt_stage_dir(dir, id);
+            std::fs::create_dir_all(stage.join("empty/sub"))?;
+            std::fs::write(stage.join(id), b"residue")?;
+            std::fs::write(stage.join("foreign"), b"foreign")?;
+        }
+        std::fs::write(output.join("landed"), b"product")?;
+        db.set_config("bt_completion_top_other", "missing").await?;
+        for _ in 0..2 {
+            let mut manager = bt_test_manager(
+                db.clone(),
+                &output,
+                BtConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+            );
+            manager.load_and_send_all_tasks().await?;
+            for id in ["missing", "landed"] {
+                let stage = crate::bt_downloader::bt_stage_dir(dir, id);
+                assert_eq!(db.load_task_by_id(id).await?.unwrap().file_name, id);
+                assert_eq!(std::fs::read(stage.join(id))?, b"residue");
+                assert_eq!(std::fs::read(stage.join("foreign"))?, b"foreign");
+                assert!(stage.join("empty/sub").is_dir());
+                assert!(!output.join(format!("{id} (1)")).try_exists()?);
+            }
+            assert!(!output.join("missing").try_exists()?);
+            assert!(!output.join("foreign").try_exists()?);
+            assert_eq!(std::fs::read(output.join("landed"))?, b"product");
+        }
+        Ok(())
     }
 
     #[cfg(feature = "bt")]
@@ -26203,8 +26226,8 @@ mod tests {
             status_after_pause,
             2,
             "pause did not persist: active={}, pending={}",
-            mgr.active_tasks.contains_key(&task_id),
-            mgr.pending_pauses.contains_key(&task_id)
+            mgr.runs.active(&task_id),
+            mgr.runs.flushing(&task_id)
         );
         let done = loop {
             let done = tokio::time::timeout(std::time::Duration::from_secs(10), done_rx.recv())
@@ -26424,6 +26447,57 @@ mod tests {
         if let Err(error) = std::fs::remove_dir_all(&work) {
             tracing::debug!(%error, "BT web seed test directory cleanup skipped");
         }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn session_rebuild_defers_after_release_failure() -> anyhow::Result<()> {
+        for inner in [true, false] {
+            let work = tempfile::tempdir()?;
+            let db = Db::connect("sqlite::memory:").await?;
+            for (id, status) in [("seed", 3), ("paused", 2)] {
+                db.insert_task(
+                    id,
+                    "torrent-file://local",
+                    id,
+                    &work.path().to_string_lossy(),
+                    1,
+                    1,
+                    "",
+                    "",
+                    "",
+                    status,
+                )
+                .await?;
+            }
+            db.set_task_seeding_active("seed", 0).await?;
+            let mut mgr = bt_test_manager(db, work.path(), bt_test_config(0));
+            let released = tokio::task::spawn_blocking(move || {
+                if inner {
+                    std::thread::spawn(|| std::panic::resume_unwind(Box::new(())))
+                        .join()
+                        .is_ok()
+                } else {
+                    std::panic::resume_unwind(Box::new(()))
+                }
+            })
+            .await;
+            if inner {
+                assert!(matches!(released, Ok(false)));
+            } else {
+                assert!(matches!(&released, Err(error) if error.is_panic()));
+            }
+            mgr.finish_bt_rebuild(released, vec!["seed".into()], vec!["paused".into()])
+                .await;
+            assert!(mgr.bt_session.is_none());
+            let seed = mgr.db.load_task_by_id("seed").await?.unwrap();
+            assert_eq!(
+                (seed.status, seed.seeding_status),
+                (3, SEEDING_STATUS_QUEUED)
+            );
+            assert_eq!(mgr.db.load_task_by_id("paused").await?.unwrap().status, 2);
+        }
+        Ok(())
     }
 
     /// #939 现场：启动续种的本地数据校验尚在途时，会话因监听类设置变更重建。
@@ -26994,6 +27068,30 @@ mod tests {
         let bt = mgr.bt_session.clone().expect("bt session");
         let handle = bt.cached_handle(&trusted).await.expect("trusted handle");
         assert!(handle.super_seeding(), "super seeding reaches the session");
+        // Changing a file after planning invalidates even an explicit exemption.
+        let late = content.join("late.bin");
+        std::fs::write(&late, b"first").unwrap();
+        let torrent = crate::bt_local_seed::build_torrent(&late, &Default::default())
+            .await
+            .unwrap();
+        let late_plan = crate::bt_local_seed::plan_local_seed(&late, torrent.clone()).unwrap();
+        std::fs::rename(&late, content.join("original.bin")).unwrap();
+        std::fs::write(&late, b"other").unwrap();
+        let add = bt.readd_for_seeding(
+            "late",
+            TorrentSource::TorrentFileBytes(torrent),
+            content.to_string_lossy().into_owned(),
+            None,
+            0,
+            None,
+        );
+        let result = late_plan.mount(&bt, "late", true, add).await;
+        assert!(matches!(result, Err(reason) if reason.contains("changed")));
+        assert!(bt.cached_handle("late").await.is_none());
+        let mut opts = librqbit::AddTorrentOptions::default();
+        bt.apply_task_options("late", &mut opts).await;
+        assert!(!opts.skip_initial_check);
+        assert_eq!(std::fs::read(&late).unwrap(), b"other");
         assert!(
             mgr.set_task_super_seeding(&trusted, false)
                 .await
@@ -27233,7 +27331,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             waiter.cancelled().await;
         });
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "pause-flush".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -27247,6 +27345,7 @@ mod tests {
             },
         );
 
+        let writer = mgr.runs.claim_writer(&db, "pause-flush", 41).await.unwrap();
         mgr.pause_task("pause-flush").await;
         assert!(
             !sink.events().iter().any(|event| matches!(
@@ -27264,7 +27363,8 @@ mod tests {
             "progress_reporter must wait for the downloader's final flush"
         );
 
-        db.update_task_progress("pause-flush", 31_513_021)
+        writer
+            .update_task_progress("pause-flush", 31_513_021)
             .await
             .expect("persist flushed progress");
         mgr.on_task_done(&TaskDone {
@@ -27273,6 +27373,12 @@ mod tests {
             phase: TaskDonePhase::Finished,
         })
         .await;
+        assert!(
+            writer
+                .update_task_progress("pause-flush", 99_000_000)
+                .await
+                .is_err()
+        );
 
         let paused = tokio::time::timeout(std::time::Duration::from_secs(1), progress_rx.recv())
             .await
@@ -27315,7 +27421,7 @@ mod tests {
         let old_handle = tokio::spawn(async move {
             old_waiter.cancelled().await;
         });
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "pause-race".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -27332,13 +27438,14 @@ mod tests {
         mgr.pause_task("pause-race").await;
         mgr.resume_task("pause-race").await;
         assert!(
-            !mgr.active_tasks.contains_key("pause-race"),
+            !mgr.runs.active("pause-race"),
             "resume must be deferred until the cancelled writer exits"
         );
         assert!(
-            mgr.pending_pauses
+            mgr.runs
+                .test_pauses()
                 .get("pause-race")
-                .is_some_and(|pending| pending.resume_requested),
+                .is_some_and(|pending| pending.intent.resume_requested()),
             "resume intent must be retained while cancellation finishes"
         );
 
@@ -27349,7 +27456,7 @@ mod tests {
         let new_handle = tokio::spawn(async move {
             new_waiter.cancelled().await;
         });
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "pause-race".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -27366,15 +27473,20 @@ mod tests {
             .await
             .expect("mark newer generation active");
 
-        mgr.on_task_done(&TaskDone {
-            task_id: "pause-race".to_string(),
-            generation: 51,
-            phase: TaskDonePhase::Finished,
-        })
-        .await;
+        mgr.task_limiters.insert(
+            "pause-race".to_owned(),
+            crate::speed_limiter::SpeedLimiter::new(1024),
+        );
+        for _ in 0..2 {
+            mgr.on_task_done(&TaskDone::finished("pause-race".to_owned(), 51))
+                .await;
+            assert!(mgr.task_limiters.contains_key("pause-race"));
+            assert!(!mgr.runs.flushing("pause-race"));
+        }
 
         assert_eq!(
-            mgr.active_tasks
+            mgr.runs
+                .test_active()
                 .get("pause-race")
                 .map(|entry| entry.generation),
             Some(52),
@@ -27397,8 +27509,57 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn group_category_cannot_redirect_a_registered_batch_to_another_library()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let db = Db::with_test_products(&root).await?;
+        let mut manager = sched_manager(&db, 1);
+        manager.load_queues().await?;
+        let foreign = root.join("foreign/new");
+        let mut group = super::CreateGroupSpec {
+            base_save_dir: root.join("out").to_str().unwrap().into(),
+            group_name: "collection".into(),
+            source_url: "https://example.test/collection".into(),
+            category_route: Some(crate::category_route::CategoryRoute {
+                other_dir: foreign.to_str().unwrap().into(),
+                ..Default::default()
+            }),
+            start_paused: true,
+            items: ["one", "two"]
+                .into_iter()
+                .map(|name| super::GroupItemSpec {
+                    file_name: format!("{name}.bin"),
+                    url: format!("https://example.test/{name}.bin"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(manager.create_task_group(group.clone()).await.is_none());
+        assert!(db.load_all_groups().await?.is_empty());
+        assert!(db.load_all_tasks().await?.is_empty());
+        assert!(!foreign.try_exists()?);
+        group.category_route = None;
+        assert!(matches!(
+            manager.create_task_group(group).await,
+            Some(super::GroupCreation::Group { .. })
+        ));
+        let tasks = db.load_all_tasks().await?;
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(
+            |task| std::path::Path::new(&task.save_dir) == root.join("out") && task.status == 2
+        ));
+        manager.shutdown().await;
+        db.close().await;
+        Ok(())
+    }
+
     /// 调度测试用管理器：全局并发 `max_concurrent`，其余默认。
-    fn sched_manager(db: &Db, max_concurrent: usize) -> DownloadManager {
+    pub(super) fn sched_manager(db: &Db, max_concurrent: usize) -> DownloadManager {
         sched_manager_with_sink(db, max_concurrent, Arc::new(RecordingSink::new()))
     }
 
@@ -27430,7 +27591,9 @@ mod tests {
         let dir = unique_filetrack_test_dir(tag);
         std::fs::create_dir_all(&dir).expect("create fault test directory");
         let url = crate::db::sqlite_url(&dir.join("tasks.db"));
-        let db = Db::connect(&url).await.expect("connect fault database");
+        let (db, _guard) = Db::connect_exclusive(&url, &dir)
+            .await
+            .expect("connect fault database");
         let injector = sqlx::SqlitePool::connect(&url)
             .await
             .expect("connect fault injector");
@@ -27549,9 +27712,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_renewal_clears_pair_checkpoint_without_unlinking_unowned_video_partial() {
-        let dir = unique_filetrack_test_dir("offline_pair_ownership");
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let (_root, db, dir) = Db::isolated_output().await;
         let id = "offline-pair";
         insert_task_at_status(&db, id, &dir.to_string_lossy(), "file.bin", 4).await;
         db.set_task_unattended(id).await.unwrap();
@@ -27863,13 +28024,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_renewal_rechecks_retained_video_at_install() -> anyhow::Result<()> {
+        let (_root, db, dir) = Db::isolated_output().await;
+        let id = "changed-video";
+        insert_task_at_status(&db, id, &dir.to_string_lossy(), "video.bin", 4).await;
+        db.set_task_unattended(id).await?;
+        db.update_task_status(id, 4, "HTTP 403").await?;
+        db.save_audio_url(id, "https://host/old").await?;
+        db.insert_segments(id, &[(0, 0, 15)]).await?;
+        let path = dir.join("video.bin");
+        std::fs::write(&path, b"video")?;
+        db.record_dash_pair_video_output(id, &path, 5, "").await?;
+        let bytes = db.offline_audio_renewal_base(id).await?.unwrap();
+        std::fs::rename(&path, dir.join("original"))?;
+        std::fs::write(&path, b"other")?;
+        assert!(
+            !db.reset_offline_delivery(
+                id,
+                1,
+                "https://host/v",
+                "https://host/new",
+                "[]",
+                Some((bytes, "pending"))
+            )
+            .await?
+        );
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().status, 4);
+        assert_eq!(
+            db.load_audio_url(id).await?.as_deref(),
+            Some("https://host/old")
+        );
+        assert_eq!(db.load_segments(id).await?.len(), 1);
+        assert!(db.offline_audio_cleanup(id).await?.is_empty());
+        assert_eq!(std::fs::read(path)?, b"other");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn offline_renewal_cleanup_replays_only_the_committed_audio_version() {
-        let dir = FiletrackTestDir::new("renew_cleanup");
-        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let (_root, db, output) = Db::isolated_output().await;
+        let dir = FiletrackTestDir(output);
         for id in ["retry", "replaced", "already-gone"] {
             insert_task_at_status(&db, id, &dir.0.to_string_lossy(), "video.bin", 4).await;
             db.set_task_unattended(id).await.unwrap();
             db.update_task_status(id, 4, "HTTP 403").await.unwrap();
+            let video = dir.0.join("video.bin");
+            std::fs::write(&video, [0u8; 17]).unwrap();
+            db.record_dash_pair_video_output(id, &video, 17, "")
+                .await
+                .unwrap();
             let path = dir.0.join(format!("{id}.m4a.fdownloading"));
             std::fs::write(&path, b"old").unwrap();
             let version = crate::file_hash::PersistentFileVersion::capture(&path)
@@ -27940,12 +28143,15 @@ mod tests {
 
         manager.pause_task("pause-db").await;
         manager.resume_task("pause-db").await;
-        assert!(!manager.active_tasks.contains_key("pause-db"));
+        assert!(!manager.runs.active("pause-db"));
         assert!(
             manager
-                .pending_pauses
+                .runs
+                .test_pauses()
                 .get("pause-db")
-                .is_some_and(|pending| { pending.generation == 17 && pending.resume_requested })
+                .is_some_and(|pending| {
+                    pending.generation == 17 && pending.intent.resume_requested()
+                })
         );
         assert_eq!(
             db.load_task_by_id("pause-db")
@@ -27968,14 +28174,20 @@ mod tests {
             })
             .await;
         assert!(
-            manager.pending_pauses.contains_key("pause-db"),
+            manager.runs.flushing("pause-db"),
             "a stale done must not release the cancelled writer's barrier"
         );
         assert!(
-            manager.finish_pending_pause("pause-db", 17).await,
+            manager
+                .finish_pending_pause(
+                    "pause-db",
+                    17,
+                    db.load_task_by_id("pause-db").await.unwrap()
+                )
+                .await,
             "only the matching completion may release the explicit resume intent"
         );
-        assert!(!manager.pending_pauses.contains_key("pause-db"));
+        assert!(!manager.runs.flushing("pause-db"));
         assert!(
             matches!(progress.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
             "a failed pause must not publish a false paused frame"
@@ -28002,12 +28214,13 @@ mod tests {
         insert_task_at_status(&db, "bt-db", &dir.to_string_lossy(), "file.bin", 1).await;
         sqlx::query("CREATE TRIGGER reject_bt_progress BEFORE UPDATE OF downloaded_bytes ON tasks BEGIN SELECT RAISE(FAIL, 'BT progress write rejected'); END")
             .execute(&injector).await.expect("install BT progress failure");
-        let failure = db
+        let run = db.claim_run("bt-db", 1).await.unwrap();
+        let failure = run
             .update_task_progress("bt-db", 2048)
             .await
             .expect_err("periodic progress must fail");
         let (tx, mut rx) = mpsc::channel(1);
-        handle_bt_worker_error("bt-db", &downloader::DownloadError::Db(failure), &db, &tx).await;
+        handle_bt_worker_error("bt-db", &downloader::DownloadError::Db(failure), &run, &tx).await;
         assert_eq!(
             db.load_task_by_id("bt-db")
                 .await
@@ -28086,7 +28299,7 @@ mod tests {
             .await
             .expect("install snapshot read failure");
 
-        manager.load_and_send_all_tasks().await;
+        assert!(manager.load_and_send_all_tasks().await.is_err());
         assert!(
             !sink
                 .events()
@@ -28098,7 +28311,10 @@ mod tests {
             .execute(&injector)
             .await
             .expect("restore task table");
-        manager.load_and_send_all_tasks().await;
+        manager
+            .load_and_send_all_tasks()
+            .await
+            .expect("load startup state");
         assert!(sink.events().iter().any(|event| {
             match event {
                 EngineEvent::TasksSnapshot(tasks) => tasks
@@ -28162,7 +28378,7 @@ mod tests {
             .expect("count batch records");
         assert_eq!(records, 0, "a failed batch must stay retryable");
         assert!(manager.pending_queue.is_empty());
-        assert!(manager.active_tasks.is_empty());
+        assert!(manager.runs.active_count() == 0);
         assert!(!sink.events().iter().any(|event| matches!(
             event,
             EngineEvent::TaskChanged(_)
@@ -28317,7 +28533,7 @@ mod tests {
             ("done-bad", 4, "task.failed"),
         ] {
             insert_task_at_status(&db, task_id, "/tmp", "x.bin", status).await;
-            mgr.active_tasks.insert(
+            mgr.runs.fixture_active().insert(
                 task_id.to_string(),
                 ActiveTaskEntry {
                     site_user_agent_rules: None,
@@ -28360,7 +28576,7 @@ mod tests {
 
     /// 在 `queue_id` 队列上插一条占位活跃任务（只用于驱动占用集，不起真实下载）。
     fn insert_placeholder_active(mgr: &mut DownloadManager, task_id: &str, queue_id: &str) {
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             task_id.to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -28410,10 +28626,10 @@ mod tests {
         assert_eq!(edges(&sink), ["queue.started:q1"]);
 
         // 只有最后一个任务离开才 drained；其间占用不变。
-        mgr.active_tasks.remove("a");
+        mgr.runs.fixture_active().remove("a");
         mgr.sync_queue_occupancy();
         assert_eq!(edges(&sink), ["queue.started:q1"]);
-        mgr.active_tasks.remove("b");
+        mgr.runs.fixture_active().remove("b");
         mgr.sync_queue_occupancy();
         assert_eq!(edges(&sink), ["queue.started:q1", "queue.drained:q1"]);
 
@@ -28441,12 +28657,11 @@ mod tests {
         insert_placeholder_active(&mut mgr, "r", "q1");
         mgr.sync_queue_occupancy();
         // 任务失败离场、排程重试：占用由 retry_scheduled 接力。
-        mgr.active_tasks.remove("r");
-        mgr.retry_scheduled
-            .insert("r".to_string(), "q1".to_string());
+        mgr.runs.fixture_active().remove("r");
+        mgr.retries.register("r", "q1".into());
         mgr.sync_queue_occupancy();
         // 重试回流：重新进入活跃集合。
-        mgr.retry_scheduled.remove("r");
+        mgr.retries.cancel("r");
         insert_placeholder_active(&mut mgr, "r", "q1");
         mgr.sync_queue_occupancy();
 
@@ -28465,6 +28680,8 @@ mod tests {
             .await
             .expect("connect mem db");
         db.seed_builtin_queues().await.expect("seed");
+        insert_paused_task_in_queue(&db, "orphan", "removed").await;
+        db.update_task_status("orphan", 1, "").await.unwrap();
         insert_paused_task_in_queue(&db, "was_active", "").await;
         db.update_task_status("was_active", 1, "")
             .await
@@ -28475,11 +28692,13 @@ mod tests {
 
         let sink = Arc::new(RecordingSink::new());
         let mut mgr = sched_manager_with_sink(&db, 4, sink.clone());
-        mgr.load_queues().await;
-        mgr.load_and_send_all_tasks().await;
+        mgr.load_queues().await.expect("load startup state");
+        mgr.load_and_send_all_tasks()
+            .await
+            .expect("load startup state");
 
         assert!(
-            mgr.active_tasks.contains_key("was_active"),
+            mgr.runs.active("was_active"),
             "auto_resume_on_start 应已拉起被中断的任务"
         );
         assert!(!mgr.restoring_on_start, "恢复结束后必须放开静默开关");
@@ -28490,15 +28709,26 @@ mod tests {
             "启动恢复不得发 queue.started"
         );
         let restored_queue = mgr
-            .active_tasks
+            .runs
+            .test_active()
             .get("was_active")
             .map(|e| e.queue_id.clone())
             .expect("restored entry");
         assert!(mgr.occupied_queues.contains(&restored_queue));
+        assert_eq!(restored_queue, MAIN_QUEUE_ID);
+        assert!(!mgr.runs.active("orphan"));
+        assert_eq!(
+            db.load_task_by_id("orphan")
+                .await
+                .unwrap()
+                .unwrap()
+                .queue_id,
+            "removed"
+        );
 
         // 恢复出的任务离场 → drained；之后再忙碌 → started。
         cancel_all_active(&mgr);
-        mgr.active_tasks.remove("was_active");
+        mgr.runs.fixture_active().remove("was_active");
         mgr.sync_queue_occupancy();
         insert_placeholder_active(&mut mgr, "fresh", &restored_queue);
         mgr.sync_queue_occupancy();
@@ -28604,11 +28834,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_failure_keeps_record_and_never_reports_deleted() {
-        let dir = unique_filetrack_test_dir("delete_failure");
-        std::fs::create_dir_all(&dir).expect("create deletion fixture");
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect database");
+        let (_root, db, dir) = Db::isolated_output().await;
         let mut manager = sched_manager(&db, 1);
         let mut progress = manager.take_progress_rx().expect("progress receiver");
         std::fs::create_dir_all(dir.join("single")).expect("create undeletable file target");
@@ -28654,6 +28880,7 @@ mod tests {
                 failed: 1,
                 skipped: 0,
                 files_in_use: false,
+                product_authority_required: false,
                 shared_outputs_failed: 0,
             }
         );
@@ -28694,10 +28921,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_delete_cannot_restart_an_expired_budget_after_stopping() {
+        let (_root, db, output) = Db::isolated_output().await;
+        let path = output.join("keep.bin");
+        std::fs::write(&path, b"keep").unwrap();
+        insert_task_at_status(&db, "done", output.to_str().unwrap(), "keep.bin", 3).await;
+        let mut manager = sched_manager(&db, 1);
+        let ids = ["done".to_owned()];
+        let deadline = tokio::time::Instant::now();
+        let outcome = manager
+            .delete_batch(&ids, super::BatchDeleteMode::Files, deadline)
+            .await
+            .unwrap();
+        assert_eq!(outcome.failed, 1);
+        assert!(
+            manager
+                .delete_stopped_batch(&ids, super::BatchDeleteMode::Files, 0, deadline)
+                .await
+                .is_err()
+        );
+        assert!(db.load_task_by_id("done").await.unwrap().is_some());
+        assert_eq!(std::fs::read(path).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn batch_delete_record_only_ignores_unbound_foreign_output() {
+        let (_root, db, output) = Db::isolated_output().await;
+        let dir = output.to_str().unwrap();
+        let path = output.join("keep.bin");
+        std::fs::write(&path, b"keep").unwrap();
+        insert_task_at_status(&db, "done", dir, "keep.bin", 3).await;
+        // Model a row imported from a legacy store, not a new admission.
+        sqlx::query(
+            "INSERT INTO tasks (id,url,file_name,save_dir,status,created_at)
+             VALUES ('foreign','https://example.test/other','other.bin','relative',3,'0')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let result = manager
+            .delete_tasks_batch(&["done".into()], false)
+            .await
+            .unwrap();
+        assert_eq!(result.failed, 0);
+        assert!(db.load_task_by_id("done").await.unwrap().is_none());
+        assert!(db.load_task_by_id("foreign").await.unwrap().is_some());
+        assert_eq!(std::fs::read(path).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn batch_delete_preserves_ordinary_owner_with_directory_alias() {
+        let (_root, db, output) = Db::isolated_output().await;
+        let dir = output.to_str().unwrap();
+        let path = output.join("ordinary.bin");
+        std::fs::write(&path, b"live").unwrap();
+        insert_task_at_status(&db, "retiring", dir, "ordinary.bin", 3).await;
+        insert_task_at_status(&db, "ordinary", &format!("{dir}/."), "ordinary.bin", 3).await;
+        let mut manager = sched_manager(&db, 1);
+        let result = manager
+            .delete_tasks_batch(&["retiring".into()], true)
+            .await
+            .unwrap();
+        assert_eq!(result.failed, 0);
+        assert!(db.load_task_by_id("retiring").await.unwrap().is_none());
+        assert!(db.load_task_by_id("ordinary").await.unwrap().is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"live");
+        let last = manager
+            .delete_tasks_batch(&["ordinary".into()], true)
+            .await
+            .unwrap();
+        assert_eq!(last.failed, 0);
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[tokio::test]
     async fn batch_delete_shared_output_only_after_its_last_reference_is_deleted() {
-        let dir = FiletrackTestDir::new("batch_shared_output");
+        let (_root, db, output) = Db::isolated_output().await;
+        let dir = FiletrackTestDir(output);
         let save_dir = dir.0.to_str().unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let mut manager = sched_manager(&db, 1);
         let mut progress = manager.take_progress_rx().unwrap();
         let blocked = dir.0.join("blocked-artifact");
@@ -28756,9 +29058,9 @@ mod tests {
 
     #[tokio::test]
     async fn batch_delete_shared_basename_removes_owned_partial_after_last_claim() {
-        let dir = FiletrackTestDir::new("batch_shared_partial");
+        let (_root, db, output) = Db::isolated_output().await;
+        let dir = FiletrackTestDir(output);
         let save_dir = dir.0.to_str().unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let mut manager = sched_manager(&db, 1);
         let name = "shared.bin";
         let output = dir.0.join(name);
@@ -28792,10 +29094,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_delete_db_failure_preserves_the_shared_output_and_its_records() {
-        let dir = FiletrackTestDir::new("batch_shared_rollback");
-        let save_dir = dir.0.to_str().unwrap();
+    async fn retained_stop_read_failure_isolates_bad_rows_and_rejects_successors() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
+        let sink = Arc::new(RecordingSink::new());
+        let mut manager = sched_manager_with_sink(&db, 1, sink.clone());
+        let mut progress = manager.take_progress_rx().unwrap();
+        let mut stops = Vec::new();
+        for id in ["kept", "bad", "next", "gone", "changed"] {
+            insert_task_at_status(&db, id, "/tmp", id, 1).await;
+            let run = db.claim_run(id, 1).await.unwrap();
+            stops.push(run.stop_key(id).unwrap());
+            run.retire_run(crate::db::RunExit::Park).await.unwrap();
+        }
+        db.delete_task("gone").await.unwrap();
+        let next = db.claim_run("next", 2).await.unwrap();
+        next.retire_run(crate::db::RunExit::Park).await.unwrap();
+        db.update_task_status("changed", 4, "failed").await.unwrap();
+        sqlx::query("UPDATE tasks SET downloaded_bytes=97 WHERE id='kept'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let expected = db.load_task_by_id("kept").await.unwrap().unwrap();
+        // SQLite permits a non-text cell. Decoding it fails the batch and
+        // this member's retry, but must not suppress a different writer.
+        sqlx::query("UPDATE tasks SET file_name=x'FF' WHERE id='bad'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db.retained_stops(&stops).await.is_err());
+        manager.publish_retained_stops(&stops).await;
+        let update = progress.try_recv().unwrap();
+        assert_eq!(update.task_id, "kept");
+        assert_eq!((update.status, update.downloaded_bytes), (2, 97));
+        assert!(matches!(
+            progress.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            sink.events().as_slice(),
+            [EngineEvent::TaskChanged(task)] if task.as_ref() == &expected
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_delete_db_failure_preserves_the_shared_output_and_its_records() {
+        let (_root, db, output) = Db::isolated_output().await;
+        let dir = FiletrackTestDir(output);
+        let save_dir = dir.0.to_str().unwrap();
         let mut manager = sched_manager(&db, 1);
         let mut progress = manager.take_progress_rx().unwrap();
         let shared = dir.0.join("shared.bin");
@@ -28840,6 +29185,8 @@ mod tests {
             insert_task_at_status(&db, id, &dir.to_string_lossy(), "out.bin", 4).await;
             let key = hex::encode(Sha256::digest(id.as_bytes()));
             let occupied = dir.join(format!(".fluxdown-restart-{key}"));
+            std::fs::create_dir(&occupied).expect("occupy legacy staging directory");
+            let occupied = occupied.join("download");
             std::fs::write(&occupied, b"unrelated file").expect("occupy staging path");
             if batch {
                 let outcome = manager
@@ -28859,7 +29206,6 @@ mod tests {
         std::fs::remove_dir_all(dir).expect("remove deletion fixture");
     }
 
-    #[cfg(feature = "bt")]
     #[tokio::test]
     async fn unfinished_bt_move_preserves_parked_file_and_journals_on_delete() {
         let dir = tempfile::tempdir().expect("create torrent fixture");
@@ -28886,7 +29232,7 @@ mod tests {
         db.update_task_status(id, 4, "").await.expect("fail move");
         let parked = dir.path().join(".fluxdown-bt-publish-test");
         std::fs::write(&parked, b"torrent").expect("park only copy");
-        let move_key = crate::bt_move::journal_key(id);
+        let move_key = format!("{}{id}", crate::db::BT_MOVE_JOURNAL_PREFIX);
         let ownership_key = format!("bt_completion_flat_{id}");
         db.set_config(&move_key, "move intent")
             .await
@@ -28894,6 +29240,13 @@ mod tests {
         db.set_config(&ownership_key, "parked identity")
             .await
             .expect("store ownership");
+        assert!(
+            manager
+                .prepare_batch_resume(&[id.to_owned()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         for delete_files in [false, true] {
             let error = manager
@@ -28993,6 +29346,7 @@ mod tests {
                     failed: 0,
                     skipped: 0,
                     files_in_use: false,
+                    product_authority_required: false,
                     shared_outputs_failed: 0,
                 },
                 "{id} delete_files={delete_files}"
@@ -29044,11 +29398,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_only_delete_cleans_owned_partials_and_keeps_outputs() {
-        let dir = unique_filetrack_test_dir("record_only_delete");
-        std::fs::create_dir_all(&dir).expect("create fixture");
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect database");
+        let (_root, db, dir) = Db::isolated_output().await;
         let mut manager = sched_manager(&db, 1);
         let save_dir = dir.to_string_lossy();
         manager.default_save_dir = save_dir.to_string();
@@ -29100,7 +29450,7 @@ mod tests {
             std::fs::write(&path, b"data").expect("write BT data");
             db.insert_task(
                 id,
-                "magnet:?xt=urn:btih:0000000000000000000000000000000000000001",
+                "torrent-file://staged.torrent",
                 "torrent",
                 &save_dir,
                 1,
@@ -29112,6 +29462,8 @@ mod tests {
             )
             .await
             .expect("insert BT task");
+            db.save_torrent_file_bytes(id, b"d4:infod5:filesld6:lengthi4e4:pathl7:torrent8:data.bineee4:name1:t12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee").await.unwrap();
+            db.save_bt_selected_files(id, &[], true).await.unwrap();
             db.update_task_status(id, status, "")
                 .await
                 .expect("set BT status");
@@ -29222,7 +29574,7 @@ mod tests {
             .expect("done frame");
         assert_eq!(finished.task_id, id);
         assert!(
-            lock_reserved(&manager.reserved_temp_paths).is_empty(),
+            manager.reserved_temp_paths.snapshot().is_empty(),
             "failed name persistence must release its reservation"
         );
         let frame = progress.recv().await.expect("failure progress");
@@ -29271,7 +29623,7 @@ mod tests {
     }
 
     /// 占一个并发槽的假活跃条目（带一个等待取消的 handle，模拟真实 spawn）。
-    fn occupy_slot(
+    pub(super) fn occupy_slot(
         mgr: &mut DownloadManager,
         id: &str,
         generation: u64,
@@ -29283,7 +29635,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             waiter.cancelled().await;
         });
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             id.to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -29298,8 +29650,8 @@ mod tests {
         );
     }
 
-    fn cancel_all_active(mgr: &DownloadManager) {
-        for entry in mgr.active_tasks.values() {
+    pub(super) fn cancel_all_active(mgr: &DownloadManager) {
+        for entry in mgr.runs.test_active().values() {
             entry.token.cancel();
         }
     }
@@ -29320,16 +29672,18 @@ mod tests {
         mgr.pause_task("a").await;
         mgr.resume_task("a").await;
         assert!(
-            mgr.pending_pauses
+            mgr.runs
+                .test_pauses()
                 .get("a")
-                .is_some_and(|p| p.resume_requested),
+                .is_some_and(|p| p.intent.resume_requested()),
             "flush 窗口内的恢复应被挂起"
         );
         mgr.pause_task("a").await;
         assert!(
-            mgr.pending_pauses
+            mgr.runs
+                .test_pauses()
                 .get("a")
-                .is_some_and(|p| !p.resume_requested),
+                .is_some_and(|p| !p.intent.resume_requested()),
             "再次暂停必须撤销挂起的恢复请求"
         );
     }
@@ -29354,16 +29708,10 @@ mod tests {
         mgr.resume_task("a").await;
         assert!(!mgr.has_capacity(), "挂起恢复的任务仍占槽位");
         mgr.drain_queue().await;
-        assert!(
-            !mgr.active_tasks.contains_key("q"),
-            "排队任务不得占用重建连接任务的槽位"
-        );
+        assert!(!mgr.runs.active("q"), "排队任务不得占用重建连接任务的槽位");
 
         mgr.pause_task("a").await;
-        assert!(
-            mgr.active_tasks.contains_key("q"),
-            "用户暂停后槽位立即让给排队任务"
-        );
+        assert!(mgr.runs.active("q"), "用户暂停后槽位立即让给排队任务");
         cancel_all_active(&mgr);
     }
 
@@ -29380,7 +29728,7 @@ mod tests {
             db.update_task_status(id, 1, "").await.expect("active");
         }
         let mut mgr = sched_manager(&db, 8);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
         for (generation, (id, queue)) in [("a", ""), ("b", "later"), ("x", ""), ("t", "")]
             .into_iter()
             .enumerate()
@@ -29394,7 +29742,7 @@ mod tests {
         mgr.batch_pause(&["a".to_string()]).await;
         assert!(!mgr.has_pending_resume("a"), "批量暂停必须撤销挂起的恢复");
 
-        mgr.stop_queue("later".to_string()).await;
+        mgr.stop_queue("later".to_string()).await.unwrap();
         assert!(!mgr.has_pending_resume("b"), "停止队列必须撤销挂起的恢复");
 
         // Boost 处于窗口内的 t：t 视为已在途（不取消 Boost），窗口内的 x 让位暂停。
@@ -29421,8 +29769,8 @@ mod tests {
         occupy_slot(&mut mgr, "done", 5, "", false);
 
         mgr.pause_task("done").await;
-        assert!(mgr.active_tasks.contains_key("done"));
-        assert!(mgr.pending_pauses.is_empty());
+        assert!(mgr.runs.active("done"));
+        assert!(mgr.runs.test_pauses().is_empty());
         let row = db
             .load_task_by_id("done")
             .await
@@ -29431,7 +29779,7 @@ mod tests {
         assert_eq!(row.status, 3);
 
         mgr.cancel_task("done").await;
-        assert!(mgr.active_tasks.contains_key("done"));
+        assert!(mgr.runs.active("done"));
         let row = db
             .load_task_by_id("done")
             .await
@@ -29459,7 +29807,7 @@ mod tests {
 
         // 全局暂停：让位任务保持暂停。
         let mut mgr = sched_manager(&db, 4);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
         occupy_slot(&mut mgr, "boosted", 1, "", false);
         mgr.priority_task_id = Some("boosted".into());
         mgr.record_auto_paused("p_main");
@@ -29467,11 +29815,11 @@ mod tests {
         mgr.batch_pause_all(&["boosted".to_string()]).await;
         assert!(mgr.priority_task_id.is_none());
         assert!(mgr.auto_paused_ids.is_empty());
-        assert!(mgr.active_tasks.is_empty(), "全部暂停后不应有任务被拉起");
+        assert!(mgr.runs.active_count() == 0, "全部暂停后不应有任务被拉起");
         assert!(mgr.pending_queue.is_empty());
 
         // 停止队列式暂停：运行中队列的让位任务恢复，已停止队列的不恢复。
-        mgr.pending_pauses.clear();
+        mgr.runs.fixture_pauses().clear();
         db.update_task_status("boosted", 1, "")
             .await
             .expect("active");
@@ -29485,11 +29833,10 @@ mod tests {
         mgr.batch_pause(&["boosted".to_string()]).await;
         assert!(mgr.priority_task_id.is_none());
         assert!(
-            mgr.active_tasks.contains_key("p_main")
-                || mgr.pending_queue.iter().any(|q| q.task_id == "p_main"),
+            mgr.runs.active("p_main") || mgr.pending_queue.iter().any(|q| q.task_id == "p_main"),
             "运行中队列的让位任务应恢复"
         );
-        assert!(!mgr.active_tasks.contains_key("p_later"));
+        assert!(!mgr.runs.active("p_later"));
         assert!(!mgr.pending_queue.iter().any(|q| q.task_id == "p_later"));
         cancel_all_active(&mgr);
     }
@@ -29512,7 +29859,7 @@ mod tests {
             .await
             .expect("running");
         let mut mgr = sched_manager(&db, 4);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
         occupy_slot(&mut mgr, "running", 1, "", false);
 
         assert!(matches!(
@@ -29529,10 +29876,7 @@ mod tests {
         ));
         assert!(mgr.priority_task_id.is_none());
         assert!(mgr.auto_paused_ids.is_empty());
-        assert!(
-            mgr.active_tasks.contains_key("running"),
-            "被拒时不得暂停其他任务"
-        );
+        assert!(mgr.runs.active("running"), "被拒时不得暂停其他任务");
         cancel_all_active(&mgr);
     }
 
@@ -29548,15 +29892,21 @@ mod tests {
             insert_paused_task_in_queue(&db, id, "").await;
         }
         let mut mgr = sched_manager(&db, 4);
-        mgr.load_queues().await;
-        occupy_slot(&mut mgr, "boosted", 3, "", false);
-        mgr.awaiting_decision.insert("boosted".into(), 3);
+        mgr.load_queues().await.expect("load startup state");
+        let (generation, _) = mgr.runs.begin("boosted", "", false, None).unwrap();
+        let writer = mgr
+            .runs
+            .claim_writer(&db, "boosted", generation)
+            .await
+            .unwrap();
+        writer.update_task_status("boosted", 0, "").await.unwrap();
+        assert!(mgr.runs.park_decision("boosted", generation));
         mgr.priority_task_id = Some("boosted".into());
         mgr.record_auto_paused("yielded");
 
         mgr.on_task_done(&TaskDone {
             task_id: "boosted".into(),
-            generation: 3,
+            generation,
             phase: TaskDonePhase::DecisionReady(crate::selection::FileExistsChoice::Cancel),
         })
         .await;
@@ -29564,10 +29914,48 @@ mod tests {
         assert!(mgr.priority_task_id.is_none());
         assert!(mgr.auto_paused_ids.is_empty());
         assert!(
-            mgr.active_tasks.contains_key("yielded")
-                || mgr.pending_queue.iter().any(|q| q.task_id == "yielded"),
+            mgr.runs.active("yielded") || mgr.pending_queue.iter().any(|q| q.task_id == "yielded"),
             "让位任务应在 Boost 结束时恢复"
         );
+        cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn duplicate_decision_cannot_pause_a_successor_or_restore_a_stopped_queue() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        insert_paused_task_in_queue(&db, "a", MAIN_QUEUE_ID).await;
+        let later = crate::model::LATER_QUEUE_ID;
+        insert_paused_task_in_queue(&db, "yielded", later).await;
+        let mut mgr = sched_manager(&db, 2);
+        mgr.load_queues().await.unwrap();
+        mgr.stop_queue(later.into()).await.unwrap();
+        insert_placeholder_active(&mut mgr, "a", MAIN_QUEUE_ID);
+        let generation = mgr.runs.active_generation("a").unwrap();
+        let first = mgr.runs.claim_writer(&db, "a", generation).await.unwrap();
+        assert!(mgr.runs.park_decision("a", generation));
+        mgr.priority_task_id = Some("a".into());
+        mgr.record_auto_paused("yielded");
+        let old = TaskDone {
+            task_id: "a".into(),
+            generation,
+            phase: TaskDonePhase::DecisionReady(crate::selection::FileExistsChoice::Cancel),
+        };
+        mgr.on_task_done(&old).await;
+        assert!(!mgr.runs.active("yielded"));
+        assert!(mgr.pending_queue.is_empty());
+        assert!(first.update_task_status("a", 4, "late").await.is_err());
+        occupy_slot(&mut mgr, "a", generation + 1, MAIN_QUEUE_ID, false);
+        let successor = mgr
+            .runs
+            .claim_writer(&db, "a", generation + 1)
+            .await
+            .unwrap();
+        successor.update_task_status("a", 1, "").await.unwrap();
+        mgr.on_task_done(&old).await;
+        assert!(mgr.runs.current("a", generation + 1));
+        assert_eq!(db.load_task_by_id("a").await.unwrap().unwrap().status, 1);
+        successor.update_task_progress("a", 17).await.unwrap();
         cancel_all_active(&mgr);
     }
 
@@ -29585,7 +29973,7 @@ mod tests {
                 db.update_task_status(id, 1, "").await.expect("running");
             }
             let mut before = sched_manager(&db, 4);
-            before.load_queues().await;
+            before.load_queues().await.expect("load startup state");
             occupy_slot(&mut before, "boosted", 1, "", false);
             occupy_slot(&mut before, "yielded", 2, "", false);
             before
@@ -29602,24 +29990,24 @@ mod tests {
             )
             .await
             .expect("config");
-            let reset = db.reset_incomplete_tasks_to_paused().await.expect("reset");
-            assert_eq!(reset, vec!["boosted".to_string()]);
+            let claim = db.claim_startup().await.expect("claim");
+            assert_eq!(claim.priority.is_some(), auto_resume);
             let mut after = sched_manager(&db, 4);
-            after.load_queues().await;
-            after.resume_on_start(reset).await;
+            after.load_queues().await.expect("load startup state");
+            after.resume_on_start(&claim).await.unwrap();
 
             if auto_resume {
                 assert_eq!(after.priority_task_id.as_deref(), Some("boosted"));
                 assert_eq!(after.auto_paused_ids, vec!["yielded".to_string()]);
-                assert!(after.active_tasks.contains_key("boosted"));
-                assert!(!after.active_tasks.contains_key("yielded"));
+                assert!(after.runs.active("boosted"));
+                assert!(!after.runs.active("yielded"));
                 assert!(
                     db.get_config("boost_state").await.expect("read").is_some(),
                     "恢复后的 Boost 重新持久化"
                 );
             } else {
                 assert!(after.priority_task_id.is_none());
-                assert!(after.active_tasks.is_empty());
+                assert!(after.runs.active_count() == 0);
                 assert!(db.get_config("boost_state").await.expect("read").is_none());
             }
             cancel_all_active(&after);
@@ -29635,9 +30023,9 @@ mod tests {
         db.seed_builtin_queues().await.expect("seed");
         insert_paused_task_in_queue(&db, "a", "").await;
         let mut mgr = sched_manager(&db, 1);
-        mgr.retry_scheduled.insert("a".into(), String::new());
+        mgr.retries.register("a", String::new());
         mgr.batch_resume(&["a".to_string()]).await;
-        assert!(mgr.retry_scheduled.is_empty());
+        assert!(mgr.retry_pending_task_ids().is_empty());
         cancel_all_active(&mgr);
     }
 
@@ -29663,7 +30051,7 @@ mod tests {
         mgr.batch_resume(&["done".to_string(), "paused".to_string()])
             .await;
 
-        assert!(!mgr.active_tasks.contains_key("done"));
+        assert!(!mgr.runs.active("done"));
         assert!(mgr.pending_queue.iter().all(|q| q.task_id != "done"));
         let done = db
             .load_task_by_id("done")
@@ -29671,12 +30059,346 @@ mod tests {
             .expect("load")
             .expect("done row");
         assert_eq!((done.status, done.downloaded_bytes), (3, 1024));
-        assert!(mgr.active_tasks.contains_key("paused"));
+        assert!(mgr.runs.active("paused"));
         cancel_all_active(&mgr);
     }
 
-    /// 完成帧尚未被 actor 消费（活跃条目仍在、DB 已是 3）时恢复：保留条目让完成收尾
-    /// 照常进行，不得摘除后重新起飞；失败态（4）的同类残留仍按原语义摘除并重试。
+    #[tokio::test]
+    async fn completed_during_stop_publishes_once_without_resuming() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let sink = Arc::new(RecordingSink::new());
+        let mut manager = sched_manager_with_sink(&db, 1, sink.clone());
+        for (id, complete_first) in [("paused", true), ("cancelled", false)] {
+            insert_task_at_status(&db, id, "", "sample", 1).await;
+            let (generation, _) = manager.runs.begin(id, "", false, None).unwrap();
+            let writer = manager
+                .runs
+                .claim_writer(&db, id, generation)
+                .await
+                .unwrap();
+            if complete_first {
+                writer.complete_transfer(id, 71).await.unwrap();
+                manager.pause_task(id).await;
+            } else {
+                manager.cancel_task(id).await;
+                writer.complete_transfer(id, 71).await.unwrap();
+            }
+            assert!(manager.runs.request_resume(id));
+            let done = TaskDone::finished(id.to_owned(), generation);
+            manager.on_task_done(&done).await;
+            manager.on_task_done(&done).await;
+            let row = db.load_task_by_id(id).await.unwrap().unwrap();
+            assert_eq!((row.status, row.downloaded_bytes), (3, 71));
+            assert_eq!(manager.redownload_worker_generation(id), None);
+            assert_eq!(
+                sink.events()
+                    .iter()
+                    .filter(|event| matches!(event,
+                        EngineEvent::TaskChanged(task) if task.task_id == id && task.status == 3
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_full_receipts_before_writer_retirement() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let mut manager = sched_manager(&db, 1);
+        insert_task_at_status(&db, "running", "", "sample", 1).await;
+        let (generation, _) = manager.runs.begin("running", "", false, None).unwrap();
+        manager
+            .runs
+            .claim_writer(&db, "running", generation)
+            .await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(TaskDone::finished("old".into(), 0)).await.unwrap();
+        let (confirmed, receipt) = tokio::sync::oneshot::channel();
+        manager.runs.attach(
+            "running",
+            generation,
+            tokio::spawn(async move {
+                tx.send(TaskDone::finished("running".into(), generation))
+                    .await
+                    .unwrap();
+                confirmed.send(()).unwrap();
+            }),
+            None,
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.stop_workers(Some(rx)),
+        )
+        .await?
+        .map_err(anyhow::Error::msg)?;
+        receipt.await?;
+        db.claim_run("running", generation + 1)
+            .await?
+            .release_run()
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_shutdown_fences_only_the_unjoined_worker() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 2);
+        for id in ["running", "exited"] {
+            insert_task_at_status(&db, id, "", "sample", 1).await;
+            let (generation, _) = manager.runs.begin(id, "", false, None).unwrap();
+            manager
+                .runs
+                .claim_writer(&db, id, generation)
+                .await
+                .unwrap();
+            if id == "running" {
+                manager
+                    .runs
+                    .attach(id, generation, tokio::spawn(std::future::pending()), None);
+            }
+        }
+        let handles = manager.runs.shutdown();
+        assert!(
+            !manager
+                .runs
+                .join_shutdown(handles, tokio::time::Instant::now())
+                .await
+        );
+        assert!(db.claim_run("running", 3).await.is_err());
+        db.claim_run("exited", 4)
+            .await
+            .unwrap()
+            .release_run()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_decision_retries_the_original_choice_atomically() {
+        let (dir, db, injector) = sqlite_fault_fixture("choice-retirement").await;
+        let id = "choice";
+        insert_task_at_status(&db, id, &dir.to_string_lossy(), "sample", 0).await;
+        let mut manager = sched_manager(&db, 1);
+        let mut receipts = manager.take_done_rx().unwrap();
+        let (generation, _) = manager.runs.begin(id, "", false, None).unwrap();
+        manager
+            .runs
+            .claim_writer(&db, id, generation)
+            .await
+            .unwrap();
+        assert!(manager.runs.park_decision(id, generation));
+        sqlx::query(
+            "CREATE TRIGGER reject_choice BEFORE UPDATE OF worker_nonce ON tasks
+                     WHEN NEW.worker_nonce='' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(&injector)
+        .await
+        .unwrap();
+        let answer = TaskDone {
+            task_id: id.into(),
+            generation,
+            phase: TaskDonePhase::DecisionReady(crate::selection::FileExistsChoice::Rename),
+        };
+        manager.on_task_done(&answer).await;
+        assert_eq!(db.get_exists_decision(id).await.unwrap(), "");
+        assert!(manager.runs.is_waiting(id, generation));
+        sqlx::query("DROP TRIGGER reject_choice")
+            .execute(&injector)
+            .await
+            .unwrap();
+        occupy_slot(&mut manager, "other", generation + 1, "", false);
+        let retry = tokio::time::timeout(std::time::Duration::from_secs(5), receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        manager.on_task_done(&retry).await;
+        manager.on_task_done(&answer).await;
+        assert_eq!(db.get_exists_decision(id).await.unwrap(), "rename");
+        assert_eq!(
+            manager
+                .pending_queue
+                .iter()
+                .filter(|task| task.task_id == id)
+                .count(),
+            1
+        );
+        assert_eq!(manager.redownload_worker_generation(id), None);
+        manager.shutdown().await;
+        drop(manager);
+        injector.close().await;
+        db.close().await;
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_retirement_keeps_generation_and_does_not_publish_stale_failure() {
+        let (dir, db, injector) = sqlite_fault_fixture("retire-rejection").await;
+        let id = "retire-rejection";
+        insert_task_at_status(&db, id, &dir.to_string_lossy(), "file.bin", 1).await;
+        let mut manager = sched_manager(&db, 1);
+        let mut progress = manager.take_progress_rx().unwrap();
+        let (generation, _) = manager.runs.begin(id, "", false, None).unwrap();
+        let writer = manager
+            .runs
+            .claim_writer(&db, id, generation)
+            .await
+            .unwrap();
+        writer.update_task_progress(id, 21).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_retirement BEFORE UPDATE OF worker_nonce ON tasks
+                     WHEN NEW.worker_nonce='' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(&injector)
+        .await
+        .unwrap();
+        let done = TaskDone::finished(id.into(), generation);
+        manager.on_task_done(&done).await;
+        assert_eq!(manager.redownload_worker_generation(id), Some(generation));
+        assert!(manager.runs.begin(id, "", false, None).is_none());
+        assert_eq!(db.load_task_by_id(id).await.unwrap().unwrap().status, 1);
+        sqlx::query("DROP TRIGGER reject_retirement")
+            .execute(&injector)
+            .await
+            .unwrap();
+        let mut receipts = manager.take_done_rx().unwrap();
+        let retry = tokio::time::timeout(std::time::Duration::from_secs(5), receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.generation, generation);
+        manager.on_task_done(&retry).await;
+        assert_eq!(manager.redownload_worker_generation(id), None);
+        let parked = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!((parked.status, parked.downloaded_bytes), (2, 21));
+        let (next, _) = manager.runs.begin(id, "", false, None).unwrap();
+        let successor = manager.runs.claim_writer(&db, id, next).await.unwrap();
+        successor.update_task_status(id, 1, "").await.unwrap();
+        handle_task_panic(id, "late".into(), &writer, &manager.progress_tx).await;
+        manager.on_task_done(&done).await;
+        assert_eq!(manager.redownload_worker_generation(id), Some(next));
+        assert_eq!(db.load_task_by_id(id).await.unwrap().unwrap().status, 1);
+        while let Ok(update) = progress.try_recv() {
+            assert_ne!(update.status, 4);
+        }
+        manager.shutdown().await;
+        drop(manager);
+        injector.close().await;
+        db.close().await;
+        drop((db, writer, successor));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn panic_receipt_retires_only_the_failed_generation() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_task_at_status(&db, "panic-run", "/tmp", "file.bin", 1).await;
+        let mut manager = sched_manager(&db, 1);
+        let (generation, _) = manager.runs.begin("panic-run", "", false, None).unwrap();
+        let writer = manager
+            .runs
+            .claim_writer(&db, "panic-run", generation)
+            .await
+            .unwrap();
+        let mut progress = manager.take_progress_rx().unwrap();
+        handle_task_panic(
+            "panic-run",
+            "transfer panicked".into(),
+            &writer,
+            &manager.progress_tx,
+        )
+        .await;
+        assert_eq!(progress.recv().await.unwrap().status, 4);
+        let done = TaskDone::finished("panic-run".into(), generation);
+        manager.on_task_done(&done).await;
+        assert!(writer.complete_transfer("panic-run", 80).await.is_err());
+        let failed = db.load_task_by_id("panic-run").await.unwrap().unwrap();
+        assert_eq!(
+            (failed.status, failed.error_message.as_str()),
+            (4, "transfer panicked")
+        );
+        let (next, _) = manager.runs.begin("panic-run", "", false, None).unwrap();
+        let successor = manager
+            .runs
+            .claim_writer(&db, "panic-run", next)
+            .await
+            .unwrap();
+        manager.on_task_done(&done).await;
+        successor
+            .update_task_progress("panic-run", 20)
+            .await
+            .unwrap();
+        manager.shutdown().await;
+        assert!(
+            successor
+                .update_task_progress("panic-run", 30)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.load_task_by_id("panic-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .downloaded_bytes,
+            20
+        );
+    }
+
+    #[tokio::test]
+    async fn saturated_receipts_delay_admission_but_not_writer_exit() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_paused_task_in_queue(&db, "pending", "").await;
+        insert_paused_task_in_queue(&db, "second", "").await;
+        let mut manager = sched_manager(&db, 1);
+        let (sender, mut rx) = mpsc::channel(2);
+        manager.done_tx = sender;
+        manager
+            .done_tx
+            .try_send(TaskDone::finished("stale".into(), 11))
+            .unwrap();
+        manager.resume_task("pending").await;
+        manager.batch_resume(&["second".into()]).await;
+        assert_eq!(
+            db.load_task_by_id("second").await.unwrap().unwrap().status,
+            0
+        );
+        assert!(!manager.runs.active("pending"));
+        assert_eq!(manager.pending_queue.front().unwrap().task_id, "pending");
+        let stale = rx.recv().await.unwrap();
+        manager.on_task_done(&stale).await;
+        let generation = manager.runs.active_generation("pending").unwrap();
+        assert_eq!(manager.pending_queue.front().unwrap().task_id, "second");
+        manager.pause_task("second").await;
+        manager
+            .done_tx
+            .try_send(TaskDone::finished("other".into(), 12))
+            .unwrap();
+        manager.runs.request_deletion("pending");
+        let retired = manager
+            .runs
+            .join_for_deletion(
+                "pending",
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retired.task_id, "pending");
+        assert!(!manager.runs.active("pending"));
+        assert_eq!(rx.try_recv().unwrap().task_id, "other");
+        let done = rx.try_recv().unwrap();
+        assert_eq!(
+            (done.task_id.as_str(), done.generation),
+            ("pending", generation)
+        );
+        assert!(matches!(done.phase, TaskDonePhase::Finished));
+        manager.on_task_done(&done).await;
+        assert!(!manager.runs.active("pending"));
+    }
+
+    /// 完成态保留原代收尾；失败态可请求重试，但必须等原代交还写权。
     #[tokio::test]
     async fn resume_keeps_pending_completion_entry() {
         let db = Db::connect("sqlite::memory:")
@@ -29699,9 +30421,24 @@ mod tests {
         mgr.batch_resume(&["done".to_string()]).await;
         mgr.resume_task("failed").await;
 
-        assert_eq!(mgr.active_tasks.get("done").map(|e| e.generation), Some(7));
-        let failed_generation = mgr.active_tasks.get("failed").map(|e| e.generation);
+        assert_eq!(
+            mgr.runs.test_active().get("done").map(|e| e.generation),
+            Some(7)
+        );
+        mgr.batch_resume(&["failed".into()]).await;
+        assert!(mgr.runs.stopping("failed", 7));
+        assert!(mgr.runs.resuming("failed"));
+        assert!(!mgr.runs.active("failed"));
+        mgr.on_task_done(&TaskDone::finished("failed".into(), 6))
+            .await;
+        assert!(mgr.runs.stopping("failed", 7));
+        mgr.on_task_done(&TaskDone::finished("failed".into(), 7))
+            .await;
+        let failed_generation = mgr.runs.active_generation("failed");
         assert!(failed_generation.is_some_and(|generation| generation != 7));
+        mgr.on_task_done(&TaskDone::finished("failed".into(), 7))
+            .await;
+        assert_eq!(mgr.runs.active_generation("failed"), failed_generation);
         cancel_all_active(&mgr);
     }
 
@@ -29714,12 +30451,12 @@ mod tests {
         let sink = Arc::new(RecordingSink::new());
         let mut mgr = sched_manager_with_sink(&db, 1, sink.clone());
 
-        mgr.retry_schedule("a", String::new());
-        mgr.retry_schedule("a", String::new());
-        mgr.retry_schedule("b", String::new());
-        mgr.retry_unschedule("a");
-        mgr.retry_unschedule("a");
-        mgr.retry_unschedule("b");
+        mgr.retries.register("a", String::new());
+        mgr.retries.register("a", String::new());
+        mgr.retries.register("b", String::new());
+        mgr.retries.cancel("a");
+        mgr.retries.cancel("a");
+        mgr.retries.cancel("b");
 
         let counts: Vec<u32> = sink
             .events()
@@ -29744,43 +30481,240 @@ mod tests {
         insert_paused_task_in_queue(&db, "a", "").await;
         let mut mgr = sched_manager(&db, 1);
 
-        mgr.do_start_task(QueuedTask {
-            task_id: "a".to_string(),
-            url: "http://127.0.0.1:1/file.bin".to_string(),
-            save_dir: "/tmp".to_string(),
-            file_name: "file.bin".to_string(),
-            segments: 0,
-            is_resume: false,
-            cookies: String::new(),
-            referrer: String::new(),
-            hint_file_size: 0,
-            hls_hint: false,
-            torrent_file_bytes: Vec::new(),
-            proxy_url: String::new(),
-            user_agent: String::new(),
-            queue_id: String::new(),
-            checksum: String::new(),
-            ignore_tls_errors: false,
-            extra_headers: std::collections::HashMap::new(),
-            selected_file_indices: Vec::new(),
-            method: None,
-            body: None,
-            audio_url: None,
-            resolver_plugin_id: "gone@plugin".to_string(),
-            resolved: false,
-            range_supported: false,
-            resolver_item: String::new(),
-            source_url: String::new(),
-            resolver_patch: None,
-        })
+        let receipt = mgr.reserve_receipt().unwrap();
+        mgr.do_start_task(
+            QueuedTask {
+                task_id: "a".to_string(),
+                url: "http://127.0.0.1:1/file.bin".to_string(),
+                save_dir: "/tmp".to_string(),
+                file_name: "file.bin".to_string(),
+                segments: 0,
+                is_resume: false,
+                cookies: String::new(),
+                referrer: String::new(),
+                hint_file_size: 0,
+                hls_hint: false,
+                torrent_file_bytes: Vec::new(),
+                proxy_url: String::new(),
+                user_agent: String::new(),
+                queue_id: String::new(),
+                checksum: String::new(),
+                ignore_tls_errors: false,
+                extra_headers: std::collections::HashMap::new(),
+                selected_file_indices: Vec::new(),
+                method: None,
+                body: None,
+                audio_url: None,
+                resolver_plugin_id: "gone@plugin".to_string(),
+                resolved: false,
+                range_supported: false,
+                resolver_item: String::new(),
+                source_url: String::new(),
+                resolver_patch: None,
+            },
+            receipt,
+        )
         .await;
 
         assert!(
             !mgr.has_pending_resolve("a"),
             "an unbound resolver must not enter resolve"
         );
-        assert!(mgr.active_tasks.contains_key("a"));
+        assert!(mgr.runs.active("a"));
         cancel_all_active(&mgr);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn resolver_retry_preserves_the_old_ticket_until_queue_commit() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let id = "manual";
+        db.insert_task(
+            id,
+            "https://example.org/file",
+            "file",
+            dir.path().to_str().unwrap(),
+            1,
+            0,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            4,
+        )
+        .await
+        .unwrap();
+        db.set_task_resolver(id, "resolver@fixture").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        manager.load_queues().await.unwrap();
+        let main = crate::model::MAIN_QUEUE_ID;
+        manager.runs.begin("occupant", main, false, None).unwrap();
+        assert_eq!(manager.retries.claim_auto(id, 1), Some(1));
+        let ticket = manager.retries.register(id, main.into());
+        sqlx::query(
+            "CREATE TRIGGER refuse_transfer BEFORE UPDATE OF resolver_plugin_id ON tasks
+                     WHEN NEW.resolver_plugin_id='' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(!manager.ignore_plugin_retry(id).await.unwrap());
+        assert!(manager.retries.is_pending(id));
+        assert_eq!(manager.retries.auto_attempt(id), Some(1));
+        assert!(manager.pending_queue.is_empty());
+        assert_eq!(db.get_task_resolver(id).await.unwrap(), "resolver@fixture");
+        sqlx::query("DROP TRIGGER refuse_transfer")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(manager.ignore_plugin_retry(id).await.unwrap());
+        assert_eq!(manager.pending_queue.len(), 1);
+        assert_eq!(manager.retries.auto_attempt(id), None);
+        assert!(!manager.retries.is_pending(id));
+        manager.resume_task_auto(ticket).await;
+        manager.plugin_request_retry(id, 0).await;
+        assert!(!manager.ignore_plugin_retry(id).await.unwrap());
+        assert_eq!(manager.pending_queue.len(), 1);
+        assert!(!manager.runs.active(id));
+        assert!(!manager.retries.is_pending(id));
+        assert_eq!(db.load_task_by_id(id).await.unwrap().unwrap().status, 0);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn resolver_retry_rejects_active_blocked_and_unreplayable_inputs() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        manager.load_queues().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for id in [
+            "active", "post", "partial", "blocked", "unbound", "editing", "unknown",
+        ] {
+            let queue = crate::model::MAIN_QUEUE_ID;
+            db.insert_task(
+                id,
+                "https://example.org/input",
+                id,
+                dir.path().to_str().unwrap(),
+                1,
+                0,
+                "",
+                queue,
+                "",
+                4,
+            )
+            .await
+            .unwrap();
+            if id != "unbound" {
+                db.set_task_resolver(id, "plugin").await.unwrap();
+            }
+            let mut edit = None;
+            match id {
+                "active" => {
+                    manager.runs.begin(id, queue, false, None).unwrap();
+                }
+                "post" => {
+                    sqlx::query("UPDATE tasks SET request_method='POST' WHERE id='post'")
+                        .execute(db.pool())
+                        .await
+                        .unwrap();
+                }
+                "partial" => db.update_task_progress(id, 42).await.unwrap(),
+                "blocked" => db
+                    .set_config(
+                        &crate::task_edit::storage::MovePlan::journal_key(id),
+                        "pending",
+                    )
+                    .await
+                    .unwrap(),
+                "editing" => edit = manager.edit_jobs.begin(id),
+                "unknown" => {
+                    manager
+                        .retries
+                        .freeze_decision(db.resolver_retry_candidate(id).await.unwrap().unwrap());
+                    manager.resume_task(id).await;
+                    manager.batch_resume(&[id.into()]).await;
+                }
+                _ => {}
+            }
+            assert!(!manager.ignore_plugin_retry(id).await.unwrap(), "{id}");
+            assert_eq!(
+                db.get_task_resolver(id).await.unwrap(),
+                if id == "unbound" { "" } else { "plugin" }
+            );
+            assert_eq!(db.load_task_by_id(id).await.unwrap().unwrap().status, 4);
+            assert!(manager.pending_queue.is_empty());
+            drop(edit);
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn queued_resolver_rejects_rebound_producer_and_pending_choice() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        insert_paused_task_in_queue(&db, "bound", "").await;
+        let mut manager = sched_manager(&db, 1);
+        db.set_task_resolver("bound", "first").await?;
+        for mode in ["aba", "choice"] {
+            manager.resume_applied.insert(
+                "bound".into(),
+                super::ResolvedAttempt {
+                    producer: "first".into(),
+                    revision: db.resolver_binding("bound").await?.1,
+                    result: Some(crate::plugin::ResolveResult {
+                        url: "https://invalid.example/stale".into(),
+                        ..Default::default()
+                    }),
+                },
+            );
+            if mode == "aba" {
+                db.clear_tasks_resolver("first").await?;
+                db.set_task_resolver("bound", "first").await?;
+            } else {
+                sqlx::query("UPDATE tasks SET resolver_choice_pending=1 WHERE id='bound'")
+                    .execute(db.pool())
+                    .await?;
+            }
+            let (bound, result) = manager.take_resolved_attempt("bound").await?;
+            assert_eq!(bound, "first");
+            assert!(result.is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn null_resolver_result_cannot_turn_a_lost_post_into_get() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        insert_paused_task_in_queue(&db, "post", "").await;
+        db.set_task_resolver("post", "test@plugin").await.unwrap();
+        sqlx::query("UPDATE tasks SET request_method = 'POST' WHERE id = 'post'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let mut manager = sched_manager(&db, 1);
+        manager.resume_applied.insert(
+            "post".into(),
+            super::ResolvedAttempt {
+                producer: "test@plugin".into(),
+                revision: db.resolver_binding("post").await.unwrap().1,
+                result: None,
+            },
+        );
+        let receipt = manager.reserve_receipt().unwrap();
+        manager.do_resume_task("post", receipt).await;
+        assert!(!manager.has_pending_resolve("post"));
+        assert!(!manager.runs.active("post"));
+        let task = db.load_task_by_id("post").await.unwrap().unwrap();
+        assert_eq!(task.status, 4);
+        assert_eq!(
+            task.error_message,
+            crate::downloader::POST_ONLY_RESUME_MESSAGE
+        );
     }
 
     /// resolve 窗口内插件被卸载（DB 绑定已清）：Resume 再入留下的 `resume_applied` 条目
@@ -29796,13 +30730,18 @@ mod tests {
         let mut mgr = sched_manager(&db, 1);
         mgr.resume_applied.insert(
             "a".to_string(),
-            crate::plugin::ResolveResult {
-                url: "http://127.0.0.1:1/stale-resolved.bin".to_string(),
-                ..Default::default()
+            super::ResolvedAttempt {
+                producer: "removed".into(),
+                revision: 0,
+                result: Some(crate::plugin::ResolveResult {
+                    url: "http://127.0.0.1:1/stale-resolved.bin".to_string(),
+                    ..Default::default()
+                }),
             },
         );
 
-        mgr.do_resume_task("a").await;
+        let receipt = mgr.reserve_receipt().unwrap();
+        mgr.do_resume_task("a", receipt).await;
 
         assert!(
             !mgr.resume_applied.contains_key("a"),
@@ -29850,21 +30789,106 @@ mod tests {
             .expect("status");
         insert_paused_task_in_queue(&db, "manual_paused", "").await;
 
-        let ids = db.reset_incomplete_tasks_to_paused().await.expect("reset");
-        assert_eq!(ids, vec!["was_active".to_string()]);
+        let claim = db.claim_startup().await.expect("claim");
+        assert!(claim.ids.is_empty());
 
         let mut mgr = sched_manager(&db, 4);
-        mgr.load_queues().await;
-        mgr.auto_resume_on_start(ids.clone()).await;
-        assert!(mgr.active_tasks.is_empty(), "开关默认关闭：不恢复");
+        mgr.load_queues().await.expect("load startup state");
+        mgr.resume_on_start(&claim).await.unwrap();
+        assert!(mgr.runs.active_count() == 0, "开关默认关闭：不恢复");
 
         db.set_config("auto_resume_on_start", "true")
             .await
             .expect("config");
-        mgr.auto_resume_on_start(ids).await;
-        assert!(mgr.active_tasks.contains_key("was_active"));
-        assert!(!mgr.active_tasks.contains_key("manual_paused"));
+        let closed = db.claim_startup().await.unwrap();
+        assert!(closed.ids.is_empty(), "开启设置不得复活已结束的资格");
+        mgr.resume_on_start(&closed).await.unwrap();
+        db.update_task_status("was_active", 1, "").await.unwrap();
+        let next = db.claim_startup().await.unwrap();
+        mgr.resume_on_start(&next).await.unwrap();
+        assert!(mgr.runs.active("was_active"));
+        assert!(!mgr.runs.active("manual_paused"));
         cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn retry_cycle_unreadable_spent_blocks_until_manual_admission() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        insert_paused_task_in_queue(&db, "a", "").await;
+        db.update_task_status("a", 4, "connection reset").await?;
+        let mut mgr = sched_manager(&db, 1);
+        let original = db.retry_budget("a").await?;
+        sqlx::query("UPDATE task_retry_cycles SET auto_used=-1 WHERE task_id='a'")
+            .execute(db.pool())
+            .await?;
+        assert!(mgr.retry_snapshot("a").await.is_none());
+        sqlx::query("UPDATE task_retry_cycles SET auto_used=1 WHERE task_id='a'")
+            .execute(db.pool())
+            .await?;
+        assert!(db.retry_budget("a").await?.blocked);
+        let mut restarted = sched_manager(&db, 1);
+        assert!(!restarted.accept_resume("a", 4, false).await);
+        assert!(restarted.accept_resume("a", 4, true).await);
+        let fresh = db.retry_budget("a").await?;
+        assert_ne!(fresh.cycle, original.cycle);
+        assert!(!fresh.blocked);
+        assert_eq!(fresh.auto, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_cycle_rejected_manual_keeps_original_ticket() {
+        let (mut mgr, mut rx) = manager_with_retry_pending(&["a"]).await;
+        let ticket = rx.recv().await.expect("approved timer");
+        let original = mgr.db.retry_budget("a").await.expect("budget");
+        sqlx::raw_sql(
+            "CREATE TRIGGER deny_manual BEFORE UPDATE OF status ON tasks
+            WHEN NEW.status=0 BEGIN SELECT RAISE(ABORT,'refuse manual'); END;",
+        )
+        .execute(mgr.db.pool())
+        .await
+        .expect("inject denial");
+        mgr.resume_task("a").await;
+        assert!(mgr.retries.owns(&ticket));
+        assert_eq!(mgr.db.retry_budget("a").await.expect("unchanged"), original);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn retry_cycle_stale_plugin_and_reduced_limit_cannot_restart_failure() {
+        let db = Db::connect("sqlite::memory:").await.expect("database");
+        db.seed_builtin_queues().await.expect("queue");
+        insert_paused_task_in_queue(&db, "a", "").await;
+        db.update_task_status("a", 4, "connection reset")
+            .await
+            .expect("failed");
+        let mut mgr = sched_manager(&db, 1);
+        let mut tickets = mgr.retries.take_rx().expect("timer");
+        mgr.set_max_auto_retries(1);
+        mgr.retry_callbacks.insert(
+            "a".into(),
+            (7, db.retry_budget("a").await.expect("snapshot")),
+        );
+        for generation in [6, 7] {
+            mgr.handle_plugin_retry_event(PluginRetryEvent::Retry {
+                task_id: "a".into(),
+                delay_ms: 0,
+                generation,
+                interceptor: false,
+            })
+            .await;
+            assert_eq!(mgr.retries.is_pending("a"), generation == 7);
+        }
+        let ticket = tokio::time::timeout(std::time::Duration::from_secs(1), tickets.recv())
+            .await
+            .expect("deadline")
+            .expect("ticket");
+        mgr.set_max_auto_retries(0);
+        mgr.resume_task_auto(ticket).await;
+        assert!(!mgr.runs.active("a"));
+        assert!(!mgr.retries.is_pending("a"));
+        assert_eq!(db.retry_budget("a").await.expect("charged").auto, 1);
     }
 
     /// 插件 requestRetry 不得在引擎已排程自动重试时再扣一次配额、再排一次恢复。
@@ -29881,14 +30905,14 @@ mod tests {
             .expect("error");
         let mut mgr = sched_manager(&db, 1);
 
-        mgr.retry_scheduled.insert("a".into(), String::new());
+        mgr.retries.register("a", String::new());
         mgr.plugin_request_retry("a", 10_000).await;
-        assert!(!mgr.auto_retry_counts.contains_key("a"));
+        assert!(mgr.retries.auto_attempt("a").is_none());
 
-        mgr.retry_scheduled.clear();
+        mgr.retries.cancel("a");
         mgr.plugin_request_retry("a", 10_000).await;
-        assert_eq!(mgr.auto_retry_counts.get("a"), Some(&1));
-        assert!(mgr.retry_scheduled.contains_key("a"));
+        assert_eq!(mgr.retries.auto_attempt("a"), Some(1));
+        assert!(mgr.retries.is_pending("a"));
     }
 
     /// failed 阶段的插件重试不受 `max_auto_retries == 0` 门控，且走独立额度。
@@ -29908,29 +30932,22 @@ mod tests {
 
         // 无标记（onError requestRetry）在关闭自动重试时不排程。
         mgr.plugin_request_retry("a", 10_000).await;
-        assert!(!mgr.retry_scheduled.contains_key("a"));
+        assert!(!mgr.retries.is_pending("a"));
 
         for round in 1..=INTERCEPT_RETRY_LIMIT {
-            mgr.intercept_retry_marks
-                .lock()
-                .expect("marks")
-                .insert("a".into());
-            mgr.plugin_request_retry("a", 10_000).await;
-            assert!(mgr.retry_scheduled.contains_key("a"), "第 {round} 次应排程");
-            assert!(mgr.intercept_retry_marks.lock().expect("marks").is_empty());
-            mgr.retry_scheduled.clear();
+            let expected = db.retry_budget("a").await.expect("budget");
+            mgr.request_failure_retry("a", 10_000, true, expected).await;
+            assert!(mgr.retries.is_pending("a"), "第 {round} 次应排程");
+            mgr.retries.cancel("a");
+            db.update_task_status("a", 4, "HTTP 403")
+                .await
+                .expect("next failure");
         }
-        mgr.intercept_retry_marks
-            .lock()
-            .expect("marks")
-            .insert("a".into());
-        mgr.plugin_request_retry("a", 10_000).await;
-        assert!(!mgr.retry_scheduled.contains_key("a"), "额度用尽后不再排程");
-        assert!(!mgr.auto_retry_counts.contains_key("a"));
-        assert_eq!(
-            mgr.intercept_retry_counts.get("a"),
-            Some(&INTERCEPT_RETRY_LIMIT)
-        );
+        let expected = db.retry_budget("a").await.expect("budget");
+        mgr.request_failure_retry("a", 10_000, true, expected).await;
+        assert!(!mgr.retries.is_pending("a"), "额度用尽后不再排程");
+        assert!(mgr.retries.auto_attempt("a").is_none());
+        assert_eq!(mgr.retries.intercept_count("a"), INTERCEPT_RETRY_LIMIT);
     }
 
     /// 调大队列并发上限必须立即放行被旧上限卡住的排队任务，
@@ -29946,7 +30963,7 @@ mod tests {
             .expect("insert queue");
         insert_paused_task_in_queue(&db, "p1", "work").await;
         let mut mgr = sched_manager(&db, 8);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
         occupy_slot(&mut mgr, "occupier", 1, "work", false);
 
         mgr.resume_task("p1").await;
@@ -29964,7 +30981,7 @@ mod tests {
         )
         .await;
         assert!(mgr.pending_queue.is_empty(), "上限调大后应立即出队");
-        assert!(mgr.active_tasks.contains_key("p1"));
+        assert!(mgr.runs.active("p1"));
         cancel_all_active(&mgr);
     }
 
@@ -29982,14 +30999,16 @@ mod tests {
         }
         insert_paused_task_in_queue(&db, "p1", "full").await;
         let mut mgr = sched_manager(&db, 8);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
         occupy_slot(&mut mgr, "occupier", 1, "full", false);
         mgr.resume_task("p1").await;
         assert_eq!(mgr.pending_queue.len(), 1);
 
-        mgr.move_task_to_queue("p1".into(), "free".into()).await;
+        mgr.move_task_to_queue("p1".into(), "free".into())
+            .await
+            .unwrap();
         assert!(mgr.pending_queue.is_empty());
-        assert!(mgr.active_tasks.contains_key("p1"));
+        assert!(mgr.runs.active("p1"));
         cancel_all_active(&mgr);
     }
 
@@ -30002,23 +31021,35 @@ mod tests {
             .expect("connect mem db");
         db.seed_builtin_queues().await.expect("seed");
         let mut mgr = sched_manager(&db, 8);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
         occupy_slot(&mut mgr, "running", 1, MAIN_QUEUE_ID, false);
 
-        mgr.stop_queue(MAIN_QUEUE_ID.into()).await;
+        assert!(mgr.stop_queue(MAIN_QUEUE_ID.into()).await.is_err());
+        assert!(
+            mgr.set_queue_schedule(
+                MAIN_QUEUE_ID.into(),
+                true,
+                String::new(),
+                "00:00".into(),
+                0x7f,
+            )
+            .await
+            .is_err()
+        );
         mgr.set_queue_schedule(
             MAIN_QUEUE_ID.into(),
-            true,
+            false,
             String::new(),
-            "00:00".into(),
-            0x7f,
+            String::new(),
+            127,
         )
-        .await;
+        .await
+        .unwrap();
         mgr.tick_queue_schedules().await;
 
         let main = &mgr.queues[MAIN_QUEUE_ID];
         assert!(main.is_running && !main.schedule_enabled && main.schedule_stop.is_empty());
-        assert!(mgr.active_tasks.contains_key("running"));
+        assert!(mgr.runs.active("running"));
         let stored = db.load_all_queues().await.expect("load");
         let stored = stored
             .iter()
@@ -30026,11 +31057,316 @@ mod tests {
             .expect("main row");
         assert!(stored.is_running && !stored.schedule_enabled);
 
-        mgr.stop_queue(crate::model::LATER_QUEUE_ID.into()).await;
-        mgr.start_queue(crate::model::LATER_QUEUE_ID.into()).await;
-        mgr.stop_queue(crate::model::LATER_QUEUE_ID.into()).await;
+        mgr.stop_queue(crate::model::LATER_QUEUE_ID.into())
+            .await
+            .unwrap();
+        mgr.start_queue(crate::model::LATER_QUEUE_ID.into())
+            .await
+            .unwrap();
+        mgr.stop_queue(crate::model::LATER_QUEUE_ID.into())
+            .await
+            .unwrap();
         assert!(!mgr.queues[crate::model::LATER_QUEUE_ID].is_running);
         cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn orphan_boost_cannot_bypass_startup_admission_or_strand_valid_yielders() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        for (id, queue) in [
+            ("priority", "removed"),
+            ("orphan", "removed"),
+            ("yielded", ""),
+            ("manual", ""),
+        ] {
+            insert_paused_task_in_queue(&db, id, queue).await;
+        }
+        db.update_task_status("priority", 1, "").await.unwrap();
+        db.set_config("auto_resume_on_start", "true").await.unwrap();
+        db.set_config(
+            "boost_state",
+            r#"{"priority":"priority","autoPaused":["orphan","yielded"]}"#,
+        )
+        .await
+        .unwrap();
+        let mut mgr = sched_manager(&db, 4);
+        mgr.load_queues().await.unwrap();
+        mgr.load_and_send_all_tasks().await.unwrap();
+        assert!(mgr.priority_task_id.is_none());
+        assert!(mgr.auto_paused_ids.is_empty());
+        assert!(mgr.pending_queue.is_empty());
+        assert!(mgr.runs.active("yielded"));
+        for id in ["priority", "orphan", "manual"] {
+            assert!(!mgr.runs.active(id));
+            let task = db.load_task_by_id(id).await.unwrap().unwrap();
+            assert_eq!(task.status, 2);
+            assert_eq!(
+                task.queue_id,
+                if id == "manual" {
+                    MAIN_QUEUE_ID
+                } else {
+                    "removed"
+                }
+            );
+        }
+        assert!(db.get_config("boost_state").await.unwrap().is_none());
+        cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn stopped_boost_target_releases_yielded_tasks_on_restart() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let later = crate::model::LATER_QUEUE_ID;
+        insert_paused_task_in_queue(&db, "priority", later).await;
+        insert_paused_task_in_queue(&db, "yielded", MAIN_QUEUE_ID).await;
+        db.set_queue_running(later, false).await.unwrap();
+        db.set_config("auto_resume_on_start", "true").await.unwrap();
+        db.set_config(
+            "boost_state",
+            r#"{"priority":"priority","autoPaused":["yielded"]}"#,
+        )
+        .await
+        .unwrap();
+        let mut mgr = sched_manager(&db, 2);
+        mgr.load_queues().await.unwrap();
+        db.update_task_status("priority", 1, "").await.unwrap();
+        let claim = db.claim_startup().await.unwrap();
+        mgr.resume_on_start(&claim).await.unwrap();
+        assert!(mgr.runs.active("yielded"));
+        assert!(mgr.auto_paused_ids.is_empty());
+        assert!(mgr.priority_task_id.is_none());
+        assert!(matches!(
+            mgr.set_priority_task("priority".into()).await,
+            Err(BoostError::QueueStopped)
+        ));
+        assert!(mgr.runs.active("yielded"));
+        assert!(!mgr.runs.active("priority"));
+        assert!(mgr.pending_queue.is_empty());
+        cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn stopped_queue_blocks_immediate_and_batch_launch_until_started() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let later = crate::model::LATER_QUEUE_ID;
+        for id in ["single", "batch"] {
+            insert_paused_task_in_queue(&db, id, later).await;
+        }
+        let mut mgr = sched_manager(&db, 4);
+        mgr.load_queues().await.unwrap();
+        mgr.stop_queue(later.into()).await.unwrap();
+        mgr.resume_task("single").await;
+        mgr.batch_resume(&["batch".into()]).await;
+        mgr.drain_queue().await;
+        assert_eq!(mgr.pending_queue.queued_in(later), 2);
+        assert_eq!(mgr.runs.active_count(), 0);
+        mgr.start_queue(later.into()).await.unwrap();
+        assert!(mgr.runs.active("single") && mgr.runs.active("batch"));
+        assert!(mgr.pending_queue.is_empty());
+        cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn moving_pending_task_into_stopped_queue_waits_for_start() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_queue("full", "full", 0, 0, 1, "", 2, 0, "")
+            .await
+            .unwrap();
+        insert_paused_task_in_queue(&db, "p1", "full").await;
+        let mut mgr = sched_manager(&db, 8);
+        mgr.load_queues().await.unwrap();
+        occupy_slot(&mut mgr, "occupier", 1, "full", false);
+        mgr.resume_task("p1").await;
+        let later = crate::model::LATER_QUEUE_ID;
+        mgr.stop_queue(later.into()).await.unwrap();
+        mgr.move_task_to_queue("p1".into(), later.into())
+            .await
+            .unwrap();
+        assert_eq!(mgr.pending_queue.queued_in(later), 1);
+        assert!(!mgr.runs.active("p1"));
+        mgr.start_queue(later.into()).await.unwrap();
+        assert!(mgr.runs.active("p1"));
+        assert!(mgr.pending_queue.is_empty());
+        cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn queue_handoff_preserves_retry_ticket_and_rejects_orphan_rss() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_queue("old", "old", 0, 0, 1, "", 2, 0, "")
+            .await
+            .unwrap();
+        insert_paused_task_in_queue(&db, "retry", MAIN_QUEUE_ID).await;
+        let mut mgr = sched_manager(&db, 1);
+        mgr.load_queues().await.unwrap();
+        let ticket = mgr.retries.register("retry", MAIN_QUEUE_ID.into());
+        mgr.move_task_to_queue("retry".into(), "old".into())
+            .await
+            .unwrap();
+        assert!(
+            mgr.move_task_to_queue("retry".into(), "missing".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.load_task_by_id("retry").await.unwrap().unwrap().queue_id,
+            "old"
+        );
+        assert_eq!(mgr.retries.pending_in_queue("old").next(), Some("retry"));
+        mgr.delete_queue("old".into()).await.unwrap();
+        assert_eq!(
+            mgr.retries.pending_in_queue(MAIN_QUEUE_ID).next(),
+            Some("retry")
+        );
+        assert!(mgr.retries.consume(&ticket));
+        assert!(!mgr.retries.consume(&ticket));
+        let plan = crate::rss::RssDownloadPlan {
+            queue_id: "old".into(),
+            url: "https://example.org/not-allowed".into(),
+            start_paused: true,
+            notify: true,
+            ..Default::default()
+        };
+        assert!(mgr.create_rss_tasks(vec![plan.clone()]).await.is_empty());
+        mgr.on_rss_torrent_ready(crate::rss::RssTorrentOutcome {
+            plan: Box::new(plan),
+            bytes: vec![1],
+            error: String::new(),
+        })
+        .await;
+        let tasks = db.load_all_tasks().await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].queue_id, MAIN_QUEUE_ID);
+    }
+
+    #[tokio::test]
+    async fn startup_ack_retry_does_not_dispatch_twice() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        db.set_config("auto_resume_on_start", "true").await?;
+        for id in ["A", "B", "C", "D"] {
+            insert_paused_task_in_queue(&db, id, MAIN_QUEUE_ID).await;
+            if id != "C" {
+                db.update_task_status(id, 1, "").await?;
+            }
+        }
+        sqlx::query(
+            "UPDATE tasks SET queue_order=CASE id WHEN 'A' THEN 1 WHEN 'B' THEN 2 ELSE 3 END",
+        )
+        .execute(db.pool())
+        .await?;
+        db.set_config("boost_state", r#"{"priority":"A","autoPaused":["C","B"]}"#)
+            .await?;
+        let old = db.claim_startup().await?;
+        let mut manager = sched_manager(&db, 1);
+        manager.load_queues().await?;
+        sqlx::query("CREATE TRIGGER deny_startup BEFORE DELETE ON startup_claim BEGIN SELECT RAISE(ABORT,'refused'); END").execute(db.pool()).await?;
+        assert!(manager.load_and_send_all_tasks().await.is_err());
+        assert!(!manager.restoring_on_start && !manager.startup_reset_done);
+        assert!(manager.runs.active("A"));
+        let original: String = sqlx::query_scalar("SELECT worker_nonce FROM tasks WHERE id='A'")
+            .fetch_one(db.pool())
+            .await?;
+        assert!(!original.is_empty());
+        assert!(db.get_config("boost_state").await?.is_none());
+        assert!(db.validate_startup(&old).await.is_err());
+        sqlx::query("DROP TRIGGER deny_startup")
+            .execute(db.pool())
+            .await?;
+        manager.load_and_send_all_tasks().await?;
+        assert_eq!(manager.auto_paused_ids, ["C", "B", "D"]);
+        assert_eq!(manager.runs.active_count(), 1);
+        let current: String = sqlx::query_scalar("SELECT worker_nonce FROM tasks WHERE id='A'")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(current, original);
+        assert!(db.get_config("boost_state").await?.is_some());
+        cancel_all_active(&manager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_target_not_interrupted_keeps_original_order() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        db.set_config("auto_resume_on_start", "true").await?;
+        for id in ["P", "B", "C", "D"] {
+            insert_paused_task_in_queue(&db, id, MAIN_QUEUE_ID).await;
+            if matches!(id, "B" | "D") {
+                db.update_task_status(id, 1, "").await?;
+            }
+        }
+        sqlx::query("UPDATE tasks SET queue_order=CASE id WHEN 'B' THEN 1 ELSE 2 END")
+            .execute(db.pool())
+            .await?;
+        db.set_config("boost_state", r#"{"priority":"P","autoPaused":["C","B"]}"#)
+            .await?;
+        let old = db.claim_startup().await?;
+        assert_eq!(old.ids, ["B", "D", "C"]);
+        let next = db.claim_startup().await?;
+        assert_eq!(next.ids, old.ids);
+        assert!(next.priority.is_none());
+        let mut manager = sched_manager(&db, 1);
+        manager.load_queues().await?;
+        occupy_slot(&mut manager, "busy", 1, MAIN_QUEUE_ID, false);
+        manager.resume_on_start(&next).await?;
+        assert_eq!(
+            manager
+                .pending_queue
+                .iter()
+                .map(|q| q.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["B", "D", "C"]
+        );
+        assert!(!manager.runs.active("P"));
+        cancel_all_active(&manager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_queue_start_restores_only_committed_members() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let later = crate::model::LATER_QUEUE_ID;
+        insert_paused_task_in_queue(&db, "first", later).await;
+        db.commit_queue_control(later, 0, true, -1, &["first".into()])
+            .await
+            .unwrap();
+        insert_paused_task_in_queue(&db, "late", later).await;
+        let mut mgr = sched_manager(&db, 1);
+        mgr.load_queues().await.unwrap();
+        occupy_slot(&mut mgr, "busy", 1, MAIN_QUEUE_ID, false);
+        mgr.load_and_send_all_tasks().await.unwrap();
+        assert_eq!(mgr.pending_queue.queued_in(later), 1);
+        assert_eq!(mgr.pending_queue.iter().next().unwrap().task_id, "first");
+        mgr.load_queues().await.unwrap();
+        assert!(mgr.interrupted_starts.is_empty());
+        cancel_all_active(&mgr);
+    }
+
+    #[tokio::test]
+    async fn deleting_queue_preserves_live_rate_and_refreshes_temporary_cap() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_queue("old", "old", 10, 0, 1, "", 2, 0, "")
+            .await
+            .unwrap();
+        let mut mgr = sched_manager(&db, 8);
+        mgr.load_queues().await.unwrap();
+        let live = mgr.queue_limiter_for("old").with_task_override(0);
+        mgr.delete_queue("old".into()).await.unwrap();
+        mgr.set_throttle_override(Some(512), None);
+        assert_eq!(live.limit(), 512);
+        mgr.set_throttle_override(None, None);
+        assert_eq!(live.limit(), 10 * 1024);
+        mgr.set_speed_limit(8192);
+        assert_eq!(mgr.queue_limiter_for("old").limit(), 8192);
+        assert_eq!(live.limit(), 10 * 1024);
     }
 
     /// 删除队列后，迁回主队列的排队任务按主队列容量立即重新调度。
@@ -30045,17 +31381,17 @@ mod tests {
             .expect("insert queue");
         insert_paused_task_in_queue(&db, "p1", "work").await;
         let mut mgr = sched_manager(&db, 8);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
         occupy_slot(&mut mgr, "occupier", 1, "work", false);
         mgr.resume_task("p1").await;
         assert_eq!(mgr.pending_queue.len(), 1);
 
-        mgr.delete_queue("work".into()).await;
+        mgr.delete_queue("work".into()).await.unwrap();
         assert!(
             mgr.pending_queue.is_empty(),
             "迁回无限制的主队列后应立即起跑"
         );
-        assert!(mgr.active_tasks.contains_key("p1"));
+        assert!(mgr.runs.active("p1"));
         cancel_all_active(&mgr);
     }
 
@@ -30073,7 +31409,7 @@ mod tests {
             .await
             .expect("insert queue");
         let mut mgr = sched_manager(&db, 8);
-        mgr.load_queues().await;
+        mgr.load_queues().await.expect("load startup state");
 
         occupy_slot(&mut mgr, "a", 1, "neg", false);
         occupy_slot(&mut mgr, "b", 1, "neg", false);
@@ -30120,10 +31456,7 @@ mod tests {
             phase: TaskDonePhase::Finished,
         })
         .await;
-        assert!(
-            mgr.active_tasks.contains_key("a"),
-            "旧下载器退出后 a 必须自己恢复"
-        );
+        assert!(mgr.runs.active("a"), "旧下载器退出后 a 必须自己恢复");
         assert_eq!(
             mgr.pending_queue
                 .iter()
@@ -30151,7 +31484,7 @@ mod tests {
 
         mgr.pause_task("a").await;
         assert!(mgr.pending_queue.is_empty());
-        assert!(mgr.active_tasks.contains_key("b"));
+        assert!(mgr.runs.active("b"));
         cancel_all_active(&mgr);
     }
 
@@ -30175,10 +31508,7 @@ mod tests {
         mgr.record_auto_paused("t3"); // 重复登记不改变顺序、不重复
 
         mgr.clear_priority().await;
-        assert!(
-            mgr.active_tasks.contains_key("t0"),
-            "最先暂停的任务先拿回槽位"
-        );
+        assert!(mgr.runs.active("t0"), "最先暂停的任务先拿回槽位");
         assert_eq!(
             mgr.pending_queue
                 .iter()
@@ -30203,15 +31533,13 @@ mod tests {
         let mut mgr = sched_manager(&db, 1);
         mgr.priority_task_id = Some("boosted".into());
         mgr.record_auto_paused("yielded");
-        mgr.pending_pauses.insert(
+        mgr.runs.fixture_pauses().insert(
             "boosted".into(),
             PendingPause {
-                stop: PendingStop::Paused,
+                intent: StopIntent::paused(false, true),
                 hls_discard: None,
                 generation: 1,
                 handle: None,
-                notify: false,
-                resume_requested: true,
                 queue_id: String::new(),
                 is_bt: false,
             },
@@ -30220,17 +31548,17 @@ mod tests {
         mgr.reconcile_priority().await;
         assert_eq!(mgr.priority_task_id.as_deref(), Some("boosted"));
         assert_eq!(mgr.auto_paused_ids, vec!["yielded".to_string()]);
-        assert!(!mgr.active_tasks.contains_key("yielded"));
+        assert!(!mgr.runs.active("yielded"));
 
-        if let Some(pending) = mgr.pending_pauses.get_mut("boosted") {
-            pending.resume_requested = false;
+        if let Some(pending) = mgr.runs.fixture_pauses().get_mut("boosted") {
+            pending.intent.withdraw_resume();
         }
         mgr.reconcile_priority().await;
         assert!(
             mgr.priority_task_id.is_none(),
             "no pending resume → boost ends"
         );
-        assert!(mgr.active_tasks.contains_key("yielded"));
+        assert!(mgr.runs.active("yielded"));
         cancel_all_active(&mgr);
     }
 
@@ -30264,7 +31592,7 @@ mod tests {
         )
         .expect("construct manager");
         // 占满唯一并发槽：三个任务全部走排队分支，不触发真实下载。
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -30493,9 +31821,12 @@ mod tests {
         let mut manager = sched_manager_with_sink(&db, 1, sink.clone());
         manager.rss.load().await;
         if at_startup {
-            manager.load_and_send_all_tasks().await;
+            manager
+                .load_and_send_all_tasks()
+                .await
+                .expect("load startup state");
         } else {
-            manager.active_tasks.insert(
+            manager.runs.fixture_active().insert(
                 "placeholder".into(),
                 ActiveTaskEntry {
                     hls_discard: None,
@@ -30599,7 +31930,21 @@ mod tests {
         )
         .expect("construct manager");
 
-        mgr.delete_queue("work".to_owned()).await;
+        let endpoints = r#"[{"id":"work-hook","url":"https://127.0.0.1:1/h","enabled":true,"queueId":"work","events":["queue.started"]}]"#;
+        db.set_config(crate::webhook::CONFIG_KEY_ENDPOINTS, endpoints)
+            .await
+            .unwrap();
+        mgr.load_webhook_endpoints().await;
+        assert!(db.webhook_queue_ids().await.unwrap().contains("work"));
+        mgr.delete_queue("work".to_owned()).await.unwrap();
+        let started = || crate::webhook::WebhookEvent::queue_started("work".into(), "Work".into());
+        assert_eq!(mgr.webhook.emit(started()), 0);
+        db.insert_queue("work", "Other", 0, 0, 0, "", 2, 0, "")
+            .await
+            .unwrap();
+        assert!(!db.webhook_queue_ids().await.unwrap().contains("work"));
+        mgr.load_webhook_endpoints().await;
+        assert_eq!(mgr.webhook.emit(started()), 0);
         let events = sink.events();
         let mut moved: Vec<_> = events
             .iter()
@@ -30681,7 +32026,7 @@ mod tests {
         )
         .expect("construct manager");
         // 占满唯一并发槽：新任务走排队分支，不触发真实下载。
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -30755,7 +32100,7 @@ mod tests {
         )
         .expect("construct manager");
         // 占满唯一并发槽：两次 create_task 都走排队分支，不触发真实下载。
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -30824,7 +32169,7 @@ mod tests {
             Arc::new(crate::NoopSelection),
         )
         .expect("construct manager");
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -30900,9 +32245,15 @@ mod tests {
         .expect("construct manager");
 
         let partial = dir.join(format!("new.bin{}", downloader::TEMP_EXT));
-        let reservation =
-            super::ReservedTempPath::try_new(&mgr.reserved_temp_paths, partial.clone())
-                .expect("reserve destination");
+        let reservation = super::ReservedTempPath::acquire(
+            &mgr.reserved_temp_paths,
+            partial.clone(),
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("reserve destination");
         assert_eq!(
             mgr.rename_task("r-done", "new.bin").await.unwrap_err(),
             "target-exists"
@@ -31141,7 +32492,7 @@ mod tests {
                 .file_name,
             "a.bin"
         );
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "r1".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -31323,9 +32674,24 @@ mod tests {
 
         // thunder:// 新地址：落库的是解出的真实地址，且历史错误信息被清空。
         let thunder_url = "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vZmlsZS56aXBaWg==";
+        let stale = db.load_task_by_id("u-error").await.unwrap().unwrap();
+        db.update_task_status("u-error", 4, "new failure")
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.replace_task_sources(&stale, None, "https://example.com/stale", None, true)
+                .await,
+            Err(crate::db::DbError::Sqlx(sqlx::Error::RowNotFound))
+        ));
+        let unchanged = db.load_task_by_id("u-error").await.unwrap().unwrap();
+        assert_eq!(unchanged.url, stale.url);
+        assert_eq!(unchanged.error_message, "new failure");
+        let old_ticket = mgr.retries.register("u-error", String::new());
         mgr.change_task_url("u-error", thunder_url, None)
             .await
             .expect("change error task url via thunder link");
+        assert!(mgr.retry_pending_task_ids().is_empty());
+        mgr.resume_task_auto(old_ticket).await;
         let t = db
             .load_task_by_id("u-error")
             .await
@@ -31492,7 +32858,7 @@ mod tests {
             db.load_audio_url("c1").await.expect("load audio"),
             Some("http://example.com/a2.m4a".to_string())
         );
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "c1".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -31554,6 +32920,7 @@ mod tests {
         assert!(db.begin_task_file_clear("cleared").await?);
         db.finish_task_file_clear("cleared", true).await?;
         db.close().await;
+        drop(db);
 
         std::fs::rename(&old, &new)?;
         let (db, lease) = Db::open_exclusive(&new.join(library)).await?;
@@ -31564,18 +32931,19 @@ mod tests {
         scan_missing_files(
             db.clone(),
             Arc::new(RecordingSink::new()),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             true,
             tx,
         )
         .await;
-        assert_eq!(rx.try_recv()?, ["gone"]);
+        // A caller flag cannot override the persisted default keep policy.
         assert!(rx.try_recv().is_err());
         for id in ["kept", "recover", "gone", "cleared", "paused"] {
             let task = db.load_task_by_id(id).await?.ok_or("missing record")?;
             assert_eq!(task.file_missing, matches!(id, "gone" | "cleared"));
         }
         db.close().await;
+        drop(db);
         drop(lease);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -31604,7 +32972,7 @@ mod tests {
         scan_missing_files(
             db.clone(),
             sink.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             false,
             noop_cleanup_tx(),
         )
@@ -31628,7 +32996,7 @@ mod tests {
         scan_missing_files(
             db.clone(),
             sink.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             false,
             noop_cleanup_tx(),
         )
@@ -31661,7 +33029,7 @@ mod tests {
         scan_missing_files(
             db.clone(),
             sink.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             false,
             noop_cleanup_tx(),
         )
@@ -31715,7 +33083,7 @@ mod tests {
         scan_missing_files(
             db.clone(),
             sink.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             false,
             noop_cleanup_tx(),
         )
@@ -31761,7 +33129,7 @@ mod tests {
         scan_missing_files(
             db.clone(),
             sink.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             false,
             noop_cleanup_tx(),
         )
@@ -31786,21 +33154,22 @@ mod tests {
         }
     }
 
-    /// `file_missing_action` 回流契约：`auto_delete = true` 时，本轮**新**判定
-    /// 为丢失的任务 id（且仅这些）经清理通道回流一次；`"keep"`（false）时
-    /// 通道保持空——UI 只看到标记，不删记录。
+    /// A lost wakeup cannot erase work; disabling and re-enabling cannot revive it.
     #[tokio::test]
-    async fn scan_missing_files_auto_delete_reports_ids() {
-        let dir = unique_filetrack_test_dir("scan_autodelete");
-        std::fs::create_dir_all(&dir).expect("create test dir");
+    async fn scan_missing_files_auto_delete_requires_current_durable_edge() {
+        let (_temp, db, dir) = Db::isolated_output().await;
+        exercise_missing_edge(db, dir).await;
+    }
+
+    async fn exercise_missing_edge(db: Db, dir: PathBuf) {
         let save_dir = dir.to_string_lossy().to_string();
         let gone_path = dir.join("gone.bin");
         std::fs::write(&gone_path, b"data").expect("write test file");
         std::fs::write(dir.join("kept.bin"), b"data").expect("write kept file");
 
-        let db = Db::connect("sqlite::memory:")
+        db.set_config("file_missing_action", "delete")
             .await
-            .expect("connect mem db");
+            .unwrap();
         insert_task_at_status(&db, "t-autodel", &save_dir, "gone.bin", 3).await;
         insert_task_at_status(&db, "t-kept", &save_dir, "kept.bin", 3).await;
         std::fs::remove_file(&gone_path).expect("delete test file");
@@ -31809,47 +33178,269 @@ mod tests {
 
         // keep 模式：照常标记 + 发事件，但一个 id 都不回流。
         let (keep_tx, mut keep_rx) = mpsc::channel(8);
-        scan_missing_files(
-            db.clone(),
-            sink.clone(),
-            Arc::new(AtomicBool::new(false)),
-            false,
-            keep_tx,
-        )
-        .await;
+        scan_missing_files(db.clone(), sink.clone(), Arc::default(), false, keep_tx).await;
         assert!(keep_rx.try_recv().is_err(), "keep 模式不得回流任何 task_id");
 
-        // 复位标记，让下一轮扫描重新把它判定为「新丢失」。
-        db.update_task_file_missing("t-autodel", false)
+        // A keep-era absence has no deletion authority. Observe a complete set first.
+        std::fs::write(&gone_path, b"restored").unwrap();
+
+        let mut manager = sched_manager(&db, 1);
+        manager.missing_file_auto_delete = true;
+        let scan = || {
+            scan_missing_files(
+                db.clone(),
+                sink.clone(),
+                Arc::default(),
+                true,
+                noop_cleanup_tx(),
+            )
+        };
+        scan().await;
+        std::fs::remove_file(&gone_path).unwrap();
+        scan().await;
+        let pending = || {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM missing_candidates")
+                .fetch_one(db.pool())
+        };
+        assert_eq!(pending().await.unwrap(), 1);
+        db.set_config("file_missing_action", "keep").await.unwrap();
+        db.set_config("file_missing_action", "delete")
             .await
-            .expect("reset file_missing");
-
-        // delete 模式：恰好回流那一个丢失的任务，文件仍在的任务不受牵连。
-        let (del_tx, mut del_rx) = mpsc::channel(8);
-        scan_missing_files(
-            db.clone(),
-            sink.clone(),
-            Arc::new(AtomicBool::new(false)),
-            true,
-            del_tx,
-        )
-        .await;
-        let ids = del_rx
-            .try_recv()
-            .expect("delete 模式必须回流丢失的 task_id");
-        assert_eq!(ids, vec!["t-autodel".to_string()]);
-        assert!(del_rx.try_recv().is_err(), "只应回流一批");
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            // Windows 上 DB 句柄可能仍持有目录；清理不改变行为断言结果。
-            crate::logger::report_warning("download-manager-test", "remove test directory", &error);
+            .unwrap();
+        scan().await;
+        assert_eq!(pending().await.unwrap(), 0);
+        manager.retire_missing_records().await.unwrap();
+        assert!(db.load_task_by_id("t-autodel").await.unwrap().is_some());
+        let other = dir.join("other");
+        let extra = dir.join("extra");
+        std::fs::write(&other, b"new delivery").unwrap();
+        std::fs::write(&extra, b"companion").unwrap();
+        insert_task_at_status(&db, "other", &save_dir, "other", 3).await;
+        db.add_task_artifact("other", "extra").await.unwrap();
+        scan().await;
+        std::fs::remove_file(&other).unwrap();
+        scan().await;
+        assert!(
+            db.load_task_by_id("other")
+                .await
+                .unwrap()
+                .unwrap()
+                .file_missing
+        );
+        assert_eq!(pending().await.unwrap(), 0);
+        std::fs::remove_file(&extra).unwrap();
+        let (full, mut rx) = mpsc::channel(1);
+        full.try_send(()).unwrap();
+        scan_missing_files(db.clone(), sink.clone(), Arc::default(), true, full).await;
+        rx.try_recv().unwrap();
+        assert_eq!(pending().await.unwrap(), 1);
+        manager.retire_missing_records().await.unwrap();
+        assert!(db.load_task_by_id("other").await.unwrap().is_none());
+        assert_eq!(pending().await.unwrap(), 0);
+        std::fs::remove_file(dir.join("kept.bin")).unwrap();
+        scan().await;
+        std::fs::write(dir.join("kept.bin"), b"replacement").unwrap();
+        manager.retire_missing_records().await.unwrap();
+        assert!(db.load_task_by_id("t-kept").await.unwrap().is_some());
+        assert_eq!(std::fs::read(dir.join("kept.bin")).unwrap(), b"replacement");
+        assert_eq!(pending().await.unwrap(), 0);
+        for id in ["early", "late", "partial"] {
+            std::fs::write(dir.join(id), b"original").unwrap();
+            insert_task_at_status(&db, id, &save_dir, id, 3).await;
         }
+        std::fs::write(&extra, b"new companion").unwrap();
+        db.add_task_artifact("partial", "extra").await.unwrap();
+        scan().await;
+        for id in ["early", "late", "partial"] {
+            std::fs::remove_file(dir.join(id)).unwrap();
+        }
+        scan().await;
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT task_id FROM missing_candidates ORDER BY operation_id")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(ids.len(), 2);
+        occupy_slot(&mut manager, &ids[0], 1, "", false);
+        manager.retire_missing_records().await.unwrap();
+        assert!(db.load_task_by_id(&ids[0]).await.unwrap().is_some());
+        assert!(db.load_task_by_id(&ids[1]).await.unwrap().is_none());
+        assert_eq!(pending().await.unwrap(), 1);
+        manager.restart_missing_task_file("partial").await.unwrap();
+        let retained: String = sqlx::query_scalar(
+            "SELECT name FROM shared_cleanup_members WHERE phase='retained' AND name='extra'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(dir.join(retained)).unwrap(), b"new companion");
+        cancel_all_active(&manager);
+        manager.runs.fixture_active().remove(&ids[0]);
+        manager.retire_missing_records().await.unwrap();
+        assert!(db.load_task_by_id(&ids[0]).await.unwrap().is_none());
+        assert_eq!(pending().await.unwrap(), 0);
+        let admin = local_removal_admin(&db).await;
+        let (members, next) = manager.removal_page(&admin, None, 10).await.unwrap();
+        assert!(next.is_none());
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].state().0, removal::Phase::Retained);
+        assert_eq!(members[0].path(), extra);
+        // A namesake appearing between the all-absent scan and reset is not
+        // an original. Neither restart nor the queued deletion may adopt it.
+        let returned = dir.join("returned");
+        std::fs::write(&returned, b"first").unwrap();
+        insert_task_at_status(&db, "returned", &save_dir, "returned", 3).await;
+        scan().await;
+        std::fs::remove_file(&returned).unwrap();
+        scan().await;
+        assert_eq!(pending().await.unwrap(), 1);
+        std::fs::write(&returned, b"another owner's file").unwrap();
+        assert!(manager.restart_missing_task_file("returned").await.is_err());
+        manager.retire_missing_records().await.unwrap();
+        assert_eq!(pending().await.unwrap(), 0);
+        assert_eq!(
+            db.load_task_by_id("returned")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            3
+        );
+        assert_eq!(std::fs::read(returned).unwrap(), b"another owner's file");
+        db.set_config("file_missing_action", "keep").await.unwrap();
     }
 
     /// 缺失文件重下：启动前原子清空旧传输进度、完成信息与段行。
     /// 占满下载槽，避免新 worker 在断言前修改这些字段。
+    #[tokio::test]
+    async fn missing_restart_pending_blocks_wakes_and_preserves_new_manual_intent()
+    -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let id = "restart-ticket";
+        insert_paused_task_in_queue(&db, id, "").await;
+        db.update_task_status(id, 3, "").await?;
+        db.update_task_file_missing(id, true).await?;
+        let mut mgr = sched_manager(&db, 1);
+        let ticket = mgr.retries.register(id, String::new());
+        assert!(db.reset_missing_task_for_restart(id, true).await?);
+        let op = db.pending_restart(id).unwrap();
+        sqlx::query("UPDATE retry_cycle_decisions SET decision=0 WHERE operation_id=$1")
+            .bind(&op.next.cycle)
+            .execute(db.pool())
+            .await?;
+        mgr.resume_task_auto(ticket.clone()).await;
+        mgr.resume_task(id).await;
+        mgr.dispatch_batch_resume(
+            &[id.to_owned()],
+            HashMap::from([(id.to_owned(), db.load_task_by_id(id).await?.unwrap())]),
+            true,
+        )
+        .await;
+        assert!(mgr.try_restart_missing_task_file(id).await.is_err());
+        assert!(mgr.retries.owns(&ticket));
+        assert!(mgr.restart_wakes.contains_key(id));
+        assert!(!mgr.runs.active(id));
+        assert!(mgr.pending_queue.is_empty());
+        sqlx::query("UPDATE retry_cycle_decisions SET decision=1 WHERE operation_id=$1")
+            .bind(&op.next.cycle)
+            .execute(db.pool())
+            .await?;
+        mgr.resume_task_auto(ticket.clone()).await;
+        assert!(!mgr.retries.owns(&ticket));
+        assert!(!mgr.runs.active(id));
+        assert_eq!(db.retry_budget(id).await?, op.next);
+        occupy_slot(&mut mgr, "busy", 1, "", false);
+        mgr.resume_task(id).await;
+        assert!(mgr.pending_queue.iter().any(|q| q.task_id == id));
+        assert_eq!(db.retry_budget(id).await?, op.next);
+        db.update_task_status(id, 2, "").await?;
+        assert!(!mgr.restart_admissible(id).await);
+        mgr.pending_queue.clear();
+        mgr.resume_task(id).await;
+        mgr.resume_task_auto(ticket).await;
+        assert_ne!(db.retry_budget(id).await?.cycle, op.next.cycle);
+        assert!(mgr.pending_queue.iter().any(|q| q.task_id == id));
+        cancel_all_active(&mgr);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_restart_reopens_without_reissuing_allowance() -> anyhow::Result<()> {
+        for enabled in [true, false] {
+            let root = tempfile::tempdir()?;
+            let id = "reopened";
+            let next = {
+                let (db, _guard) = Db::open_exclusive(root.path()).await?;
+                db.seed_builtin_queues().await?;
+                db.set_config(
+                    "auto_resume_on_start",
+                    if enabled { "true" } else { "false" },
+                )
+                .await?;
+                insert_paused_task_in_queue(&db, id, "").await;
+                db.update_task_status(id, 3, "").await?;
+                sqlx::query("UPDATE task_retry_cycles SET blocked=1,auto_used=3")
+                    .execute(db.pool())
+                    .await?;
+                assert!(db.reset_missing_task_for_restart(id, true).await?);
+                let op = db.pending_restart(id).unwrap();
+                db.close().await;
+                op
+            };
+            for _ in 0..2 {
+                let (db, _guard) = Db::open_exclusive(root.path()).await?;
+                let claim = db.claim_startup().await?;
+                assert_eq!(claim.ids.iter().any(|task| task == id), enabled);
+                let mut mgr = sched_manager(&db, 1);
+                mgr.load_queues().await?;
+                occupy_slot(&mut mgr, "busy", 1, "", false);
+                mgr.resume_on_start(&claim).await?;
+                assert_eq!(mgr.pending_queue.iter().any(|q| q.task_id == id), enabled);
+                let current = db.retry_budget(id).await?;
+                assert_eq!(current.cycle, next.next.cycle);
+                assert_eq!(
+                    (current.revision, current.auto, current.blocked),
+                    (next.next.revision, 0, false)
+                );
+                cancel_all_active(&mgr);
+                drop(mgr);
+                db.close().await;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_restart_dequeue_read_failure_and_batch_pause() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let id = "queued";
+        insert_paused_task_in_queue(&db, id, "").await;
+        db.update_task_status(id, 3, "").await?;
+        let mut mgr = sched_manager(&db, 1);
+        assert!(db.reset_missing_task_for_restart(id, true).await?);
+        assert!(mgr.settle_restart(id).await?);
+        let cycle = db.retry_budget(id).await?.cycle;
+        mgr.pending_queue.push_back(QueuedTask::for_resume(
+            db.load_task_by_id(id).await?.unwrap(),
+        ));
+        sqlx::query("UPDATE task_retry_cycles SET auto_used=-1")
+            .execute(db.pool())
+            .await?;
+        mgr.drain_queue().await;
+        assert!(mgr.pending_queue.iter().any(|q| q.task_id == id));
+        assert!(!mgr.runs.active(id));
+        sqlx::query("UPDATE task_retry_cycles SET auto_used=0")
+            .execute(db.pool())
+            .await?;
+        mgr.batch_pause(&[id.to_owned()]).await;
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().status, 2);
+        mgr.resume_task_inner(id).await;
+        assert!(mgr.runs.active(id));
+        assert_eq!(db.retry_budget(id).await?.cycle, cycle);
+        cancel_all_active(&mgr);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn missing_file_restart_resets_progress_and_checkpoints() {
         let dir = unique_filetrack_test_dir("restart_reset");
@@ -31889,9 +33480,23 @@ mod tests {
         let mut mgr = sched_manager(&db, 1);
         occupy_slot(&mut mgr, "busy", 1, "", false);
 
+        sqlx::query(
+            "UPDATE task_retry_cycles SET auto_used=3,blocked=1,routes=7 WHERE task_id='t-restart'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let old = db.retry_budget("t-restart").await.unwrap();
+        let ticket = mgr.retries.register("t-restart", String::new());
         mgr.restart_missing_task_file("t-restart")
             .await
             .expect("restart missing file");
+        assert!(!mgr.retries.owns(&ticket));
+        mgr.resume_task_auto(ticket).await;
+        let fresh = db.retry_budget("t-restart").await.unwrap();
+        assert_ne!(fresh.cycle, old.cycle);
+        assert_eq!(fresh.revision, old.revision + 1);
+        assert_eq!((fresh.auto, fresh.routes, fresh.blocked), (0, 0, false));
 
         let task = db
             .load_task_by_id("t-restart")
@@ -31926,15 +33531,11 @@ mod tests {
     /// （status 仍是 3，可用 `restart_missing_task_file` 重新下载同一条记录）。
     #[tokio::test]
     async fn clear_task_file_deletes_disk_file_but_keeps_task_record() {
-        let dir = unique_filetrack_test_dir("clear_file");
-        std::fs::create_dir_all(&dir).expect("create test dir");
+        let (_temp, db, dir) = Db::isolated_output().await;
         let save_dir = dir.to_string_lossy().to_string();
         let file_path = dir.join("done.bin");
         std::fs::write(&file_path, b"finished payload").expect("write test file");
 
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect mem db");
         db.insert_task(
             "t-clear",
             "http://example.com/done.bin",
@@ -32087,22 +33688,16 @@ mod tests {
                 .expect("scan update")
                 .is_empty()
         );
-        assert!(
-            db.unexpectedly_missing_task_ids(&["t-clear".to_owned(), "t-unlinked".to_owned()])
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM missing_candidates")
+                .fetch_one(db.pool())
                 .await
-                .expect("recheck queued cleanup")
-                .is_empty()
+                .unwrap(),
+            0
         );
 
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel(1);
-        scan_missing_files(
-            db.clone(),
-            sink.clone(),
-            Arc::new(AtomicBool::new(false)),
-            true,
-            cleanup_tx,
-        )
-        .await;
+        scan_missing_files(db.clone(), sink.clone(), Arc::default(), true, cleanup_tx).await;
         assert!(
             cleanup_rx.try_recv().is_err(),
             "explicit cleanup must retain history"
@@ -32159,7 +33754,7 @@ mod tests {
         scan_missing_files(
             db.clone(),
             sink.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             false,
             noop_cleanup_tx(),
         )
@@ -32185,7 +33780,7 @@ mod tests {
         scan_missing_files(
             db.clone(),
             sink.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             false,
             noop_cleanup_tx(),
         )
@@ -32240,8 +33835,7 @@ mod tests {
     async fn clear_task_file_rejects_uncommitted_relocation() {
         use crate::task_edit::{EditTask, snapshot};
 
-        let dir = unique_filetrack_test_dir("clear_during_relocation");
-        std::fs::create_dir_all(&dir).expect("create source directory");
+        let (_temp, db, dir) = Db::isolated_output().await;
         let destination = dir.join("relocated");
         let source = dir.join("done.bin");
         let target = destination.join("done.bin");
@@ -32249,9 +33843,6 @@ mod tests {
         let save_dir = dir.to_string_lossy().into_owned();
         let new_save_dir = destination.to_string_lossy().into_owned();
         let id = "t-relocating";
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect mem db");
         insert_task_at_status(&db, id, &save_dir, "done.bin", 3).await;
         let sink = Arc::new(RecordingSink::new());
         let mut mgr = DownloadManager::new(
@@ -32329,38 +33920,1492 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_batch_unlink_keeps_file_protected_until_it_finishes() {
-        let dir = unique_filetrack_test_dir("batch_unlink_timeout");
-        std::fs::create_dir_all(&dir).expect("create test directory");
+        let (_root, db, dir) = Db::isolated_output().await;
         let path = dir.join("reusable.bin");
-        std::fs::write(&path, b"existing candidate").expect("create candidate");
-        let db = Db::connect("sqlite::memory:").await.expect("db");
-        let publication = Arc::new(db.try_lock_reuse_publication().expect("publication guard"));
+        std::fs::write(&path, b"existing candidate").unwrap();
+        let caller = Arc::new(());
+        let window = DeleteWindow::new(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            &caller,
+            db.try_lock_reuse_publication().unwrap(),
+        );
+        let target = DeleteTarget::capture(path.clone(), &window)
+            .await
+            .unwrap()
+            .unwrap();
         let (release, proceed) = tokio::sync::oneshot::channel();
-        let output = path.clone();
-        let error = await_batch_file_cleanup(
-            "late-unlink",
-            Some(publication),
-            tokio::time::Instant::now(),
-            async move {
-                proceed.await.expect("release simulated slow unlink");
-                tokio::fs::remove_file(output).await?;
-                Ok(())
+        let held = window.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            proceed.blocking_recv().unwrap();
+            held.check()
+        });
+        drop(caller);
+        assert!(target.remove(&db, &window, None, None, None).await.is_err());
+        drop(window);
+        assert!(db.try_lock_reuse_publication().is_none());
+        release.send(()).unwrap();
+        assert_eq!(
+            worker.await.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        let _gate = db.try_lock_reuse_publication().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"existing candidate");
+    }
+
+    pub(super) struct LocalRemovalAdmin {
+        identity: removal::Session,
+        pub(super) confirmation: Option<(uuid::Uuid, String)>,
+        confirmations: std::sync::atomic::AtomicUsize,
+        decision: removal::Decision,
+        handback: Option<(uuid::Uuid, Vec<String>)>,
+    }
+
+    impl removal::LocalAuthority for LocalRemovalAdmin {
+        fn confirmed_return(&self, action: uuid::Uuid, members: &[removal::Member]) -> bool {
+            self.handback.as_ref().is_some_and(|(key, ids)| {
+                *key == action
+                    && ids
+                        .iter()
+                        .map(String::as_str)
+                        .eq(members.iter().map(|m| m.key().1))
+            })
+        }
+        fn current(&self) -> Option<removal::Session> {
+            Some(self.identity)
+        }
+        fn confirmed(
+            &self,
+            action: uuid::Uuid,
+            member: &removal::Member,
+            decision: removal::Decision,
+        ) -> bool {
+            self.confirmations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.confirmation.as_ref().is_some_and(|(id, key)| {
+                *id == action && key == member.key().1 && decision == self.decision
+            })
+        }
+    }
+
+    impl removal::ClearAuthority for LocalRemovalAdmin {
+        fn confirmed_abandon(&self, action: uuid::Uuid, plan: &removal::ClearPlan) -> bool {
+            self.decision == removal::Decision::Keep && self.confirmed_clear(action, plan)
+        }
+        fn confirmed_clear(&self, action: uuid::Uuid, plan: &removal::ClearPlan) -> bool {
+            self.confirmation.as_ref().is_some_and(|(id, operation)| {
+                *id == action && *operation == plan.key().1.to_string()
+            })
+        }
+    }
+
+    pub(super) async fn local_removal_admin(db: &Db) -> LocalRemovalAdmin {
+        let library: String =
+            sqlx::query_scalar("SELECT library_id FROM fluxdown_writer WHERE slot=1")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        LocalRemovalAdmin {
+            identity: removal::Session {
+                host: uuid::Uuid::new_v4(),
+                library: uuid::Uuid::parse_str(&library).unwrap(),
+                principal: uuid::Uuid::new_v4(),
+                session: uuid::Uuid::new_v4(),
             },
+            confirmation: None,
+            confirmations: Default::default(),
+            decision: removal::Decision::Keep,
+            handback: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_management_binds_view_principal_and_exact_decision() {
+        use removal::Phase;
+        let (_root, db, dir) = Db::isolated_output().await;
+        let mut manager = sched_manager(&db, 1);
+        let mut admin = local_removal_admin(&db).await;
+        let dir = dir.to_str().unwrap();
+        insert_task_at_status(&db, "former", dir, "a", 3).await;
+        db.delete_with_shared_outputs(
+            &["former".into()],
+            "original",
+            ["a", "b"]
+                .into_iter()
+                .map(|name| (dir, name, Ok("null".into()))),
         )
         .await
-        .expect_err("batch returns despite the outstanding unlink");
-        assert!(error.to_string().contains("removing files"));
-        assert!(path.is_file());
+        .unwrap();
+        db.claim_shared_output("original", dir, "a").await.unwrap();
+        assert!(manager.removal_page(&admin, None, 101).await.is_err());
+        let (mut members, next) = manager.removal_page(&admin, None, 1).await.unwrap();
+        let cursor = next.unwrap();
+        let before = admin.identity;
+        admin.identity.session = uuid::Uuid::new_v4();
         assert!(
-            db.try_lock_reuse_publication().is_none(),
-            "reuse publication must not start while the unlink is outstanding"
+            manager
+                .removal_page(&admin, Some(&cursor), 1)
+                .await
+                .is_err()
         );
-        release.send(()).expect("unlink still running");
-        let _gate = tokio::time::timeout(Duration::from_secs(1), db.lock_reuse_publication())
+        admin.identity.library = uuid::Uuid::new_v4();
+        assert!(manager.removal_page(&admin, None, 1).await.is_err());
+        admin.identity = before;
+        let (other, end) = manager
+            .removal_page(&admin, Some(&cursor), 1)
             .await
-            .expect("publication resumes after the unlink");
+            .unwrap();
+        assert!(end.is_none());
+        members.extend(other);
+        let unknown = members
+            .iter()
+            .find(|m| m.state().0 == Phase::Unknown)
+            .unwrap();
+        let untouched = members
+            .iter()
+            .find(|m| m.state().0 == Phase::Pending)
+            .unwrap();
+        assert_eq!(unknown.path(), std::path::Path::new(dir).join("a"));
+        let action = uuid::Uuid::new_v4();
+        assert!(
+            manager
+                .retain_removal(&admin, action, unknown)
+                .await
+                .is_err()
+        );
+        admin.confirmation = Some((action, unknown.key().1.to_owned()));
+        assert_eq!(
+            manager
+                .retain_removal(&admin, action, unknown)
+                .await
+                .unwrap(),
+            Phase::StoppedUnknown
+        );
+        admin.confirmation = None;
+        assert_eq!(
+            manager
+                .retain_removal(&admin, action, unknown)
+                .await
+                .unwrap(),
+            Phase::StoppedUnknown
+        );
+        assert!(
+            manager
+                .retain_removal(&admin, action, untouched)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .removal_page(&admin, Some(&cursor), 1)
+                .await
+                .is_err()
+        );
+        let fresh = uuid::Uuid::new_v4();
+        admin.confirmation = Some((fresh, untouched.key().1.to_owned()));
+        assert!(
+            manager
+                .retain_removal(&admin, fresh, untouched)
+                .await
+                .is_err()
+        );
+        assert_eq!(*admin.confirmations.get_mut(), 2);
+        assert_eq!(
+            manager
+                .retained_result(&admin, fresh, untouched)
+                .await
+                .unwrap(),
+            None
+        );
+        admin.identity.session = uuid::Uuid::new_v4();
+        let (updated, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        let pending = updated.iter().find(|m| m.key() == untouched.key()).unwrap();
+        assert_eq!(
+            manager
+                .retain_removal(&admin, fresh, pending)
+                .await
+                .unwrap(),
+            Phase::Retained
+        );
+        let kept = updated.iter().find(|m| m.key() == unknown.key()).unwrap();
+        assert_eq!(
+            manager.retained_result(&admin, action, kept).await.unwrap(),
+            Some(Phase::StoppedUnknown)
+        );
+        admin.identity.principal = uuid::Uuid::new_v4();
+        assert!(manager.retained_result(&admin, action, kept).await.is_err());
+        assert!(
+            cleanup_permit::Residuals::load(&db)
+                .await
+                .unwrap()
+                .conflicts(kept.path(), None)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_management_checksum_retry_requires_bound_handle() {
+        for legacy in [false, true] {
+            let (_root, db, dir) = Db::isolated_output().await;
+            let save = dir.to_str().unwrap();
+            let path = download_temp_path(save, "clip");
+            std::fs::write(&path, b"one").unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let claim = Arc::new(Mutex::new(ChecksumPartial::Retained {
+                path: path.clone(),
+                file: Arc::new(std::fs::File::open(&path).unwrap()),
+                hls_http_fallback: false,
+            }));
+            let deadline = || tokio::time::Instant::now() + Duration::from_secs(10);
+            let caller = Arc::new(());
+            let window = DeleteWindow::new(
+                deadline(),
+                &caller,
+                db.try_lock_reuse_publication().unwrap(),
+            );
+            let target = DeleteTarget::capture_bound(path.clone(), &window, Some(&claim))
+                .await
+                .unwrap()
+                .unwrap();
+            insert_task_at_status(&db, "departing", save, "clip", 2).await;
+            if legacy {
+                std::fs::rename(&path, dir.join("old")).unwrap();
+                std::fs::write(&path, b"two").unwrap();
+                assert!(
+                    DeleteTarget::capture_bound(path.clone(), &window, Some(&claim))
+                        .await
+                        .is_err()
+                );
+                let replacement = DeleteTarget::capture(path.clone(), &window)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                db.delete_with_shared_outputs(
+                    &["departing".into()],
+                    "batch",
+                    [(
+                        save,
+                        name,
+                        serde_json::to_string(&(replacement, true, true)),
+                    )]
+                    .into_iter(),
+                )
+                .await
+                .unwrap();
+            } else {
+                let deferred = HashMap::from([(
+                    (save.to_owned(), name.to_owned()),
+                    Some(DeferredDeleteFile {
+                        target,
+                        partial: true,
+                        checksum_claim: Some(claim),
+                    }),
+                )]);
+                db.delete_with_shared_outputs(
+                    &["departing".into()],
+                    "batch",
+                    shared_evidence(&deferred),
+                )
+                .await
+                .unwrap();
+            }
+            drop(window);
+            let mut manager = sched_manager(&db, 1);
+            let mut admin = local_removal_admin(&db).await;
+            let (members, _) = manager.removal_page(&admin, None, 1).await.unwrap();
+            let action = uuid::Uuid::new_v4();
+            admin.confirmation = Some((action, members[0].key().1.to_owned()));
+            admin.decision = removal::Decision::Retry;
+            let result = manager
+                .retry_removal(Arc::new(admin), action, &members[0], deadline())
+                .await;
+            if legacy {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), b"two");
+            } else {
+                assert_eq!(result.unwrap(), removal::Phase::Removed);
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_management_retries_only_original_pending_member_once() {
+        let (_root, db, dir) = Db::isolated_output().await;
+        exercise_removal_retry(db, dir).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated registered PG_TEST_URL and PG_TEST_SYSTEM"]
+    async fn removal_management_postgres() {
+        let (_root, db, dir) = Db::isolated_pg_output().await.unwrap();
+        // Retry hands every member back; the restart case intentionally leaves
+        // one independent, retain-only companion on the management page.
+        exercise_removal_retry(db.clone(), dir.clone()).await;
+        exercise_missing_edge(db, dir).await;
+    }
+
+    async fn exercise_unknown_absence(db: &Db, output: &Path) {
+        let dir = output.to_str().unwrap();
+        let main = output.join("unknown");
+        std::fs::write(&main, b"original").unwrap();
+        insert_task_at_status(db, "unknown", dir, "unknown", 3).await;
+        let mut manager = sched_manager(db, 1);
+        let busy = crate::temp_file_guard::TempFileGuard::acquire(&main, "busy")
+            .await
+            .unwrap();
+        assert!(manager.delete_task("unknown", true).await.is_err());
+        drop(busy);
+        let mut admin = local_removal_admin(db).await;
+        let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        let pending = members.iter().find(|m| m.path() == main).unwrap();
+        db.advance_removal(pending.key().0, "unknown", 0, false)
+            .await
+            .unwrap();
+        std::fs::remove_file(&main).unwrap();
+        let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        let unknown = members.iter().find(|m| m.path() == main).unwrap();
+        assert_eq!(unknown.state().0, removal::Phase::Unknown);
+        let action = uuid::Uuid::new_v4();
+        admin.confirmation = Some((action, unknown.key().1.to_owned()));
+        admin.decision = removal::Decision::VerifyAbsence;
+        assert_eq!(
+            manager
+                .verify_removal_absence(&admin, action, unknown)
+                .await
+                .unwrap(),
+            removal::Phase::Absent
+        );
+        std::fs::write(&main, b"replacement").unwrap();
+        assert_eq!(
+            manager
+                .verify_removal_absence(&admin, action, unknown)
+                .await
+                .unwrap(),
+            removal::Phase::Absent
+        );
+        let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        let absent = members.iter().find(|m| m.path() == main).unwrap();
+        assert_eq!(absent.state().0, removal::Phase::Absent);
+        let retire = uuid::Uuid::new_v4();
+        admin.confirmation = Some((retire, absent.key().1.to_owned()));
+        admin.decision = removal::Decision::RetireTask;
+        manager
+            .retire_removal(&admin, retire, absent)
+            .await
+            .unwrap();
+        assert!(db.load_task_by_id("unknown").await.unwrap().is_none());
+        assert_eq!(std::fs::read(main).unwrap(), b"replacement");
+    }
+
+    async fn exercise_removed_main_handback(db: &Db, output: &Path) {
+        let dir = output.to_str().unwrap();
+        let main = output.join("a-main");
+        let side = output.join("z-side");
+        std::fs::write(&main, b"main").unwrap();
+        std::fs::write(&side, b"side").unwrap();
+        insert_task_at_status(db, "missing-main", dir, "a-main", 3).await;
+        db.add_task_artifact("missing-main", "z-side")
+            .await
+            .unwrap();
+        let mut manager = sched_manager(db, 1);
+        let busy = crate::temp_file_guard::TempFileGuard::acquire(&side, "busy")
+            .await
+            .unwrap();
+        assert!(manager.delete_task("missing-main", true).await.is_err());
+        drop(busy);
+        assert!(!main.try_exists().unwrap());
+        let mut admin = local_removal_admin(db).await;
+        let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        let pending = members.iter().find(|m| m.path() == side).unwrap();
+        let action = uuid::Uuid::new_v4();
+        let (op, id) = pending.key();
+        admin.confirmation = Some((action, id.to_owned()));
+        admin.decision = removal::Decision::KeepTask;
+        manager
+            .keep_removal_task(&admin, action, pending)
+            .await
+            .unwrap();
+        admin.identity.session = uuid::Uuid::new_v4();
+        admin.confirmation = None;
+        assert_eq!(
+            manager
+                .kept_task_result(&admin, action, op, id)
+                .await
+                .unwrap(),
+            Some(removal::Phase::Retained)
+        );
+        assert!(
+            manager
+                .retirement_result(&admin, action, op, id)
+                .await
+                .is_err()
+        );
+        let task = db.load_task_by_id("missing-main").await.unwrap().unwrap();
+        assert!(task.file_missing);
+        assert_eq!(task.status, 3);
+        assert_eq!(std::fs::read(&side).unwrap(), b"side");
+        assert!(!db.removal_pending("missing-main").await.unwrap());
+    }
+
+    async fn exercise_return_retained(db: &Db, output: &Path) {
+        let dir = output.to_str().unwrap();
+        let mut manager = sched_manager(db, 1);
+        let mut admin = local_removal_admin(db).await;
+        let mut deferred = HashMap::new();
+        let names = ["one.bin", "two.bin"];
+        {
+            let caller = Arc::new(());
+            let window = DeleteWindow::new(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                &caller,
+                db.try_lock_reuse_publication().unwrap(),
+            );
+            for name in names {
+                let path = output.join(name);
+                std::fs::write(&path, name).unwrap();
+                let target = DeleteTarget::capture(path, &window).await.unwrap().unwrap();
+                deferred.insert(
+                    (dir.to_owned(), name.to_owned()),
+                    Some(DeferredDeleteFile {
+                        target,
+                        partial: false,
+                        checksum_claim: None,
+                    }),
+                );
+            }
+        }
+        insert_task_at_status(db, "return", dir, names[0], 3).await;
+        db.add_task_artifact("return", names[1]).await.unwrap();
+        db.delete_with_shared_outputs(&["return".into()], "return-op", shared_evidence(&deferred))
+            .await
+            .unwrap();
+        for name in names {
+            db.settle_shared_output("return-op", dir, name, SharedOutcome::Retained)
+                .await
+                .unwrap();
+        }
+        let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        let action = uuid::Uuid::new_v4();
+        admin.handback = Some((
+            action,
+            members.iter().map(|m| m.key().1.to_owned()).collect(),
+        ));
+        assert!(
+            manager
+                .return_retained(&admin, action, &members[..1])
+                .await
+                .is_err()
+        );
+        let busy = crate::temp_file_guard::TempFileGuard::acquire(members[1].path(), "busy")
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .return_retained(&admin, action, &members)
+                .await
+                .is_err()
+        );
+        drop(busy);
+        let references = content_reuse::protection::References::load(db)
+            .await
+            .unwrap();
+        for member in &members {
+            assert!(references.check(member.path(), &[]).await.unwrap());
+        }
+        assert_eq!(
+            manager
+                .return_retained(&admin, action, &members)
+                .await
+                .unwrap(),
+            removal::Phase::Returned
+        );
+        let references = content_reuse::protection::References::load(db)
+            .await
+            .unwrap();
+        for name in names {
+            let path = output.join(name);
+            assert_eq!(std::fs::read(&path).unwrap(), name.as_bytes());
+            assert!(!references.check(&path, &[]).await.unwrap());
+        }
+        std::fs::write(members[0].path(), b"new").unwrap();
+        assert_eq!(
+            manager
+                .return_retained(&admin, action, &members)
+                .await
+                .unwrap(),
+            removal::Phase::Returned
+        );
+        assert_eq!(std::fs::read(members[0].path()).unwrap(), b"new");
+        admin.identity.session = uuid::Uuid::new_v4();
+        let returned = manager
+            .returned_members(&admin, action, "return-op")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            returned
+                .iter()
+                .map(String::as_str)
+                .eq(members.iter().map(|m| m.key().1))
+        );
+        assert!(
+            manager
+                .returned_members(&admin, action, "different")
+                .await
+                .is_err()
+        );
+        admin.identity.principal = uuid::Uuid::new_v4();
+        assert!(
+            manager
+                .returned_members(&admin, action, "return-op")
+                .await
+                .is_err()
+        );
+    }
+
+    async fn exercise_history_retention(db: &Db, output: &Path) {
+        let mut manager = sched_manager(db, 1);
+        let mut admin = local_removal_admin(db).await;
+        let dir = output.to_str().unwrap();
+        insert_task_at_status(db, "history-tracks", dir, "clip.ts", 4).await;
+        let video = download_temp_path(dir, "clip.ts");
+        let audio = download_temp_path(dir, "clip.audio.m4a");
+        db.record_audio_partial(
+            "history-tracks",
+            audio.file_name().unwrap().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        db.set_config("hls_resume_history-tracks", "1:5:10")
+            .await
+            .unwrap();
+        db.set_config("hls_audio_resume_history-tracks", "1:3:20")
+            .await
+            .unwrap();
+        db.set_config("hls_audio_filter_history-tracks", "filter")
+            .await
+            .unwrap();
+        std::fs::write(&video, b"video-tail").unwrap();
+        std::fs::write(&audio, b"au").unwrap();
+        let (_, status, revision) = db
+            .task_results()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.0 == "history-tracks")
+            .unwrap();
+        assert!(
+            manager
+                .remove_task_result("history-tracks", status, revision)
+                .await
+                .is_err()
+        );
+        let original = db.history_tracks("history-tracks").await.unwrap();
+        assert_eq!(original.len(), 3);
+        std::fs::write(&audio, b"audio").unwrap();
+        manager
+            .remove_task_result("history-tracks", status, revision)
+            .await
+            .unwrap();
+        assert!(
+            db.load_task_by_id("history-tracks")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.history_tracks("history-tracks")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(
+            members
+                .iter()
+                .all(|m| m.state().0 == removal::Phase::Retained)
+        );
+        let retained: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key,value FROM history_retained_checkpoints WHERE operation_id=$1 ORDER BY key",
+        )
+        .bind(members[0].key().0)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(retained, original);
+        let operation = members[0].key().0;
+        let (key, value) = &original[0];
+        sqlx::query("UPDATE history_retained_checkpoints SET value='changed' WHERE operation_id=$1 AND key=$2")
+            .bind(operation).bind(key).execute(db.pool()).await.unwrap();
+        let rejected = uuid::Uuid::new_v4();
+        admin.handback = Some((
+            rejected,
+            members.iter().map(|m| m.key().1.to_owned()).collect(),
+        ));
+        assert!(
+            manager
+                .return_retained(&admin, rejected, &members)
+                .await
+                .is_err()
+        );
+        sqlx::query(
+            "UPDATE history_retained_checkpoints SET value=$3 WHERE operation_id=$1 AND key=$2",
+        )
+        .bind(operation)
+        .bind(key)
+        .bind(value)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let action = uuid::Uuid::new_v4();
+        admin.handback = Some((
+            action,
+            members.iter().map(|m| m.key().1.to_owned()).collect(),
+        ));
+        manager
+            .return_retained(&admin, action, &members)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(video).unwrap(), b"video-tail");
+        assert_eq!(std::fs::read(audio).unwrap(), b"audio");
+    }
+
+    async fn exercise_removal_retry(db: Db, dir: PathBuf) {
+        exercise_history_retention(&db, &dir).await;
+        exercise_removed_main_handback(&db, &dir).await;
+        exercise_unknown_absence(&db, &dir).await;
+        exercise_return_retained(&db, &dir).await;
+        let mut manager = sched_manager(&db, 1);
+        let deadline = || tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut admin = local_removal_admin(&db).await;
+        let path = dir.join("original");
+        std::fs::write(&path, b"one").unwrap();
+        let target = {
+            let caller = Arc::new(());
+            let window = DeleteWindow::new(
+                deadline(),
+                &caller,
+                db.try_lock_reuse_publication().unwrap(),
+            );
+            DeleteTarget::capture(path.clone(), &window)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let dir = dir.to_str().unwrap();
+        insert_task_at_status(&db, "gone", dir, "original", 3).await;
+        let deferred = HashMap::from([(
+            (dir.to_owned(), "original".to_owned()),
+            Some(DeferredDeleteFile {
+                target,
+                partial: false,
+                checksum_claim: None,
+            }),
+        )]);
+        db.delete_with_shared_outputs(&["gone".into()], "parent", shared_evidence(&deferred))
+            .await
+            .unwrap();
+        let (members, _) = manager.removal_page(&admin, None, 1).await.unwrap();
+        let member = &members[0];
+        let action = uuid::Uuid::new_v4();
+        admin.confirmation = Some((action, member.key().1.to_owned()));
+        let mut admin = Arc::new(admin);
+        assert!(
+            manager
+                .retry_removal(admin.clone(), action, member, deadline())
+                .await
+                .is_err()
+        );
+        Arc::get_mut(&mut admin).unwrap().decision = removal::Decision::Retry;
+        assert!(
+            manager
+                .retry_removal(admin.clone(), action, member, tokio::time::Instant::now())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert_eq!(
+            manager
+                .retry_removal(admin.clone(), action, member, deadline())
+                .await
+                .unwrap(),
+            removal::Phase::Removed
+        );
         assert!(!path.exists());
-        std::fs::remove_dir_all(dir).expect("clean test directory");
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(
+            manager
+                .retry_removal(admin.clone(), action, member, deadline())
+                .await
+                .unwrap(),
+            removal::Phase::Removed
+        );
+        assert!(
+            manager
+                .retry_removal(admin.clone(), uuid::Uuid::new_v4(), member, deadline())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+        assert!(
+            manager
+                .removal_page(admin.as_ref(), None, 1)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_cleanup_survives_writer_kill() {
+        use std::io::Write;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        const CHILD: &str = "FLUXDOWN_SHARED_CLEANUP_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let operation = std::env::var("FLUXDOWN_SHARED_CLEANUP_OPERATION").unwrap();
+            let operation = uuid::Uuid::parse_str(&operation).unwrap().to_string();
+            assert_eq!(
+                std::fs::read(root.join("probe")).unwrap(),
+                operation.as_bytes()
+            );
+            let db = Db::with_test_products(&root).await.unwrap();
+            let output = root.join("out");
+            let dir = output.to_str().unwrap();
+            let caller = Arc::new(());
+            let window = DeleteWindow::new(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                &caller,
+                db.try_lock_reuse_publication().unwrap(),
+            );
+            let mut files = HashMap::new();
+            for name in ["original.bin", "unlinked.bin"] {
+                let path = output.join(name);
+                std::fs::write(&path, b"before").unwrap();
+                let target = DeleteTarget::capture(path, &window).await.unwrap().unwrap();
+                files.insert(
+                    (dir.to_owned(), name.to_owned()),
+                    Some(DeferredDeleteFile {
+                        target,
+                        partial: false,
+                        checksum_claim: None,
+                    }),
+                );
+            }
+            insert_task_at_status(&db, &operation, dir, "original.bin", 3).await;
+            db.add_task_artifact(&operation, "unlinked.bin")
+                .await
+                .unwrap();
+            db.delete_with_shared_outputs(
+                std::slice::from_ref(&operation),
+                &operation,
+                shared_evidence(&files),
+            )
+            .await
+            .unwrap();
+            let residuals = cleanup_permit::Residuals::load(&db).await.unwrap();
+            let name = "unlinked.bin";
+            db.claim_shared_output(&operation, dir, name).await.unwrap();
+            let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+            let file = files
+                .remove(&(dir.to_owned(), name.to_owned()))
+                .unwrap()
+                .unwrap();
+            file.target
+                .remove_shared(&db, &window, Arc::new(permit), &residuals, &operation)
+                .await
+                .unwrap();
+            // Stop after directory sync, before any outcome is recorded.
+            println!("\ncommitted:{operation}");
+            std::io::stdout().flush().unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let output = root.join("out");
+        let path = output.join("original.bin");
+        std::fs::write(root.join("probe"), &operation).unwrap();
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        crate::proc::no_console_window(&mut cmd);
+        let mut child = cmd
+            .args([
+                "--exact",
+                "download_manager::tests::shared_cleanup_survives_writer_kill",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("FLUXDOWN_SHARED_CLEANUP_OPERATION", &operation)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let marker = format!("committed:{operation}");
+        let committed = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line == marker {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        child.kill().await.unwrap();
+        assert!(matches!(committed, Ok(true)));
+        let old = output.join("old.bin");
+        let unlinked = output.join("unlinked.bin");
+        assert!(!unlinked.try_exists().unwrap());
+        std::fs::write(&unlinked, b"new occupant").unwrap();
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, b"after").unwrap();
+        use fluxdown_storage_guard::{Registry, Role, identity, open_regular};
+        let data = root.join("data");
+        let control = root.join("control");
+        let expected = identity(&open_regular(&control.join("scopes.json")).unwrap()).unwrap();
+        for _ in 0..2 {
+            let registry = Registry::open(&control, expected).unwrap();
+            let lease = registry.acquire(&data, Role::Engine).unwrap();
+            let (db, _owner) = Db::open_registered(&data, None, lease).await.unwrap();
+            assert!(
+                db.claim_shared_output(&operation, output.to_str().unwrap(), "unlinked.bin")
+                    .await
+                    .is_err()
+            );
+            let state: (String,i64) = sqlx::query_as("SELECT phase,revision FROM shared_cleanup_members WHERE operation_id=$1 AND name='unlinked.bin'")
+                .bind(&operation).fetch_one(db.pool()).await.unwrap();
+            assert_eq!(state, ("in_flight".to_owned(), 1));
+            assert_eq!(std::fs::read(&unlinked).unwrap(), b"new occupant");
+            assert!(db.load_task_by_id(&operation).await.unwrap().is_none());
+            let references = content_reuse::protection::References::load(&db)
+                .await
+                .unwrap();
+            for protected in [&path, &old, &unlinked] {
+                assert!(references.check(protected, &[]).await.unwrap());
+            }
+            let caller = Arc::new(());
+            let window = DeleteWindow::new(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                &caller,
+                db.try_lock_reuse_publication().unwrap(),
+            );
+            let replacement = DeleteTarget::capture(path.clone(), &window)
+                .await
+                .unwrap()
+                .unwrap();
+            let evidence = cleanup_permit::Residuals::load(&db).await.unwrap();
+            assert!(
+                evidence
+                    .conflicts(&path, Some((&operation, &replacement)))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                replacement
+                    .remove(&db, &window, None, None, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"after");
+            assert_eq!(std::fs::read(&old).unwrap(), b"before");
+            db.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_deletion_rejects_expiry_replacement_links_and_active_writers() {
+        let (_root, db, dir) = Db::isolated_output().await;
+        let mgr = sched_manager(&db, 1);
+        let permits = Arc::new(Semaphore::new(1));
+        for fault in [
+            "expiry",
+            "replacement",
+            "link",
+            "writer",
+            "survivor",
+            "none",
+        ] {
+            let path = dir.join(fault);
+            std::fs::write(&path, b"original").unwrap();
+            let caller = Arc::new(());
+            let mut window = DeleteWindow::new(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                &caller,
+                db.try_lock_reuse_publication().unwrap(),
+            );
+            let target = DeleteTarget::capture(path.clone(), &window)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = (dir.to_string_lossy().into_owned(), fault.to_owned());
+            let mut writer = None;
+            match fault {
+                "expiry" => window.deadline = tokio::time::Instant::now(),
+                "replacement" => {
+                    std::fs::rename(&path, dir.join("old")).unwrap();
+                    std::fs::write(&path, b"new file").unwrap();
+                }
+                "link" => std::fs::hard_link(&path, dir.join("other-link")).unwrap(),
+                "writer" => {
+                    writer = Some(
+                        crate::temp_file_guard::TempFileGuard::acquire(&path, "another-task")
+                            .await
+                            .unwrap(),
+                    )
+                }
+                "survivor" => insert_task_at_status(&db, "kept", &key.0, fault, 3).await,
+                _ => {}
+            }
+            let deferred = HashMap::from([(
+                key,
+                Some(DeferredDeleteFile {
+                    target,
+                    partial: false,
+                    checksum_claim: None,
+                }),
+            )]);
+            insert_task_at_status(&db, "departing", &dir.to_string_lossy(), fault, 3).await;
+            db.delete_with_shared_outputs(&["departing".into()], fault, shared_evidence(&deferred))
+                .await
+                .unwrap();
+            let phase = || async {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT phase FROM shared_cleanup_members WHERE operation_id=$1",
+                )
+                .bind(fault)
+                .fetch_one(db.pool())
+                .await
+                .unwrap()
+            };
+            assert_eq!(phase().await, "pending");
+            assert!(db.load_task_by_id("departing").await.unwrap().is_none());
+            let protected = content_reuse::protection::References::load(&db)
+                .await
+                .unwrap();
+            assert!(protected.check(&path, &["departing".into()]).await.unwrap());
+            if fault == "replacement" {
+                assert!(protected.check(&dir.join("old"), &[]).await.unwrap());
+            }
+            let failed = mgr
+                .unlink_shared_batch_outputs(fault, deferred, &window, &permits)
+                .await;
+            assert_eq!(
+                phase().await,
+                match fault {
+                    "none" => "removed",
+                    "survivor" => "transferred",
+                    "expiry" => "pending",
+                    _ => "in_flight",
+                }
+            );
+            assert_eq!(
+                failed,
+                usize::from(!matches!(fault, "survivor" | "none")),
+                "{fault}"
+            );
+            if fault == "none" {
+                assert!(!path.exists());
+            } else {
+                let expected = if fault == "replacement" {
+                    b"new file"
+                } else {
+                    b"original"
+                };
+                assert_eq!(std::fs::read(path).unwrap(), expected, "{fault}");
+            }
+            drop(writer);
+        }
+    }
+
+    #[tokio::test]
+    async fn group_directory_retirement_never_rebinds_or_outlives_deletion() {
+        let (_root, db, base) = Db::isolated_output().await;
+        let manager = sched_manager(&db, 1);
+        for fault in [
+            "replace",
+            "metadata",
+            "expiry",
+            "survivor",
+            "legacy",
+            "outside",
+            "nested-base",
+            "clean",
+        ] {
+            let dir = base.join(fault);
+            let leaf = dir.join("nested");
+            std::fs::create_dir_all(&leaf).unwrap();
+            let boundary = if fault == "legacy" {
+                ""
+            } else {
+                base.to_str().unwrap()
+            };
+            let root = if fault == "outside" {
+                base.join("elsewhere")
+            } else {
+                dir.clone()
+            };
+            db.insert_group(fault, fault, "", root.to_str().unwrap(), boundary)
+                .await
+                .unwrap();
+            if fault == "nested-base" {
+                let path = leaf.to_str().unwrap();
+                db.insert_group("another", "other", "", path, path)
+                    .await
+                    .unwrap();
+            }
+            insert_task_at_status(&db, fault, leaf.to_str().unwrap(), "absent", 2).await;
+            db.set_task_group(fault, fault).await.unwrap();
+            let caller = Arc::new(());
+            let mut window = DeleteWindow::new(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                &caller,
+                db.try_lock_reuse_publication().unwrap(),
+            );
+            let plan = manager
+                .group_dir_targets(&[fault.to_owned()], &window)
+                .await;
+            db.delete_task(fault).await.unwrap();
+            match fault {
+                "replace" => {
+                    std::fs::rename(&leaf, base.join("original")).unwrap();
+                    std::fs::create_dir(&leaf).unwrap();
+                }
+                "metadata" => std::fs::write(leaf.join(".DS_Store"), b"user").unwrap(),
+                "expiry" => window.deadline = tokio::time::Instant::now(),
+                "survivor" => {
+                    insert_task_at_status(&db, "kept", leaf.to_str().unwrap(), "other", 2).await
+                }
+                _ => {}
+            }
+            manager
+                .prune_group_dirs(plan, &[fault.to_owned()], &window)
+                .await;
+            assert!(base.is_dir());
+            assert_eq!(dir.is_dir(), fault != "clean", "{fault}");
+            assert_eq!(
+                leaf.is_dir(),
+                !matches!(fault, "clean" | "legacy"),
+                "{fault}"
+            );
+            if fault == "metadata" {
+                assert_eq!(std::fs::read(leaf.join(".DS_Store")).unwrap(), b"user");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn group_directory_single_delete_requires_registered_namespace() {
+        let (_root, registered, base) = Db::isolated_output().await;
+        let unmanaged = Db::connect("sqlite::memory:").await.unwrap();
+        for (db, name) in [(&registered, "registered"), (&unmanaged, "unmanaged")] {
+            let mut manager = sched_manager(db, 1);
+            let dir = base.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            db.insert_group(
+                name,
+                name,
+                "",
+                dir.to_str().unwrap(),
+                base.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            insert_task_at_status(db, name, dir.to_str().unwrap(), "absent", 2).await;
+            db.set_task_group(name, name).await.unwrap();
+            manager.delete_task(name, true).await.unwrap();
+            assert_eq!(dir.is_dir(), name == "unmanaged");
+            assert!(base.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_removal_keep_preserves_stopped_http_watermark() {
+        let (_temp, db, output) = Db::isolated_output().await;
+        let dir = output.to_str().unwrap();
+        insert_task_at_status(&db, "resume", dir, "file.bin", 2).await;
+        db.record_http_partial("resume", "file.bin.fdownloading")
+            .await
+            .unwrap();
+        db.commit_http_single_progress("resume", 4).await.unwrap();
+        let partial = download_temp_path(dir, "file.bin");
+        std::fs::write(&partial, b"part").unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let busy = crate::temp_file_guard::TempFileGuard::acquire(&partial, "busy")
+            .await
+            .unwrap();
+        assert!(manager.delete_task("resume", true).await.is_err());
+        drop(busy);
+        let mut admin = local_removal_admin(&db).await;
+        let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+        let pending = members.iter().find(|m| m.path() == partial).unwrap();
+        let action = uuid::Uuid::new_v4();
+        admin.confirmation = Some((action, pending.key().1.to_owned()));
+        admin.decision = removal::Decision::KeepTask;
+        assert_eq!(
+            manager
+                .keep_removal_task(&admin, action, pending)
+                .await
+                .unwrap(),
+            removal::Phase::Retained
+        );
+        let task = db.load_task_by_id("resume").await.unwrap().unwrap();
+        assert_eq!((task.status, task.downloaded_bytes), (2, 4));
+        assert!(db.has_resume_checkpoint("resume").await.unwrap());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"part");
+        assert!(!db.removal_pending("resume").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn interrupted_removal_keep_revokes_retry_and_only_returns_original_bindings() {
+        for changed in [false, true] {
+            let (_temp, db, output) = Db::isolated_output().await;
+            let dir = output.to_str().unwrap();
+            let main = output.join("z-main");
+            let side = output.join("a-side");
+            std::fs::write(&main, b"main").unwrap();
+            std::fs::write(&side, b"side").unwrap();
+            insert_task_at_status(&db, "keep", dir, "z-main", 3).await;
+            db.add_task_artifact("keep", "a-side").await.unwrap();
+            let mut manager = sched_manager(&db, 1);
+            let busy = crate::temp_file_guard::TempFileGuard::acquire(&main, "busy")
+                .await
+                .unwrap();
+            assert!(manager.delete_task("keep", true).await.is_err());
+            drop(busy);
+            assert!(!side.exists());
+            std::fs::write(&side, b"other").unwrap();
+            let mut admin = local_removal_admin(&db).await;
+            let (members, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+            let pending = members.iter().find(|m| m.path() == main).unwrap();
+            if changed {
+                std::fs::rename(&main, output.join("old")).unwrap();
+                std::fs::write(&main, b"replacement").unwrap();
+            }
+            let action = uuid::Uuid::new_v4();
+            admin.confirmation = Some((action, pending.key().1.to_owned()));
+            admin.decision = removal::Decision::KeepTask;
+            let expected = if changed {
+                removal::Phase::StoppedUnknown
+            } else {
+                removal::Phase::Retained
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    manager
+                        .keep_removal_task(&admin, action, pending)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(db.removal_pending("keep").await.unwrap(), changed);
+            if changed {
+                let (current, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+                assert!(
+                    current
+                        .iter()
+                        .all(|m| m.keep_reason() == Some("binding-changed"))
+                );
+            } else {
+                assert!(db.load_task_artifacts("keep").await.unwrap().is_empty());
+                assert_eq!(db.load_task_by_id("keep").await.unwrap().unwrap().status, 3);
+            }
+            let retry = uuid::Uuid::new_v4();
+            admin.confirmation = Some((retry, pending.key().1.to_owned()));
+            admin.decision = removal::Decision::RetryTaskMember;
+            assert!(
+                manager
+                    .retry_removal(
+                        Arc::new(admin),
+                        retry,
+                        pending,
+                        tokio::time::Instant::now() + Duration::from_secs(10)
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&side).unwrap(), b"other");
+            assert_eq!(
+                std::fs::read(&main).unwrap(),
+                if changed {
+                    &b"replacement"[..]
+                } else {
+                    b"main"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_removal_keeps_original_plan_across_reopen() {
+        use fluxdown_storage_guard::{Registry, Role, identity, open_regular};
+        let (_temp, db, output) = Db::isolated_output().await;
+        let dir = output.to_str().unwrap();
+        let main = output.join("z-main");
+        let side = output.join("a-side");
+        std::fs::write(&main, b"main").unwrap();
+        std::fs::write(&side, b"side").unwrap();
+        insert_task_at_status(&db, "partial-delete", dir, "z-main", 3).await;
+        db.add_task_artifact("partial-delete", "a-side")
+            .await
+            .unwrap();
+        {
+            let _busy = crate::temp_file_guard::TempFileGuard::acquire(&main, "busy")
+                .await
+                .unwrap();
+            let mut manager = sched_manager(&db, 1);
+            assert!(manager.delete_task("partial-delete", true).await.is_err());
+            assert!(!side.try_exists().unwrap());
+            assert_eq!(std::fs::read(&main).unwrap(), b"main");
+        }
+        db.close().await;
+        drop(db);
+        std::fs::write(&side, b"replacement").unwrap();
+        let base = output.parent().unwrap();
+        let control = base.join("control");
+        let expected = identity(&open_regular(&control.join("scopes.json")).unwrap()).unwrap();
+        let data = base.join("data");
+        for attempt in 0..2 {
+            let registry = Registry::open(&control, expected).unwrap();
+            let lease = registry.acquire(&data, Role::Engine).unwrap();
+            let (db, _owner) = Db::open_registered(&data, None, lease).await.unwrap();
+            let phases: Vec<String> = sqlx::query_scalar(
+                "SELECT phase FROM removal_steps WHERE task_id='partial-delete' ORDER BY ordinal",
+            )
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(phases, ["removed", "pending"]);
+            assert!(db.load_file_tracking_rows().await.unwrap().is_empty());
+            assert!(
+                !db.update_task_file_missing("partial-delete", true)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                db.update_tasks_file_missing(&[("partial-delete".into(), true)])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                db.clear_layout("partial-delete", false)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(db.delete_task("partial-delete").await.is_err());
+            let mut manager = sched_manager(&db, 1);
+            let admin = local_removal_admin(&db).await;
+            let (members, end) = manager.removal_page(&admin, None, 10).await.unwrap();
+            assert!(end.is_none());
+            assert_eq!(members.len(), 2);
+            assert!(members.iter().all(|m| m.task() == Some("partial-delete")));
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m.path() == main && m.state().0 == removal::Phase::Pending)
+            );
+            let snapshot = crate::task_edit::snapshot(&db, "partial-delete")
+                .await
+                .unwrap();
+            let edit = crate::task_edit::EditTask {
+                task_id: "partial-delete".into(),
+                expected_revision: snapshot.revision,
+                save_dir: Some(output.join("new").to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(manager.begin_task_edit(edit).await, Err(message) if message == "edit-busy")
+            );
+            assert!(manager.clear_task_file("partial-delete").await.is_err());
+            assert!(manager.rename_task("partial-delete", "new").await.is_err());
+            assert!(
+                manager
+                    .try_restart_missing_task_file("partial-delete")
+                    .await
+                    .is_err()
+            );
+            assert!(manager.delete_task("partial-delete", true).await.is_err());
+            let ids = ["partial-delete".to_owned()];
+            assert!(manager.prepare_batch_resume(&ids).await.unwrap().is_empty());
+            assert_eq!(
+                manager.delete_tasks_batch(&ids, true).await.unwrap().failed,
+                1
+            );
+            assert!(
+                db.load_task_by_id("partial-delete")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let index = content_reuse::protection::References::load(&db)
+                .await
+                .unwrap();
+            assert!(index.check(&side, &[]).await.unwrap());
+            assert!(index.check(&main, &[]).await.unwrap());
+            assert_eq!(std::fs::read(&side).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(&main).unwrap(), b"main");
+            if attempt == 1 {
+                let pending = members.iter().find(|m| m.path() == main).unwrap();
+                let mut admin = admin;
+                let action = uuid::Uuid::new_v4();
+                admin.confirmation = Some((action, pending.key().1.to_owned()));
+                admin.decision = removal::Decision::RetryTaskMember;
+                let admin = Arc::new(admin);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                assert_eq!(
+                    manager
+                        .retry_removal(admin.clone(), action, pending, deadline)
+                        .await
+                        .unwrap(),
+                    removal::Phase::Removed
+                );
+                assert!(!main.exists());
+                assert_eq!(std::fs::read(&side).unwrap(), b"replacement");
+                assert!(db.removal_pending("partial-delete").await.unwrap());
+                assert!(
+                    db.load_task_by_id("partial-delete")
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                std::fs::write(&main, b"new main").unwrap();
+                assert_eq!(
+                    manager
+                        .retry_removal(admin, action, pending, deadline)
+                        .await
+                        .unwrap(),
+                    removal::Phase::Removed
+                );
+                let mut admin = local_removal_admin(&db).await;
+                let (current, _) = manager.removal_page(&admin, None, 10).await.unwrap();
+                let completed = &current[0];
+                let retire = uuid::Uuid::new_v4();
+                admin.confirmation = Some((retire, completed.key().1.to_owned()));
+                assert!(
+                    manager
+                        .retire_removal(&admin, retire, completed)
+                        .await
+                        .is_err()
+                );
+                assert!(db.removal_pending("partial-delete").await.unwrap());
+                admin.decision = removal::Decision::RetireTask;
+                manager
+                    .retire_removal(&admin, retire, completed)
+                    .await
+                    .unwrap();
+                assert!(
+                    db.load_task_by_id("partial-delete")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                insert_task_at_status(&db, "partial-delete", dir, "new", 3).await;
+                manager
+                    .retire_removal(&admin, retire, completed)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    db.load_task_by_id("partial-delete")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .file_name,
+                    "new"
+                );
+                assert_eq!(std::fs::read(&main).unwrap(), b"new main");
+                assert_eq!(std::fs::read(&side).unwrap(), b"replacement");
+            }
+            drop(manager);
+            db.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unmanaged_deletion_cannot_acquire_an_existing_product() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let path = dir.path().join("product");
+        std::fs::write(&path, b"untouched").unwrap();
+        insert_task_at_status(&db, "unmanaged", dir.path().to_str().unwrap(), "product", 3).await;
+        assert!(manager.delete_task("unmanaged", true).await.is_err());
+        let outcome = manager
+            .delete_tasks_batch(&["unmanaged".into()], true)
+            .await
+            .unwrap();
+        assert_eq!((outcome.deleted, outcome.failed), (0, 1));
+        assert!(db.load_task_by_id("unmanaged").await.unwrap().is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"untouched");
+        manager.delete_task("unmanaged", false).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"untouched");
+    }
+
+    #[tokio::test]
+    async fn unresolved_clear_blocks_single_batch_and_direct_record_deletion() {
+        let (_root, db, dir) = Db::isolated_output().await;
+        let mut mgr = sched_manager(&db, 1);
+        for id in ["pending", "other"] {
+            insert_task_at_status(&db, id, &dir.to_string_lossy(), id, 3).await;
+            std::fs::write(dir.join(id), id).unwrap();
+        }
+        db.add_task_artifact("pending", "kept").await.unwrap();
+        assert!(db.begin_task_file_clear("pending").await.unwrap());
+        let ids = ["other".to_owned(), "pending".to_owned()];
+        assert!(db.delete_task("pending").await.is_err());
+        assert!(db.delete_tasks_batch(&ids).await.is_err());
+        assert!(db.load_task_by_id("other").await.unwrap().is_some());
+        assert!(mgr.delete_task("pending", false).await.is_err());
+        let outcome = mgr.delete_tasks_batch(&ids, true).await.unwrap();
+        assert_eq!((outcome.deleted, outcome.failed), (1, 1));
+        assert_eq!(db.load_task_artifacts("pending").await.unwrap(), ["kept"]);
+        assert_eq!(std::fs::read(dir.join("pending")).unwrap(), b"pending");
+        assert!(!dir.join("other").exists());
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn bt_delete_only_selected_members_not_their_directory_neighbors() {
+        let (_root, db, dir) = Db::isolated_output().await;
+        let mut mgr = sched_manager(&db, 1);
+        for (id, batch) in [("single", false), ("batch", true)] {
+            db.insert_task(
+                id,
+                "torrent-file://member.torrent",
+                id,
+                &dir.to_string_lossy(),
+                1,
+                0,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+            db.update_task_status(id, 3, "").await.unwrap();
+            db.save_torrent_file_bytes(id, b"d4:infod5:filesld6:lengthi5e4:pathl3:dir5:a.bineed6:lengthi7e4:pathl5:b.bineee4:name1:t12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee").await.unwrap();
+            db.save_bt_selected_files(id, &[0], false).await.unwrap();
+            let root = dir.join(id);
+            std::fs::create_dir_all(root.join("dir")).unwrap();
+            std::fs::write(root.join("dir/a.bin"), b"owned").unwrap();
+            std::fs::write(root.join("b.bin"), b"skipped").unwrap();
+            std::fs::write(root.join("dir/new"), b"foreign").unwrap();
+            if batch {
+                let outcome = mgr.delete_tasks_batch(&[id.into()], true).await.unwrap();
+                assert_eq!((outcome.deleted, outcome.failed), (1, 0));
+            } else {
+                mgr.delete_task(id, true).await.unwrap();
+            }
+            assert!(!root.join("dir/a.bin").exists());
+            assert_eq!(std::fs::read(root.join("b.bin")).unwrap(), b"skipped");
+            assert_eq!(std::fs::read(root.join("dir/new")).unwrap(), b"foreign");
+        }
     }
 
     #[tokio::test]
@@ -32383,7 +35428,11 @@ mod tests {
         .expect("insert active torrent");
         let mut manager = sched_manager(&db, 1);
         occupy_slot(&mut manager, id, 1, "", true);
-        let entry = manager.active_tasks.get_mut(id).expect("active torrent");
+        let entry = manager
+            .runs
+            .fixture_active()
+            .get_mut(id)
+            .expect("active torrent");
         let token = entry.token.clone();
         let worker_db = db.clone();
         let (locked, guard) = tokio::sync::oneshot::channel();
@@ -32437,14 +35486,14 @@ mod tests {
         let publication = db.try_lock_reuse_publication().expect("publication guard");
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
-        let worker = spawn_file_clear_worker(publication, move || {
+        let worker = spawn_file_clear_worker(Arc::new(publication), move || {
             entered.send(()).expect("report worker start");
             wait.blocking_recv().expect("release unlink worker");
             std::fs::remove_file(path)
         });
         started.await.expect("worker started before the timeout");
         let error = manager
-            .await_primary_file_unlink(id, worker, Duration::ZERO)
+            .await_file_unlink(id, worker, tokio::time::Instant::now())
             .await
             .expect_err("clear returns before the running unlink finishes");
         assert!(error.to_string().contains("removing output"));
@@ -32592,9 +35641,7 @@ mod tests {
         let (base, server) = redownload_test_server(None, None).await;
         let url = format!("{base}/encfile?sign=a%2Fb");
         for paused in [false, true] {
-            let dir = unique_filetrack_test_dir("captured_hls");
-            std::fs::create_dir_all(&dir).unwrap();
-            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let (_temp, db, dir) = Db::isolated_output().await;
             let mut manager = sched_manager(&db, 1);
             let id = manager
                 .create_task(NewTaskSpec {
@@ -32718,6 +35765,7 @@ mod tests {
             .expect("load task")
             .expect("task exists");
         assert_eq!(task.status, 3, "{}", task.error_message);
+        assert_eq!((task.total_bytes, task.downloaded_bytes), (18, 18));
         assert_eq!(task.file_name, "video (1).mp4");
         assert_eq!(
             std::fs::read(dir.join(&task.file_name)).unwrap(),
@@ -32735,14 +35783,12 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_mpd_tracks_are_named_and_cleared_by_ownership() {
-        let dir = unique_filetrack_test_dir("fresh_mpd_audio_conflict");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (_temp, db, dir) = Db::isolated_output().await;
         let existing_audio = dir.join("video.audio.m4a");
         std::fs::write(&existing_audio, b"existing audio").unwrap();
         let ffmpeg = dir.join("unusable-ffmpeg");
         std::fs::write(&ffmpeg, b"not an executable").unwrap();
         let (base, server) = redownload_test_server(None, None).await;
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         db.set_config(
             crate::components::CONFIG_FFMPEG_PATH,
             &ffmpeg.to_string_lossy(),
@@ -32774,7 +35820,7 @@ mod tests {
             assert_eq!(task.status, 3, "{}", task.error_message);
             assert_eq!(task.file_name, video);
             let video = dir.join(video);
-            let audio = dash_downloader::build_audio_path(&video);
+            let audio = crate::media::build_audio_path(&video);
             assert_eq!(std::fs::read(&video).unwrap(), b"new video");
             if has_audio {
                 assert_eq!(std::fs::read(&audio).unwrap(), b"new audio");
@@ -32802,15 +35848,13 @@ mod tests {
     async fn fresh_hls_fallback_checks_audio_at_the_final_mp4_name() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = unique_filetrack_test_dir("fresh_hls_audio_conflict");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (_temp, db, dir) = Db::isolated_output().await;
         std::fs::write(dir.join("video.audio.m4a"), b"existing audio").unwrap();
         let ffmpeg = dir.join("failing-mux");
         // HLS fetches the separate audio rendition only if the version probe succeeds.
         std::fs::write(&ffmpeg, "#!/bin/sh\n[ \"$1\" = -version ]\n").unwrap();
         std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (base, server) = redownload_test_server(Some(dir.clone()), None).await;
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         db.set_config(
             crate::components::CONFIG_FFMPEG_PATH,
             &ffmpeg.to_string_lossy(),
@@ -32837,9 +35881,10 @@ mod tests {
         manager.on_task_done(&done).await;
         let task = db.load_task_by_id(&id).await.unwrap().unwrap();
         assert_eq!(task.status, 3, "{}", task.error_message);
+        assert_eq!((task.total_bytes, task.downloaded_bytes), (22, 22));
         assert_eq!(task.file_name, "video (1) (2).mp4");
         let video = dir.join(task.file_name);
-        let audio = dash_downloader::build_audio_path(&video);
+        let audio = crate::media::build_audio_path(&video);
         assert_eq!(std::fs::read(&video).unwrap(), b"initnew video");
         assert_eq!(std::fs::read(&audio).unwrap(), b"new audio");
 
@@ -32848,7 +35893,7 @@ mod tests {
         assert!(!audio.exists());
         std::fs::write(&audio, b"replacement at old name").unwrap();
         let video = dir.join("renamed.mp4");
-        let renamed_audio = dash_downloader::build_audio_path(&video);
+        let renamed_audio = crate::media::build_audio_path(&video);
         assert_eq!(std::fs::read(&renamed_audio).unwrap(), b"new audio");
         manager.clear_task_file(&id).await.unwrap();
         assert!(!video.exists());
@@ -32870,9 +35915,7 @@ mod tests {
         let (base, server) = redownload_test_server(None, None).await;
         // Immediate HTTP, queued track pair, and a queued track pair restored on startup.
         for (pair, recover) in [(false, false), (true, false), (true, true)] {
-            let dir = unique_filetrack_test_dir("fresh_redownload");
-            std::fs::create_dir_all(&dir).expect("create save directory");
-            let db = Db::connect("sqlite::memory:").await.expect("test database");
+            let (_temp, db, dir) = Db::isolated_output().await;
             let id = "same-task";
             db.insert_task(
                 id,
@@ -32939,18 +35982,24 @@ mod tests {
                 // write its own checkpoint and finalized marker to this key.
                 assert!(db.get_config(resume_key).await.unwrap().is_none());
                 assert_eq!(std::fs::read(dir.join("done.mp4")).unwrap(), b"old video");
-                let busy = manager.active_tasks.remove("busy").expect("occupied slot");
+                let busy = manager
+                    .runs
+                    .fixture_active()
+                    .remove("busy")
+                    .expect("occupied slot");
                 busy.token.cancel();
                 if recover {
                     db.set_config("auto_resume_on_start", "true")
                         .await
                         .expect("enable startup resume");
-                    let reset = db
-                        .reset_incomplete_tasks_to_paused()
+                    db.seed_builtin_queues().await.expect("seed startup queues");
+                    let claim = db
+                        .claim_startup()
                         .await
                         .expect("restore queued tasks on startup");
                     manager = sched_manager(&db, 1);
-                    manager.auto_resume_on_start(reset).await;
+                    manager.load_queues().await.expect("load startup queues");
+                    manager.resume_on_start(&claim).await.unwrap();
                 } else {
                     manager.drain_queue().await;
                 }
@@ -32998,12 +36047,11 @@ mod tests {
 
         let (release, gate) = tokio::sync::oneshot::channel();
         let (base, server) = redownload_test_server(None, Some(gate)).await;
-        let temp = FiletrackTestDir::new("redownload_path_edit");
-        let dir = temp.0.as_path();
+        let (_temp, db, root) = Db::isolated_output().await;
+        let dir = root.as_path();
         let queued_dir = dir.join("queued");
         let rejected_dir = dir.join("rejected");
         std::fs::create_dir_all(&queued_dir).unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let id = "redownload-edit";
         db.insert_task(
             id,
@@ -33049,18 +36097,26 @@ mod tests {
             // alternate response body proves the resolver result was applied.
             manager.resume_applied.insert(
                 id.to_owned(),
-                crate::plugin::ResolveResult {
-                    url: format!("{base}/audio"),
-                    file_name: Some("plugin-choice.mp4".to_owned()),
-                    ..Default::default()
+                super::ResolvedAttempt {
+                    producer: "test@plugin".into(),
+                    revision: db.resolver_binding(id).await.unwrap().1,
+                    result: Some(crate::plugin::ResolveResult {
+                        url: format!("{base}/audio"),
+                        file_name: Some("plugin-choice.mp4".to_owned()),
+                        ..Default::default()
+                    }),
                 },
             );
         }
 
-        let busy = manager.active_tasks.remove("busy").expect("occupied slot");
+        let busy = manager
+            .runs
+            .fixture_active()
+            .remove("busy")
+            .expect("occupied slot");
         busy.token.cancel();
         manager.drain_queue().await;
-        assert!(manager.active_tasks[id].handle.is_some());
+        assert!(manager.runs.test_active()[id].handle.is_some());
         let pending = db.load_task_by_id(id).await.unwrap().unwrap();
         assert_eq!(pending.file_clear_state, FileClearState::RestartPending);
         let move_patch = task_edit::storage_move(&db, id, &rejected_dir.to_string_lossy())
@@ -33154,11 +36210,7 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_cleared_tasks_preserves_replacement_files() {
-        let dir = unique_filetrack_test_dir("delete_cleared");
-        std::fs::create_dir_all(&dir).expect("create test directory");
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect mem db");
+        let (_temp, db, dir) = Db::isolated_output().await;
         let mut manager = sched_manager(&db, 1);
         for id in ["single", "batch-a", "batch-b"] {
             let name = format!("{id}.bin");
@@ -33190,12 +36242,8 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_cleared_tasks_preserves_reused_partials() {
-        let dir = unique_filetrack_test_dir("delete_cleared_reused_partials");
-        std::fs::create_dir_all(&dir).expect("create test directory");
+        let (_temp, db, dir) = Db::isolated_output().await;
         let save_dir = dir.to_string_lossy();
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect mem db");
         let mut manager = sched_manager(&db, 1);
         let cases = [("single", "new-single"), ("batch", "new-batch")];
         for (history, replacement) in cases {
@@ -33211,7 +36259,7 @@ mod tests {
                 .await
                 .expect("clear output");
             insert_task_at_status(&db, replacement, &save_dir, &name, 2).await;
-            let audio_path = dash_downloader::build_audio_path(&path);
+            let audio_path = crate::media::build_audio_path(&path);
             for (output, bytes) in [(&path, b"video"), (&audio_path, b"audio")] {
                 let temp = format!("{}{}", output.display(), downloader::TEMP_EXT);
                 std::fs::write(temp, bytes).expect("seed replacement partial");
@@ -33231,7 +36279,7 @@ mod tests {
             assert!(db.load_task_by_id(history).await.unwrap().is_none());
             assert!(db.load_task_by_id(replacement).await.unwrap().is_some());
             let path = dir.join(format!("{history}.mp4"));
-            let audio_path = dash_downloader::build_audio_path(&path);
+            let audio_path = crate::media::build_audio_path(&path);
             for (output, bytes) in [(&path, b"video"), (&audio_path, b"audio")] {
                 let temp = format!("{}{}", output.display(), downloader::TEMP_EXT);
                 let actual = std::fs::read(temp).expect("read replacement partial");
@@ -33243,13 +36291,12 @@ mod tests {
 
     #[tokio::test]
     async fn pending_file_clear_rejects_rename_and_move_until_resolved() {
-        let temp = FiletrackTestDir::new("edit_pending_clear");
-        let dir = temp.0.join("original");
+        let (_temp, db, root) = Db::isolated_output().await;
+        let dir = root.join("original");
         std::fs::create_dir(&dir).unwrap();
         let source = dir.join("done.bin");
-        let destination = temp.0.join("relocated");
+        let destination = root.join("relocated");
         std::fs::write(&source, b"completed").unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let id = "pending-clear-edit";
         insert_task_at_status(&db, id, &dir.to_string_lossy(), "done.bin", 3).await;
         assert!(db.begin_task_file_clear(id).await.unwrap());
@@ -33275,6 +36322,16 @@ mod tests {
         assert!(!destination.exists());
         assert!(!dir.join("renamed.bin").exists());
 
+        assert!(manager.clear_task_file(id).await.is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"completed");
+        assert_eq!(
+            db.load_task_by_id(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .file_clear_state,
+            FileClearState::None
+        );
         manager.clear_task_file(id).await.unwrap();
         assert!(!source.exists());
         manager.rename_task(id, "renamed.bin").await.unwrap();
@@ -33282,6 +36339,52 @@ mod tests {
         assert_eq!(cleared.status, 3);
         assert_eq!(cleared.file_clear_state, FileClearState::Cleared);
         assert_eq!(cleared.file_name, "renamed.bin");
+    }
+
+    #[tokio::test]
+    async fn split_redownload_never_deletes_an_unrepresentable_transfer() -> anyhow::Result<()> {
+        let dir = FiletrackTestDir::new("split_redownload");
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        let mut manager = sched_manager(&db, 1);
+        manager.load_queues().await?;
+        let path = dir.0.join("done.bin");
+        std::fs::write(&path, b"original")?;
+        db.insert_task(
+            "done",
+            "https://example.test/a",
+            "done.bin",
+            dir.0.to_str().unwrap(),
+            1,
+            8,
+            "",
+            MAIN_QUEUE_ID,
+            "",
+            3,
+        )
+        .await?;
+        assert!(!manager.try_restart_missing_task_file("done").await?);
+        for statement in [
+            "UPDATE tasks SET origin_url='torrent-file://missing'",
+            "UPDATE tasks SET origin_url='thunder://!'",
+            "UPDATE tasks SET origin_url='', queue_id='removed-queue'",
+            "UPDATE tasks SET queue_id='', referrer='https://example.test/private'",
+            "UPDATE tasks SET referrer='', proxy_url='http://localhost:9001'",
+            "UPDATE tasks SET proxy_url='', ignore_tls_errors=1",
+            "UPDATE tasks SET ignore_tls_errors=0, checksum='invalid'",
+            "UPDATE tasks SET checksum='', audio_url='https://example.test/audio'",
+            "UPDATE tasks SET audio_url='', cookies='session=example'",
+            "UPDATE tasks SET cookies='', resolver_plugin_id='plugin'",
+            "UPDATE tasks SET resolver_plugin_id='', url='torrent-file://local'",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(db.pool())
+                .await?;
+            assert!(manager.try_restart_missing_task_file("done").await.is_err());
+            assert_eq!(std::fs::read(&path)?, b"original");
+            assert_eq!(db.load_task_by_id("done").await?.unwrap().status, 3);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -33314,6 +36417,246 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finalize_local_delivery_checks_every_member_before_completion() -> anyhow::Result<()> {
+        let dir = FiletrackTestDir::new("ready_delivery");
+        let db = Db::connect("sqlite::memory:").await?;
+        let base = dir.0.to_str().unwrap();
+        let mut manager = sched_manager(&db, 1);
+        for (id, drift) in [("intact", false), ("changed", true)] {
+            let video = format!("{id}.mp4");
+            let audio = format!("{id}.m4a");
+            insert_task_at_status(&db, id, base, &video, 2).await;
+            std::fs::write(dir.0.join(&video), b"video")?;
+            std::fs::write(dir.0.join(&audio), b"audio")?;
+            sqlx::query("UPDATE tasks SET audio_output_name=$1 WHERE id=$2")
+                .bind(&audio)
+                .bind(id)
+                .execute(db.pool())
+                .await?;
+            let run = db.claim_run(id, 1).await?;
+            run.transition_finalize(id, base, &video, "", "returned")
+                .await?;
+            let proof = crate::intercept::drive::Finalized {
+                primary: crate::file_hash::PersistentFileVersion::capture(&dir.0.join(&video))
+                    .await?,
+                audio: crate::file_hash::PersistentFileVersion::capture(&dir.0.join(&audio))
+                    .await?,
+                replaced: None,
+            };
+            run.seal_delivery(id, &proof).await?;
+            run.release_run().await?;
+            if drift {
+                std::fs::rename(dir.0.join(&audio), dir.0.join("saved"))?;
+                std::fs::write(dir.0.join(&audio), b"other")?;
+            }
+            manager.resume_task_inner(id).await;
+            let row = db.load_task_by_id(id).await?.unwrap();
+            assert!(!manager.runs.active(id));
+            assert_eq!(db.has_finalize_receipt(id).await?, drift);
+            if drift {
+                assert_eq!(row.status, 4);
+                assert_eq!(std::fs::read(dir.0.join(&audio))?, b"other");
+            } else {
+                assert_eq!(
+                    (row.status, row.total_bytes, row.downloaded_bytes),
+                    (3, 10, 10)
+                );
+                assert!(!db.recover_delivery(id).await?);
+                std::fs::write(dir.0.join("unrelated"), b"other")?;
+                let members = db.source_mark_members(id).await?;
+                assert_eq!(
+                    members
+                        .iter()
+                        .map(|member| member.path.clone())
+                        .collect::<Vec<_>>(),
+                    [dir.0.join(&video), dir.0.join(&audio)]
+                );
+                use tokio::io::AsyncReadExt as _;
+                for (name, expected) in [(&video, true), (&audio, false)] {
+                    let handle = fluxdown_storage_guard::open_regular(&dir.0.join(name))?;
+                    let identity = fluxdown_storage_guard::identity(&handle)?;
+                    let (proof, _) = db.read_delivery(id, base, &video).await?;
+                    assert_eq!(proof.matches_handle(identity).await?, expected);
+                }
+                let (mut reader, length) = db.read_delivery(id, base, &video).await?;
+                assert_eq!(length, 5);
+                assert!(db.read_delivery(id, base, &audio).await.is_err());
+                let path = dir.0.join(&video);
+                assert!(
+                    crate::temp_file_guard::TempFileGuard::acquire(&path, "delete")
+                        .await
+                        .is_err()
+                );
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).await?;
+                assert_eq!(bytes, b"video");
+                drop(reader);
+                drop(crate::temp_file_guard::TempFileGuard::acquire(&path, "delete").await?);
+                std::fs::rename(&path, dir.0.join("previous-video"))?;
+                std::fs::write(&path, b"other")?;
+                assert!(db.read_delivery(id, base, &video).await.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finalize_installed_resumes_locally_without_starting_transfer() -> anyhow::Result<()> {
+        let dir = FiletrackTestDir::new("local_handoff");
+        let base = dir.0.to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await?;
+        let mut manager = sched_manager(&db, 1);
+        let mut done = manager.take_done_rx().unwrap();
+        let path = dir.0.join("existing.bin");
+        std::fs::write(&path, b"intact")?;
+        insert_task_at_status(&db, "local", base, "existing.bin", 2).await;
+        let route = crate::category_route::CategoryRoute {
+            base_dir: base.to_owned(),
+            ..Default::default()
+        };
+        db.set_task_category_route("local", &route.to_column()?)
+            .await?;
+        let writer = db.claim_run("local", 1).await?;
+        let version = crate::file_hash::PersistentFileVersion::capture(&path)
+            .await?
+            .unwrap();
+        assert!(
+            writer
+                .bind_installed(
+                    "local",
+                    base,
+                    "existing.bin",
+                    "existing.bin",
+                    &version,
+                    (Some(Default::default()), None, None)
+                )
+                .await?
+                .is_none()
+        );
+        writer.release_run().await?;
+        manager.resume_task_inner("local").await;
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(3), done.recv())
+            .await?
+            .unwrap();
+        manager.on_task_done(&receipt).await;
+        let row = db.load_task_by_id("local").await?.unwrap();
+        assert_eq!(
+            (row.status, row.downloaded_bytes),
+            (3, 6),
+            "{}",
+            row.error_message
+        );
+        assert_eq!(std::fs::read(path)?, b"intact");
+        assert!(!db.has_finalize_receipt("local").await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finalize_installed_requires_original_chain_and_runs_it_once() -> anyhow::Result<()> {
+        use crate::intercept::{
+            InterceptStage,
+            drive::{
+                LocalHooks,
+                tests::{ScriptedInterceptor, entry},
+            },
+        };
+        let dir = FiletrackTestDir::new("local_plugin");
+        let base = dir.0.to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await?;
+        insert_task_at_status(&db, "post", base, "item", 2).await;
+        let path = dir.0.join("item");
+        std::fs::write(&path, b"data")?;
+        let stage = InterceptStage::Finalize;
+        let ic = ScriptedInterceptor::new(vec![entry("post", &[stage], true)]).reply(
+            "post",
+            stage,
+            Ok(None),
+        );
+        let writer = db.claim_run("post", 1).await?;
+        let version = crate::file_hash::PersistentFileVersion::capture(&path)
+            .await?
+            .unwrap();
+        assert!(
+            writer
+                .bind_installed(
+                    "post",
+                    base,
+                    "item",
+                    "item",
+                    &version,
+                    (Some(LocalHooks::capture(&ic)), None, None)
+                )
+                .await?
+                .is_none()
+        );
+        writer.release_run().await?;
+        let raw = db.local_installation("post").await?.unwrap();
+        assert!(
+            db.claim_scoped_run("post", 2, Some((&raw, &LocalHooks::default())))
+                .await
+                .is_err()
+        );
+        let hooks = LocalHooks::capture(&ic);
+        let next = db.claim_scoped_run("post", 3, Some((&raw, &hooks))).await?;
+        assert!(writer.prior_installation("post").await.is_err());
+        let task = db.load_task_by_id("post").await?.unwrap();
+        let sink: std::sync::Arc<dyn crate::events::EventSink> =
+            std::sync::Arc::new(crate::NoopSink);
+        super::finish_installed(
+            &task,
+            &crate::category_route::LocalRoute {
+                task_id: "post",
+                db: &next,
+                interceptor: &ic,
+                sink: &sink,
+                cancel_token: &tokio_util::sync::CancellationToken::new(),
+                overwrite: &crate::file_exists::OverwritePolicy::Never,
+            },
+        )
+        .await?;
+        next.release_run().await?;
+        assert!(
+            db.claim_scoped_run("post", 4, Some((&raw, &hooks)))
+                .await
+                .is_err()
+        );
+        assert_eq!(ic.seen.lock().unwrap().len(), 1);
+        assert_eq!(db.load_task_by_id("post").await?.unwrap().status, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finalize_pending_prevents_new_worker_after_handoff() -> anyhow::Result<()> {
+        let dir = FiletrackTestDir::new("pending_finalize");
+        let db = Db::connect("sqlite::memory:").await?;
+        let base = dir.0.to_str().unwrap();
+        insert_task_at_status(&db, "paused", base, "partial.bin", 2).await;
+        let run = db.claim_run("paused", 1).await?;
+        run.transition_finalize("paused", base, "partial.bin", "", "calling")
+            .await?;
+        run.release_run().await?;
+        assert!(db.claim_run("paused", 2).await.is_err());
+        assert!(db.complete_transfer("paused", 3).await.is_err());
+        assert!(
+            run.transition_finalize("paused", base, "partial.bin", "calling", "returned")
+                .await
+                .is_err()
+        );
+        let mut manager = sched_manager(&db, 1);
+        manager.resume_task_inner("paused").await;
+        assert!(!manager.runs.active("paused"));
+        let row = db.load_task_by_id("paused").await?.unwrap();
+        assert_eq!(row.status, 4);
+        assert!(
+            row.error_message.contains("插件后处理"),
+            "{}",
+            row.error_message
+        );
+        assert!(db.has_finalize_receipt("paused").await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn moving_task_with_unresolved_journal_blocks_manual_resume() {
         let dir = FiletrackTestDir::new("unresolved_move");
         let db = Db::connect("sqlite::memory:").await.unwrap();
@@ -33322,7 +36665,11 @@ mod tests {
         let key = crate::task_edit::storage::MovePlan::journal_key("paused");
         db.set_config(&key, "unresolved").await.unwrap();
         manager.resume_task_inner("paused").await;
-        assert!(!manager.active_tasks.contains_key("paused"));
+        manager.batch_resume(&["paused".into()]).await;
+        assert!(!manager.runs.active("paused"));
+        assert!(manager.pending_queue.is_empty());
+        assert!(manager.load_and_send_all_tasks().await.is_err());
+        assert!(!manager.startup_reset_done);
         assert_eq!(
             db.load_task_by_id("paused").await.unwrap().unwrap().status,
             2
@@ -33366,10 +36713,12 @@ mod tests {
         let old = dir.0.join("old.bin");
         let new = dir.0.join("new.bin");
         std::fs::write(&old, b"original").unwrap();
-        let source = rename::Source::open(&old, false).await.unwrap();
-        source.publish(&old, &new).await.unwrap();
+        use crate::kernel::delivery;
+        let parents = delivery::parents(&old, &new).unwrap();
+        let source = delivery::inspect(&old).unwrap().unwrap();
+        let installed = delivery::land(&old, &new, parents, &source).unwrap();
         std::fs::write(&old, b"foreign").unwrap();
-        assert!(source.publish(&new, &old).await.is_err());
+        assert!(delivery::land(&new, &old, parents, &installed).is_err());
         db.quarantine_failed_rename("done").await.unwrap();
         recover_pending_file_clears(&db).await.unwrap();
         sched_manager(&db, 1)
@@ -33879,16 +37228,14 @@ mod tests {
     async fn editing_cleared_history_preserves_reused_outputs() {
         use crate::task_edit;
 
-        let dir = unique_filetrack_test_dir("edit_cleared_reused_outputs");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (_temp, db, dir) = Db::isolated_output().await;
         let save_dir = dir.to_string_lossy();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let mut manager = sched_manager(&db, 1);
 
         for (history, replacement, status) in [("rename", "completed", 3), ("move", "paused", 2)] {
             let name = format!("{history}.mp4");
             let source = dir.join(&name);
-            let audio = dash_downloader::build_audio_path(&source);
+            let audio = crate::media::build_audio_path(&source);
             let artifact_name = format!("{history}.derived");
             let artifact = dir.join(&artifact_name);
             std::fs::write(&source, b"old video").unwrap();
@@ -33944,14 +37291,10 @@ mod tests {
 
     #[tokio::test]
     async fn clear_task_file_allows_name_reused_after_clear() {
-        let dir = unique_filetrack_test_dir("clear_reused_name");
-        std::fs::create_dir_all(&dir).expect("create test directory");
+        let (_temp, db, dir) = Db::isolated_output().await;
         let save_dir = dir.to_string_lossy();
         let name = "done.bin";
         let path = dir.join(name);
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect mem db");
         let mut manager = sched_manager(&db, 1);
 
         std::fs::write(&path, b"first output").expect("seed first output");
@@ -33977,14 +37320,10 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_new_owner_of_a_cleared_name_removes_its_file() {
-        let dir = unique_filetrack_test_dir("delete_reused_name");
-        std::fs::create_dir_all(&dir).expect("create test directory");
+        let (_temp, db, dir) = Db::isolated_output().await;
         let save_dir = dir.to_string_lossy();
         let name = "done.bin";
         let path = dir.join(name);
-        let db = Db::connect("sqlite::memory:")
-            .await
-            .expect("connect mem db");
         let mut manager = sched_manager(&db, 1);
 
         std::fs::write(&path, b"first output").expect("seed first output");
@@ -34004,6 +37343,58 @@ mod tests {
         let first = db.load_task_by_id("first").await.unwrap().unwrap();
         assert_eq!(first.file_clear_state, FileClearState::Cleared);
         std::fs::remove_dir_all(&dir).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn clear_task_file_refuses_unmanaged_and_protected_companions() {
+        let (_temp, db, dir) = Db::isolated_output().await;
+        let file = dir.join("main");
+        let audio = dir.join("track");
+        let extra = dir.join("derived");
+        for path in [&file, &audio, &extra] {
+            std::fs::write(path, b"keep").unwrap();
+        }
+        let bare = Db::connect("sqlite::memory:").await.unwrap();
+        for store in [&bare, &db] {
+            insert_task_at_status(store, "set", &dir.to_string_lossy(), "main", 3).await;
+            store.record_audio_output("set", "track").await.unwrap();
+            store.add_task_artifact("set", "derived").await.unwrap();
+        }
+        assert!(
+            sched_manager(&bare, 1)
+                .clear_task_file("set")
+                .await
+                .is_err()
+        );
+        let mut manager = sched_manager(&db, 1);
+        for name in ["track", "derived"] {
+            insert_task_at_status(&db, "other", &dir.to_string_lossy(), name, 2).await;
+            assert!(manager.clear_task_file("set").await.is_err());
+            db.delete_task("other").await.unwrap();
+        }
+        let protected = db.intermediate_outputs.protect(extra.clone());
+        assert!(manager.clear_task_file("set").await.is_err());
+        drop(protected);
+        assert_eq!(
+            db.load_task_by_id("set")
+                .await
+                .unwrap()
+                .unwrap()
+                .file_clear_state,
+            FileClearState::None
+        );
+        for path in [&file, &audio, &extra] {
+            assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        }
+        manager.clear_task_file("set").await.unwrap();
+        assert!(!file.exists() && !audio.exists() && !extra.exists());
+        assert!(
+            db.load_task_by_id("set")
+                .await
+                .unwrap()
+                .unwrap()
+                .file_missing
+        );
     }
 
     #[tokio::test]
@@ -34712,103 +38103,174 @@ mod tests {
 
     #[test]
     fn schedule_edge_fires_once_per_day() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
-        let queues = [sched_queue("q", false, "10:00", "", 0x7f)];
-        let mut fired = HashMap::new();
-
-        // 到点：start 边沿触发。
-        let (passed, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 600);
-        assert_eq!(actions, vec![("q".to_string(), true)]);
-        for (k, d) in passed {
-            fired.insert(k, d);
-        }
-
-        // 同日再 tick（含用户手动停止后）：同一边沿不再触发。
-        let (_, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 601);
-        assert!(actions.is_empty(), "an edge fires at most once per day");
-
-        // 次日：重新触发。
-        let tomorrow = today.succ_opt().unwrap();
-        let (_, actions) = due_schedule_actions(queues.iter(), &fired, tomorrow, 1, 600);
-        assert_eq!(actions.len(), 1, "a new day re-arms the edge");
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let q = sched_queue("q", false, "10:00", "", 0);
+        let at = ScheduleMinute(day, 600);
+        assert_eq!(due_schedule_action(&q, None, at), Some((at, true)));
+        assert_eq!(
+            due_schedule_action(&q, Some(at), ScheduleMinute(day, 601)),
+            None
+        );
+        let next = ScheduleMinute(day.succ_opt().unwrap(), 600);
+        assert_eq!(due_schedule_action(&q, Some(at), next), Some((next, true)));
+        assert_eq!(due_schedule_action(&q, Some(next), at), None);
     }
 
     #[test]
     fn schedule_catchup_prefers_latest_edge() {
-        // start=10:00 与 stop=11:00 都已越过（休眠唤醒补触发场景）：
-        // 两个边沿都记账，但只执行时间靠后的 stop。
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
-        let queues = [sched_queue("q", true, "10:00", "11:00", 0x7f)];
-        let fired = HashMap::new();
-        let (passed, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 720);
-        assert_eq!(passed.len(), 2, "both passed edges must be recorded");
-        assert_eq!(actions, vec![("q".to_string(), false)]);
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let q = sched_queue("q", true, "10:00", "11:00", 0x7f);
+        let stop = ScheduleMinute(day, 660);
+        assert_eq!(
+            due_schedule_action(&q, None, ScheduleMinute(day, 720)),
+            Some((stop, false))
+        );
+        assert_eq!(
+            due_schedule_action(&q, Some(stop), ScheduleMinute(day, 601)),
+            None
+        );
     }
 
-    /// 跨午夜窗口（23:00-07:00）：凌晨 01:00 重启/唤醒必须补触发昨日启动边沿，
-    /// 且记账为昨天——今晚 23:00 的正常启动不能被占掉。
     #[test]
     fn overnight_window_catches_up_yesterdays_start_after_midnight() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap_or_default();
-        let yesterday = today.pred_opt().unwrap_or_default();
-        let queues = [sched_queue("q", true, "23:00", "07:00", 0x7f)];
-        let mut fired = HashMap::new();
-
-        let (passed, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 60);
-        assert_eq!(actions, vec![("q".to_string(), true)]);
-        for (k, d) in passed {
-            assert_eq!(d, yesterday);
-            fired.insert(k, d);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 7, 20).unwrap(); // Monday
+        let morning = ScheduleMinute(today, 60);
+        let yesterday = ScheduleMinute(today.pred_opt().unwrap(), 23 * 60);
+        let tonight = ScheduleMinute(today, 23 * 60);
+        let mut q = sched_queue("q", true, "23:00", "07:00", 0x41);
+        assert_eq!(
+            due_schedule_action(&q, None, morning),
+            Some((yesterday, true))
+        );
+        assert_eq!(due_schedule_action(&q, Some(yesterday), morning), None);
+        assert_eq!(
+            due_schedule_action(&q, Some(yesterday), tonight),
+            Some((tonight, true))
+        );
+        for mask in [1, 0x40] {
+            q.schedule_days = mask;
+            assert_eq!(due_schedule_action(&q, None, morning), None);
         }
-
-        // 同一凌晨再 tick：不重复触发。
-        let (_, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 90);
-        assert!(actions.is_empty());
-
-        // 当晚 23:00：今天的启动边沿仍正常触发。
-        let (_, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 23 * 60);
-        assert_eq!(actions, vec![("q".to_string(), true)]);
-
-        // 昨天不在生效日掩码内（仅 bit1 生效，今天是 bit1）→ 不补触发。
-        let only_today = [sched_queue("q", true, "23:00", "07:00", 0b000_0010)];
-        let (_, actions) =
-            due_schedule_actions(only_today.iter(), &HashMap::new(), today, 1 << 1, 60);
-        assert!(actions.is_empty());
     }
 
     #[test]
     fn schedule_respects_day_mask_disabled_and_future_times() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
-        let fired = HashMap::new();
-
-        // 仅周一（bit0）生效；tick 处于周四（bit3）→ 不触发。
-        let queues = [sched_queue("q", false, "10:00", "", 0b000_0001)];
-        let (_, actions) = due_schedule_actions(queues.iter(), &fired, today, 1 << 3, 600);
-        assert!(actions.is_empty());
-
-        // 定时未启用 → 不触发。
-        let mut disabled = sched_queue("q", false, "10:00", "", 0x7f);
-        disabled.schedule_enabled = false;
-        let (_, actions) = due_schedule_actions([disabled].iter(), &fired, today, 1, 600);
-        assert!(actions.is_empty());
-
-        // 尚未到点 → 不触发。
-        let queues = [sched_queue("q", false, "10:00", "", 0x7f)];
-        let (_, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 599);
-        assert!(actions.is_empty());
+        let at = ScheduleMinute(chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap(), 600);
+        let mut q = sched_queue("q", false, "10:00", "", 1);
+        assert_eq!(due_schedule_action(&q, None, at), None);
+        q.schedule_days = 0x7f;
+        assert_eq!(
+            due_schedule_action(&q, None, ScheduleMinute(at.0, 599)),
+            None
+        );
+        q.schedule_enabled = false;
+        assert_eq!(due_schedule_action(&q, None, at), None);
     }
 
     #[test]
     fn schedule_tie_prefers_stop() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
-        let queues = [sched_queue("q", true, "10:00", "10:00", 0x7f)];
-        let fired = HashMap::new();
-        let (_, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, 600);
-        assert_eq!(
-            actions,
-            vec![("q".to_string(), false)],
-            "start == stop resolves to stop"
+        let at = ScheduleMinute(chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap(), 600);
+        let q = sched_queue("q", true, "10:00", "10:00", 0x7f);
+        assert_eq!(due_schedule_action(&q, None, at), Some((at, false)));
+    }
+
+    #[tokio::test]
+    async fn schedule_read_and_write_failures_do_not_consume_the_edge() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        for id in ["first", "second"] {
+            db.insert_queue(id, id, 0, 0, 1, "", 2, 0, "")
+                .await
+                .unwrap();
+            db.set_queue_running(id, false).await.unwrap();
+            db.set_queue_schedule(id, true, "10:00", "", 127)
+                .await
+                .unwrap();
+        }
+        let mut mgr = sched_manager(&db, 2);
+        mgr.load_queues().await.unwrap();
+        let at = ScheduleMinute(chrono::NaiveDate::from_ymd_opt(2026, 7, 16).unwrap(), 600);
+        sqlx::query("ALTER TABLE tasks RENAME TO unavailable")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        mgr.tick_queues_at(at).await;
+        assert!(
+            db.load_all_queues()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|q| q.schedule_enabled)
+                .all(|q| !q.is_running)
         );
+        sqlx::query("ALTER TABLE unavailable RENAME TO tasks")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER reject_first BEFORE UPDATE OF is_running ON queues WHEN NEW.id = 'first' BEGIN SELECT RAISE(FAIL, 'rejected'); END").execute(db.pool()).await.unwrap();
+        mgr.tick_queues_at(at).await;
+        assert!(!mgr.queues["first"].is_running);
+        assert!(mgr.queues["second"].is_running);
+        assert!(mgr.start_queue("first".into()).await.is_err());
+        assert!(mgr.stop_queue("missing".into()).await.is_err());
+        sqlx::query("CREATE TRIGGER change_schedule AFTER UPDATE OF schedule_start ON queues BEGIN UPDATE queues SET schedule_start='04:00' WHERE id=NEW.id; END").execute(db.pool()).await.unwrap();
+        assert!(
+            mgr.set_queue_schedule("first".into(), true, "11:00".into(), String::new(), 127)
+                .await
+                .is_err()
+        );
+        assert_eq!(mgr.queues["first"].schedule_start, "10:00");
+        assert_eq!(
+            db.load_all_queues()
+                .await
+                .unwrap()
+                .iter()
+                .find(|q| q.queue_id == "first")
+                .unwrap()
+                .schedule_start,
+            "10:00"
+        );
+        sqlx::query("DROP TRIGGER change_schedule")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER reject_first")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        mgr.set_queue_schedule("first".into(), true, "10:00".into(), String::new(), 127)
+            .await
+            .unwrap();
+        mgr.tick_queues_at(at).await;
+        assert!(mgr.queues["first"].is_running);
+    }
+
+    #[tokio::test]
+    async fn schedule_manual_stop_covers_unprocessed_start_but_not_tomorrow() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_queue("work", "work", 0, 0, 1, "", 2, 0, "")
+            .await
+            .unwrap();
+        db.set_queue_schedule("work", true, "00:00", "", 127)
+            .await
+            .unwrap();
+        let mut mgr = sched_manager(&db, 2);
+        mgr.load_queues().await.unwrap();
+        mgr.stop_queue("work".into()).await.unwrap();
+        let day = mgr.schedule_through["work"].0;
+        drop(mgr);
+        let mut mgr = sched_manager(&db, 2);
+        for _ in 0..2 {
+            mgr.load_queues().await.unwrap();
+            mgr.set_queue_schedule("work".into(), true, "00:00".into(), String::new(), 127)
+                .await
+                .unwrap();
+            mgr.tick_queues_at(ScheduleMinute(day, 1439)).await;
+            assert!(!mgr.queues["work"].is_running);
+        }
+        assert!(!mgr.queues["work"].is_running);
+        mgr.tick_queues_at(ScheduleMinute(day.succ_opt().unwrap(), 0))
+            .await;
+        assert!(mgr.queues["work"].is_running);
     }
 
     // -----------------------------------------------------------------------
@@ -34817,6 +38279,132 @@ mod tests {
 
     #[cfg(feature = "bt")]
     const GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn seed_mount_activity_keeps_current_session_until_last_exit() -> anyhow::Result<()> {
+        let (work, port) = bt_test_dir("mount_activity");
+        let db = Db::connect("sqlite::memory:").await?;
+        let mut mgr = bt_test_manager(db, &work, bt_test_config(port));
+        mgr.ensure_bt_session().await?;
+        let first = mgr.borrow_seed_mount_activity();
+        let second = mgr.borrow_seed_mount_activity();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let job = tokio::spawn(async move {
+            let _activity = second;
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started.await?;
+        mgr.maybe_release_bt_session().await;
+        assert!(mgr.bt_session.is_some());
+        drop(first);
+        mgr.bt_paused_idle_since = Some(std::time::Instant::now() - GRACE);
+        mgr.recheck_bt_session_paused_grace().await;
+        assert!(mgr.bt_session.is_some());
+        assert!(mgr.bt_paused_idle_since.is_none());
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        let session = mgr.bt_session.clone().unwrap();
+        mgr.recheck_bt_session_paused_grace().await;
+        assert!(mgr.bt_session.is_none());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            session.closing_token().cancelled().await;
+            while Arc::strong_count(&session) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        drop(session);
+        drop(mgr);
+        std::fs::remove_dir_all(work)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn seed_mount_failure_releases_only_its_generation() -> anyhow::Result<()> {
+        let (work, port) = bt_test_dir("mount_generation");
+        let db = Db::connect("sqlite::memory:").await?;
+        db.insert_task(
+            "seed",
+            "torrent-file://local",
+            "payload.bin",
+            &work.to_string_lossy(),
+            1,
+            1,
+            "",
+            "",
+            "",
+            3,
+        )
+        .await?;
+        let task = db.load_task_by_id("seed").await?.unwrap();
+        let config = bt_test_config(port);
+        let mut mgr = bt_test_manager(db, &work, config.clone());
+        mgr.ensure_bt_session().await?;
+        let previous = mgr.borrow_seed_mount_activity();
+        let retired = Arc::downgrade(mgr.bt_session.as_ref().unwrap());
+        mgr.set_bt_config(BtConfig {
+            enabled: false,
+            ..config.clone()
+        });
+        mgr.invalidate_bt_session().await;
+        assert!(mgr.bt_session.is_none());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while retired.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        mgr.set_bt_config(config);
+        mgr.ensure_bt_session().await?;
+        let bt = mgr.bt_session.clone().unwrap();
+        assert!(matches!(
+            mgr.spawn_reseed_from_disk(bt.clone(), &task).await,
+            ReseedStart::DecidedStop
+        ));
+        mgr.recheck_bt_session_paused_grace().await;
+        assert!(mgr.bt_session.is_none());
+        drop(previous);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            bt.closing_token().cancelled().await;
+            while Arc::strong_count(&bt) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        drop(bt);
+        drop(mgr);
+        std::fs::remove_dir_all(work)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn seed_mount_restarts_paused_grace_between_ticks() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+        let db = Db::connect("sqlite::memory:").await?;
+        let mut mgr = bt_test_manager(db, work.path(), bt_test_config(0));
+        let now = std::time::Instant::now();
+        mgr.bt_paused_idle_since = Some(now - GRACE);
+        drop(mgr.borrow_seed_mount_activity());
+        assert!(
+            matches!(decide_bt_session_release(paused_only(), &mut mgr.bt_paused_idle_since, now, GRACE), BtSessionVerdict::KeepPausedGrace{just_armed:true, remaining} if remaining==GRACE)
+        );
+        assert_eq!(
+            decide_bt_session_release(
+                paused_only(),
+                &mut mgr.bt_paused_idle_since,
+                now + GRACE,
+                GRACE
+            ),
+            BtSessionVerdict::Release {
+                after_paused_grace: true
+            }
+        );
+        Ok(())
+    }
 
     #[cfg(feature = "bt")]
     fn paused_only() -> BtSessionHolds {

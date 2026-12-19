@@ -34,19 +34,33 @@ export function runtimeRetained(status: number): boolean {
 /** 投递日志保留上限（对应 Rust `WEBHOOK_DELIVERY_LIMIT`）。 */
 export const WEBHOOK_DELIVERY_LIMIT = 1000
 
+/** Rust String 按 UTF-8 字典序比较，等价于按 Unicode 标量比较，而非 JS 的 UTF-16 码元序。 */
+function compareDeliveryId(a: string, b: string): number {
+  for (let i = 0; i < a.length && i < b.length;) {
+    const x = a.codePointAt(i)!
+    const y = b.codePointAt(i)!
+    if (x !== y) return x - y
+    i += x > 0xffff ? 2 : 1
+  }
+  return a.length - b.length
+}
+
 /**
- * 按 `deliveryId` 合并投递记录增量（对应 Rust `merge_webhook_deliveries`）：同 id 以增量为准，
- * 结果按 `timestampMs` 降序并截到上限。增量为空时返回原数组引用——清空由 `webhooksCleared` 表达。
+ * 对应 Rust `merge_webhook_deliveries`：同 ID 取增量末条，按 `(timestampMs, deliveryId)` 降序截断。
+ * 增量为空时返回原数组引用——清空由 `webhooksCleared` 表达。
  */
 export function mergeWebhookDeliveries(
   current: WebhookDeliveryDto[],
   delta: readonly WebhookDeliveryDto[],
 ): WebhookDeliveryDto[] {
   if (delta.length === 0) return current
-  const incoming = new Set(delta.map((delivery) => delivery.deliveryId))
-  const merged = current.filter((delivery) => !incoming.has(delivery.deliveryId)).concat(delta)
-  merged.sort((a, b) => b.timestampMs - a.timestampMs)
-  return merged.slice(0, WEBHOOK_DELIVERY_LIMIT)
+  const incoming = new Map<string, WebhookDeliveryDto>()
+  for (const delivery of delta) incoming.set(delivery.deliveryId, delivery)
+  const merged = current.filter((delivery) => !incoming.has(delivery.deliveryId))
+  for (const delivery of incoming.values()) merged.push(delivery)
+  merged.sort((a, b) => b.timestampMs - a.timestampMs || compareDeliveryId(b.deliveryId, a.deliveryId))
+  if (merged.length > WEBHOOK_DELIVERY_LIMIT) merged.length = WEBHOOK_DELIVERY_LIMIT
+  return merged
 }
 
 /** 读数已清零时为 true，可复用原引用。 */

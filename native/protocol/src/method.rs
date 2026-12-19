@@ -57,6 +57,14 @@ pub const DAEMON_TASK_EDIT_INFO: &str = "daemon.task.editInfo";
 /// Validate and atomically apply a unified task property update.
 pub const DAEMON_TASK_EDIT: &str = "daemon.task.edit";
 pub const DAEMON_TASK_DELETE: &str = "daemon.task.delete";
+/// Complete task identity snapshot for conditional history removal.
+pub const DAEMON_TASK_RESULT_LIST: &str = "daemon.task.result.list";
+/// Remove a terminal result without granting task control.
+pub const DAEMON_TASK_RESULT_REMOVE: &str = "daemon.task.result.remove";
+/// Read the original history operation decision; null does not authorize retry.
+pub const DAEMON_TASK_RESULT_DECISION: &str = "daemon.task.result.decision";
+/// Internal agent check of a pinned local file against a completed delivery.
+pub const DAEMON_TASK_CHECK_DELIVERY: &str = "daemon.task.checkDelivery";
 pub const DAEMON_TASK_CLEAR_FILE: &str = "daemon.task.clearFile";
 /// Redownload a completed non-BT task with missing output (`{taskId}`).
 pub const DAEMON_TASK_RESTART_FILE: &str = "daemon.task.restartFile";
@@ -260,6 +268,8 @@ pub const DAEMON_SELECTION_RESOLVE: &str = "daemon.selection.resolve";
 
 pub const DAEMON_WEBHOOK_GET: &str = "daemon.webhook.get";
 pub const DAEMON_WEBHOOK_CLEAR_DELIVERIES: &str = "daemon.webhook.clearDeliveries";
+/// Local PC only; no forwarding to the legacy daemon method.
+pub const AGENT_WEBHOOK_HISTORY: &str = "agent.webhook.historyV2";
 pub const DAEMON_WEBHOOK_SIMULATE: &str = "daemon.webhook.simulate";
 pub const DAEMON_WEBHOOK_TEST: &str = "daemon.webhook.test";
 pub const DAEMON_CDN_REPORTS_PEEK: &str = "daemon.cdnReports.peek";
@@ -626,7 +636,7 @@ pub const CAPABILITY_CLIENT_UI_READY: &str = "client.uiReady";
 /// Client understands the notice-only event for a batch with one confirmed creation.
 pub const CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES: &str = "client.captureBatchNotices";
 
-/// 规范ALL_METHODS。
+/// 通用 RPC 分发目录，不含已退役的清空方法和仅限本机 IPC 的历史命令。
 pub const ALL_METHODS: &[&str] = &[
     SYSTEM_HELLO,
     SYSTEM_PING,
@@ -653,6 +663,10 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_EDIT_INFO,
     DAEMON_TASK_EDIT,
     DAEMON_TASK_DELETE,
+    DAEMON_TASK_RESULT_LIST,
+    DAEMON_TASK_RESULT_REMOVE,
+    DAEMON_TASK_RESULT_DECISION,
+    DAEMON_TASK_CHECK_DELIVERY,
     DAEMON_TASK_CLEAR_FILE,
     DAEMON_TASK_RESTART_FILE,
     DAEMON_TASK_PAUSE_ALL,
@@ -768,7 +782,6 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_SELECTION_UNSUBSCRIBE,
     DAEMON_SELECTION_RESOLVE,
     DAEMON_WEBHOOK_GET,
-    DAEMON_WEBHOOK_CLEAR_DELIVERIES,
     DAEMON_WEBHOOK_SIMULATE,
     DAEMON_WEBHOOK_TEST,
     DAEMON_CDN_REPORTS_PEEK,
@@ -1074,5 +1087,19 @@ pub fn dispatch_task_id_pointer(method: &str) -> Option<&'static str> {
         AGENT_LINK_DISPATCH => Some("/taskId"),
         AGENT_REMOTE_DISPATCH | AGENT_OFFLINE_CREATE => Some("/task/id"),
         _ => None,
+    }
+}
+
+#[test]
+fn webhook_rpc_catalog_distinguishes_general_methods_from_history_commands() {
+    for method in [
+        DAEMON_WEBHOOK_GET,
+        DAEMON_WEBHOOK_SIMULATE,
+        DAEMON_WEBHOOK_TEST,
+    ] {
+        assert_eq!(ALL_METHODS.iter().filter(|&&m| m == method).count(), 1);
+    }
+    for method in [DAEMON_WEBHOOK_CLEAR_DELIVERIES, AGENT_WEBHOOK_HISTORY] {
+        assert!(!ALL_METHODS.contains(&method));
     }
 }

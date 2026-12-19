@@ -1,5 +1,5 @@
 //! 「文件已存在」询问流程的行为测试：假宿主选择器驱动真实的 manager 序幕、
-//! 挂起/答复/重入状态机。下载目标指向只接受不应答的本机端口，任务不会真正落盘。
+//! 挂起/答复/重入状态机。下载目标使用本机回环服务。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,6 +141,24 @@ async fn fixture(
     }
 }
 
+async fn registered_fixture(
+    selector: Arc<dyn HostSelection>,
+    behavior: FileExistsBehavior,
+) -> (tempfile::TempDir, Fixture) {
+    let (root, db, dir) = Db::isolated_output().await;
+    let (mgr, done_rx) = fixture_manager(&db, &dir, 1, selector, behavior);
+    (
+        root,
+        Fixture {
+            mgr,
+            db,
+            done_rx,
+            dir,
+            base_url: hang_server().await,
+        },
+    )
+}
+
 fn fixture_manager(
     db: &Db,
     dir: &Path,
@@ -242,9 +260,9 @@ impl Fixture {
 }
 
 fn parked(mgr: &DownloadManager, id: &str) -> bool {
-    mgr.active_tasks
-        .get(id)
-        .is_some_and(|entry| mgr.is_awaiting_decision(id, entry.generation))
+    mgr.runs
+        .active_generation(id)
+        .is_some_and(|generation| mgr.runs.is_waiting(id, generation))
 }
 
 #[tokio::test]
@@ -254,7 +272,7 @@ async fn ask_without_subscriber_renames_without_parking() {
     fx.write_existing("a.bin", b"old");
     let id = fx.mgr.create_task(fx.spec("a.bin")).await.expect("create");
     fx.pump_until("task renamed and running", |mgr| {
-        mgr.active_tasks.contains_key(&id) && mgr.awaiting_decision.is_empty()
+        mgr.runs.active(&id) && !parked(mgr, &id)
     })
     .await;
     let name = {
@@ -299,7 +317,7 @@ async fn ask_parks_task_and_releases_slot_for_queued_task() {
         .expect("create b");
     assert!(fx.mgr.pending_queue.iter().any(|q| q.task_id == b));
     fx.pump_until("a parked and b started", |mgr| {
-        parked(mgr, &a) && mgr.active_tasks.contains_key(&b) && mgr.pending_queue.is_empty()
+        parked(mgr, &a) && mgr.runs.active(&b) && mgr.pending_queue.is_empty()
     })
     .await;
     assert_eq!(fx.status(&a).await, 0, "parked task keeps pending status");
@@ -339,7 +357,7 @@ async fn overwrite_answer_keeps_name_and_binds_decision() {
     fx.pump_until("parked", |mgr| parked(mgr, &id)).await;
     answers.send(FileExistsChoice::Overwrite).expect("answer");
     fx.pump_until("re-entered after answer", |mgr| {
-        !parked(mgr, &id) && mgr.active_tasks.contains_key(&id)
+        !parked(mgr, &id) && mgr.runs.active(&id)
     })
     .await;
     assert_eq!(fx.decision(&id).await, "overwrite");
@@ -349,6 +367,49 @@ async fn overwrite_answer_keeps_name_and_binds_decision() {
         std::fs::read(fx.dir.join("a.bin")).expect("old file"),
         b"old"
     );
+}
+
+#[tokio::test]
+async fn overwrite_answer_publishes_only_over_the_observed_version() {
+    let (selector, answers) = FakeSelector::new(true);
+    let (_root, mut fx) = registered_fixture(selector.clone(), FileExistsBehavior::Ask).await;
+    let (url, server) = checksum_fixture_server();
+    fx.base_url = url;
+    for (name, expected) in [
+        ("same.bin", "same.bin"),
+        ("swapped.bin", "swapped (1).bin"),
+        ("edited.bin", "edited (1).bin"),
+        ("linked.bin", "linked (1).bin"),
+    ] {
+        fx.write_existing(name, b"old");
+        let id = fx.mgr.create_task(fx.spec(name)).await.expect("create");
+        fx.pump_until("parked", |mgr| parked(mgr, &id)).await;
+        let path = fx.dir.join(name);
+        match name {
+            "swapped.bin" => {
+                std::fs::rename(&path, fx.dir.join("original.bin")).unwrap();
+                fx.write_existing(name, b"new");
+            }
+            "edited.bin" => fx.write_existing(name, b"new"),
+            "linked.bin" => std::fs::hard_link(&path, fx.dir.join("alias.bin")).unwrap(),
+            _ => {}
+        }
+        answers.send(FileExistsChoice::Overwrite).unwrap();
+        fx.pump_until_status(&id, 3).await;
+        assert_eq!(fx.name(&id).await, expected);
+        assert_eq!(std::fs::read(fx.dir.join(expected)).unwrap(), b"abc");
+        if name != expected {
+            let saved = if name == "linked.bin" { b"old" } else { b"new" };
+            assert_eq!(&std::fs::read(path).unwrap(), saved);
+        }
+    }
+    assert_eq!(selector.asked_count(), 4);
+    assert_eq!(std::fs::read(fx.dir.join("original.bin")).unwrap(), b"old");
+    assert_eq!(std::fs::read(fx.dir.join("alias.bin")).unwrap(), b"old");
+    server.abort();
+    assert!(server.await.expect_err("server aborted").is_cancelled());
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(&fx.dir).expect("cleanup");
 }
 
 #[tokio::test]
@@ -391,6 +452,12 @@ async fn skip_answer_adopts_existing_file_and_delete_recreate_keeps_it() {
 }
 
 fn checksum_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
+    observed_fixture_server(|_, _| {})
+}
+
+fn observed_fixture_server(
+    mut observe: impl FnMut(&str, bool) + Send + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind checksum server");
     listener
         .set_nonblocking(true)
@@ -403,19 +470,27 @@ fn checksum_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
         while let Ok((socket, _)) = listener.accept().await {
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
-            let head = match socket.read_line(&mut line).await {
+            let mut request = String::new();
+            match socket.read_line(&mut request).await {
                 Ok(0) | Err(_) => continue,
-                Ok(_) => line.starts_with("HEAD "),
-            };
+                Ok(_) => {}
+            }
+            let method = request.split_ascii_whitespace().next().expect("method");
+            let mut ranged = false;
             loop {
                 line.clear();
                 match socket.read_line(&mut line).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) if line == "\r\n" => break,
-                    Ok(_) => {}
+                    Ok(_) => {
+                        ranged |= line
+                            .split_once(':')
+                            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("range"));
+                    }
                 }
             }
-            let response: &[u8] = if head {
+            observe(method, ranged);
+            let response: &[u8] = if method == "HEAD" {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
             } else {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
@@ -538,7 +613,7 @@ async fn checksum_match_adopts_without_prompt_and_mismatch_cannot_skip() {
 #[tokio::test]
 async fn matching_checksum_does_not_override_rename_or_overwrite() {
     let (selector, _) = FakeSelector::new(true);
-    let mut fx = fixture("checksum_policies", 1, selector, FileExistsBehavior::Rename).await;
+    let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
     let (url, server) = checksum_fixture_server();
     fx.base_url = url;
     for (behavior, name, expected) in [
@@ -602,10 +677,8 @@ async fn recreated_redownload_keeps_fresh_bytes_despite_matching_local_files() {
         assert_eq!(task.file_name, expected);
         assert!(!task.duplicate_download);
         assert_eq!(std::fs::read(fx.dir.join(expected)).unwrap(), b"abc");
-        fx.pump_until("fresh task retired", |manager| {
-            !manager.active_tasks.contains_key(&id)
-        })
-        .await;
+        fx.pump_until("fresh task retired", |manager| !manager.runs.active(&id))
+            .await;
     }
     assert_eq!(std::fs::read(fx.dir.join("history.bin")).unwrap(), b"abc");
     server.abort();
@@ -624,10 +697,8 @@ async fn checksum_redownload_does_not_adopt_the_replacement_file() {
     spec.checksum = CHECKSUM.into();
     let id = fx.mgr.create_task(spec).await.expect("create");
     fx.pump_until_status(&id, 3).await;
-    fx.pump_until("adopted task retired", |mgr| {
-        !mgr.active_tasks.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("adopted task retired", |mgr| !mgr.runs.active(&id))
+        .await;
     std::fs::remove_file(fx.dir.join("match.bin")).expect("remove adopted file");
     assert!(
         fx.db
@@ -655,7 +726,7 @@ async fn checksum_redownload_does_not_adopt_the_replacement_file() {
 #[tokio::test]
 async fn redownload_does_not_delete_an_adopted_name() {
     let (selector, _answers) = FakeSelector::new(false);
-    let mut fx = fixture("adopted_restart", 1, selector, FileExistsBehavior::Skip).await;
+    let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Skip).await;
     let (url, server) = checksum_fixture_server();
     fx.base_url = url;
     fx.write_existing("adopted.bin", b"user file");
@@ -776,7 +847,7 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
             .checksum_preludes
             .insert(id.clone(), Arc::new(Mutex::new(ChecksumPartial::Unclaimed)));
         let (release, stopped) = tokio::sync::oneshot::channel();
-        fx.mgr.active_tasks.insert(
+        fx.mgr.runs.fixture_active().insert(
             id.clone(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -795,7 +866,11 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
         fx.write_existing("candidate.bin", b"abc");
         fx.write_existing(&partial, b"sibling data");
         let reserved = fx.dir.join(&partial);
-        lock_reserved(&fx.mgr.reserved_temp_paths).insert(reserved.clone());
+        let _held =
+            ReservedTempPath::acquire(&fx.mgr.reserved_temp_paths, reserved.clone(), false, false)
+                .await
+                .unwrap()
+                .unwrap();
         if batch {
             let outcome = fx
                 .mgr
@@ -814,7 +889,7 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
             std::fs::read(&reserved).expect("sibling partial"),
             b"sibling data"
         );
-        assert!(lock_reserved(&fx.mgr.reserved_temp_paths).contains(&reserved));
+        assert!(fx.mgr.reserved_temp_paths.contains(&reserved).await);
         release.send(()).expect("worker was not aborted");
         fx.mgr
             .delete_task(&id, true)
@@ -829,7 +904,7 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
             std::fs::read(&reserved).expect("sibling partial"),
             b"sibling data"
         );
-        assert!(lock_reserved(&fx.mgr.reserved_temp_paths).contains(&reserved));
+        assert!(fx.mgr.reserved_temp_paths.contains(&reserved).await);
         fx.mgr.shutdown().await;
         std::fs::remove_dir_all(&fx.dir).expect("cleanup");
     }
@@ -840,7 +915,7 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
 async fn delete_timeout_keeps_owned_partial_and_record_until_worker_exits() {
     async fn check(batch: bool) {
         let (selector, _answers) = FakeSelector::new(false);
-        let mut fx = fixture("delete_timeout", 1, selector, FileExistsBehavior::Rename).await;
+        let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
         let mut spec = fx.spec("owned.bin");
         spec.start_paused = true;
         let id = fx.mgr.create_task(spec).await.expect("create");
@@ -851,7 +926,7 @@ async fn delete_timeout_keeps_owned_partial_and_record_until_worker_exits() {
             .await
             .expect("register owned partial");
         let (release, stopped) = tokio::sync::oneshot::channel();
-        fx.mgr.active_tasks.insert(
+        fx.mgr.runs.fixture_active().insert(
             id.clone(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -911,8 +986,8 @@ async fn delete_timeout_keeps_owned_partial_and_record_until_worker_exits() {
             .expect("record kept");
         // 超时后不能停在「下载中」却没有 worker：转入暂停，等迟到的 TaskDone 收尾。
         assert_eq!(kept.status, 2);
-        assert!(!fx.mgr.active_tasks.contains_key(&id));
-        assert!(fx.mgr.pending_pauses.contains_key(&id));
+        assert!(!fx.mgr.runs.active(&id));
+        assert!(fx.mgr.runs.flushing(&id));
         assert_eq!(
             std::fs::read(fx.dir.join(&partial)).unwrap(),
             b"owned partial"
@@ -936,7 +1011,12 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     async fn check(batch: bool, cancel_first: bool) {
-        const SEGMENT: &[u8] = b"recorded segment";
+        const SEGMENT: &[u8] = &{
+            let mut packet = [0xff; 188];
+            let (header, _) = packet.split_at_mut(13);
+            header.copy_from_slice(&[0x47, 0x41, 0, 0x10, 0, 0, 1, 0xe0, 0, 178, 0x80, 0, 0]);
+            packet
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -967,7 +1047,7 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
         });
 
         let (selector, _answers) = FakeSelector::new(false);
-        let mut fx = fixture("hls_retry", 1, selector, FileExistsBehavior::Rename).await;
+        let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
         fx.base_url = base_url;
         let mut progress = fx.mgr.take_progress_rx().unwrap();
         let mut spec = fx.spec("live.ts");
@@ -981,10 +1061,9 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
         let done_tx = fx.mgr.done_tx.clone();
         let db = fx.db.clone();
         let old_id = id.clone();
-        fx.mgr.generation += 1;
-        let generation = fx.mgr.generation;
+        let generation = fx.mgr.runs.next_generation();
         let discard = CancellationToken::new();
-        fx.mgr.active_tasks.insert(
+        fx.mgr.runs.fixture_active().insert(
             id.clone(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
@@ -1058,7 +1137,6 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
         fx.mgr.shutdown().await;
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
-        std::fs::remove_dir_all(&fx.dir).unwrap();
     }
 
     tokio::join!(check(false, false), check(true, false), check(false, true));
@@ -1086,7 +1164,7 @@ async fn check_cancelled_hls_stop(delete: bool) {
     let worker_discard = discard.clone();
     let (release, released) = tokio::sync::oneshot::channel();
     let (exited, mut exit) = tokio::sync::oneshot::channel();
-    fx.mgr.active_tasks.insert(
+    fx.mgr.runs.fixture_active().insert(
         id.clone(),
         ActiveTaskEntry {
             site_user_agent_rules: None,
@@ -1165,13 +1243,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
     }
 
     let (selector, _answers) = FakeSelector::new(false);
-    let mut fx = fixture(
-        "checksum_delete_retry",
-        1,
-        selector,
-        FileExistsBehavior::Rename,
-    )
-    .await;
+    let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
     let mut spec = fx.spec("owned.bin");
     spec.checksum = CHECKSUM.into();
     spec.start_paused = true;
@@ -1179,8 +1251,11 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
     let partial = format!("owned.bin{}", downloader::TEMP_EXT);
     fx.write_existing(&partial, b"owned");
     let path = fx.dir.join(partial);
-    let reservation = ReservedTempPath::try_new(&fx.mgr.reserved_temp_paths, path.clone())
-        .expect("reserve partial");
+    let reservation =
+        ReservedTempPath::acquire(&fx.mgr.reserved_temp_paths, path.clone(), false, false)
+            .await
+            .unwrap()
+            .expect("reserve partial");
     let claim = Arc::new(Mutex::new(ChecksumPartial::Reserved {
         reservation,
         hls_http_fallback: false,
@@ -1205,7 +1280,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
     } else {
         tokio::spawn(async move { stopped.await.expect("release worker") })
     };
-    fx.mgr.active_tasks.insert(
+    fx.mgr.runs.fixture_active().insert(
         id.clone(),
         ActiveTaskEntry {
             site_user_agent_rules: None,
@@ -1258,7 +1333,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
     // or it joins the worker itself while processing the delete request.
     if worker_exits && !batch {
         token.cancel();
-        fx.pump_until("worker exited", |mgr| !mgr.active_tasks.contains_key(&id))
+        fx.pump_until("worker exited", |mgr| !mgr.runs.active(&id))
             .await;
     }
     let first_failed = if batch {
@@ -1284,7 +1359,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
     assert!(fx.db.load_task_by_id(&id).await.expect("load").is_some());
     assert_eq!(std::fs::read(&path).expect("partial remains"), b"owned");
     assert!(
-        lock_reserved(&fx.mgr.reserved_temp_paths).contains(&path),
+        fx.mgr.reserved_temp_paths.contains(&path).await,
         "the live worker or unresolved identity must keep the reservation"
     );
     if !worker_exits {
@@ -1301,7 +1376,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
         fx.mgr.delete_task(&id, false).await.expect("retry delete");
     }
     assert!(!path.exists(), "retry must remove the original partial");
-    assert!(!lock_reserved(&fx.mgr.reserved_temp_paths).contains(&path));
+    assert!(!fx.mgr.reserved_temp_paths.contains(&path).await);
     assert!(fx.db.load_task_by_id(&id).await.expect("load").is_none());
     fx.mgr.shutdown().await;
     std::fs::remove_dir_all(&fx.dir).expect("cleanup");
@@ -1311,13 +1386,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
 async fn checksum_task_with_zero_recorded_bytes_cleans_its_own_partial() {
     async fn check(batch: bool) {
         let (selector, _answers) = FakeSelector::new(false);
-        let mut fx = fixture(
-            "checksum_zero_bytes",
-            1,
-            selector,
-            FileExistsBehavior::Rename,
-        )
-        .await;
+        let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
         // Keep the metadata request inside the startup prelude under test control.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1371,7 +1440,7 @@ async fn checksum_task_with_zero_recorded_bytes_cleans_its_own_partial() {
         fx.mgr.pause_task(&id).await;
         release_tx.send(()).expect("release probe");
         fx.pump_until("retry stopped", |mgr| {
-            !mgr.active_tasks.contains_key(&id) && !mgr.pending_pauses.contains_key(&id)
+            !mgr.runs.active(&id) && !mgr.runs.flushing(&id)
         })
         .await;
         server.await.expect("server stopped");
@@ -1394,6 +1463,56 @@ async fn checksum_task_with_zero_recorded_bytes_cleans_its_own_partial() {
         std::fs::remove_dir_all(&fx.dir).expect("cleanup");
     }
     tokio::join!(check(false), check(true));
+}
+
+#[tokio::test]
+async fn ordinary_resume_needs_the_exact_slot_and_clear_move_journals() {
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("resume_moves", 1, selector, FileExistsBehavior::Rename).await;
+    fx.mgr.set_max_auto_retries(0);
+    let (url, server) = checksum_fixture_server();
+    fx.base_url = url;
+    let mut spec = fx.spec("owned.bin");
+    spec.start_paused = true;
+    let id = fx.mgr.create_task(spec).await.unwrap();
+    let partial = format!("owned.bin{}", downloader::TEMP_EXT);
+    let path = fx.dir.join(&partial);
+    fx.write_existing(&partial, b"");
+    fx.db.record_http_partial(&id, &partial).await.unwrap();
+    let other = ReservedTempPath::acquire(&fx.mgr.reserved_temp_paths, path.clone(), false, false)
+        .await
+        .unwrap()
+        .unwrap();
+    fx.mgr.resume_task(&id).await;
+    fx.pump_until_status(&id, 4).await;
+    assert_eq!(fx.name(&id).await, "owned.bin");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    assert!(!fx.dir.join("owned.bin").exists());
+    drop(other);
+
+    let key = crate::task_edit::storage::MovePlan::journal_key("editing");
+    let old = fx.dir.join("old");
+    let target = fx.dir.join("owned.bin");
+    std::fs::write(&old, b"keep").unwrap();
+    let journal = serde_json::json!({
+        "task_id":"editing", "old_dir":fx.dir, "old_name":"old",
+        "new_dir":fx.dir, "new_name":"owned.bin", "pairs":[[old, target]], "created":[]
+    });
+    fx.db.set_config(&key, &journal.to_string()).await.unwrap();
+    fx.mgr.resume_task(&id).await;
+    fx.pump_until_status(&id, 4).await;
+    assert!(!target.exists());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    assert_eq!(std::fs::read(old).unwrap(), b"keep");
+    fx.db.delete_config(&key).await.unwrap();
+    fx.mgr.resume_task(&id).await;
+    fx.pump_until_status(&id, 3).await;
+    assert_eq!(std::fs::read(target).unwrap(), b"abc");
+    assert!(!path.exists());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).unwrap();
 }
 
 #[tokio::test]
@@ -1434,13 +1553,7 @@ async fn resume_keeps_the_name_of_a_registered_zero_byte_partial() {
 #[tokio::test]
 async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
     let (selector, _answers) = FakeSelector::new(false);
-    let mut fx = fixture(
-        "delete_during_restart_claim",
-        1,
-        selector,
-        FileExistsBehavior::Rename,
-    )
-    .await;
+    let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
     let mut spec = fx.spec("candidate.bin");
     spec.start_paused = true;
     let id = fx
@@ -1490,7 +1603,7 @@ async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
             .await
             .expect("persist the new path's checkpoint");
     });
-    fx.mgr.active_tasks.insert(
+    fx.mgr.runs.fixture_active().insert(
         id.clone(),
         ActiveTaskEntry {
             site_user_agent_rules: None,
@@ -1521,7 +1634,7 @@ async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
 async fn checksum_task_does_not_reuse_or_remove_a_replaced_partial() {
     async fn check(restart: bool) {
         let (selector, _answers) = FakeSelector::new(false);
-        let mut fx = fixture("checksum_replaced", 1, selector, FileExistsBehavior::Rename).await;
+        let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
         let (url, server) = checksum_fixture_server();
         fx.base_url = url;
         let mut spec = fx.spec("shared.bin");
@@ -1557,7 +1670,7 @@ async fn checksum_task_does_not_reuse_or_remove_a_replaced_partial() {
             std::fs::read(fx.dir.join("shared (1).bin")).expect("read new result"),
             b"abc"
         );
-        fx.pump_until("worker retired", |mgr| !mgr.active_tasks.contains_key(&id))
+        fx.pump_until("worker retired", |mgr| !mgr.runs.active(&id))
             .await;
         fx.mgr.delete_task(&id, true).await.expect("delete result");
         assert!(!fx.dir.join("shared (1).bin").exists());
@@ -1634,7 +1747,7 @@ async fn checksum_delete_preserves_a_replaced_partial_despite_a_checkpoint() {
 #[tokio::test]
 async fn checksum_task_without_claim_or_checkpoint_preserves_same_name_partial() {
     let (selector, _answers) = FakeSelector::new(false);
-    let mut fx = fixture("checksum_no_claim", 1, selector, FileExistsBehavior::Rename).await;
+    let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
     let (url, server) = checksum_fixture_server();
     fx.base_url = url;
 
@@ -1663,7 +1776,7 @@ async fn checksum_task_without_claim_or_checkpoint_preserves_same_name_partial()
                     std::fs::read(fx.dir.join(chosen)).expect("new file"),
                     b"abc"
                 );
-                fx.pump_until("worker retired", |mgr| !mgr.active_tasks.contains_key(&id))
+                fx.pump_until("worker retired", |mgr| !mgr.runs.active(&id))
                     .await;
             }
             "delete" => fx.mgr.delete_task(&id, true).await.expect("delete"),
@@ -1800,11 +1913,7 @@ async fn check_hls_fallback_resume(restart: bool) {
                 }
                 plain_gets += 1;
                 match plain_gets {
-                    1 => socket
-                        .write_all(&body)
-                        .await
-                        .expect("non-playlist response"),
-                    2 => {
+                    1 => {
                         socket
                             .write_all(&body[..PREFIX])
                             .await
@@ -1838,10 +1947,8 @@ async fn check_hls_fallback_resume(restart: bool) {
     .await
     .expect("HTTP fallback wrote a resumable prefix");
     fx.mgr.pause_task(&id).await;
-    fx.pump_until("fallback paused", |mgr| {
-        !mgr.pending_pauses.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("fallback paused", |mgr| !mgr.runs.flushing(&id))
+        .await;
     let paused = fx
         .db
         .load_task_by_id(&id)
@@ -1891,10 +1998,8 @@ async fn check_hls_fallback_resume(restart: bool) {
         std::fs::read(fx.dir.join("data.m3u8")).expect("sibling"),
         b"sibling"
     );
-    fx.pump_until("fallback retired", |mgr| {
-        !mgr.active_tasks.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("fallback retired", |mgr| !mgr.runs.active(&id))
+        .await;
     server.abort();
     assert!(server.await.expect_err("server aborted").is_cancelled());
     fx.mgr.shutdown().await;
@@ -1909,10 +2014,8 @@ async fn cancel_answer_pauses_and_resume_asks_again() {
     let id = fx.mgr.create_task(fx.spec("a.bin")).await.expect("create");
     fx.pump_until("parked", |mgr| parked(mgr, &id)).await;
     answers.send(FileExistsChoice::Cancel).expect("answer");
-    fx.pump_until("paused after cancel", |mgr| {
-        !mgr.active_tasks.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("paused after cancel", |mgr| !mgr.runs.active(&id))
+        .await;
     assert_eq!(fx.status(&id).await, 2);
     assert_eq!(fx.decision(&id).await, "");
 
@@ -1931,11 +2034,110 @@ async fn pause_during_wait_ignores_late_answer() {
     fx.mgr.pause_task(&id).await;
     // 暂停取消了等待中的询问；迟到的答复不会被任何人消费，也不得改动任务。
     answers.send(FileExistsChoice::Overwrite).expect("answer");
-    fx.pump_until("pause flushed", |mgr| mgr.pending_pauses.is_empty())
+    fx.pump_until("pause flushed", |mgr| mgr.runs.test_pauses().is_empty())
         .await;
     assert_eq!(fx.status(&id).await, 2);
     assert_eq!(fx.decision(&id).await, "");
-    assert!(!fx.mgr.active_tasks.contains_key(&id));
+    assert!(!fx.mgr.runs.active(&id));
+}
+
+#[tokio::test]
+async fn first_get_after_resume_preserves_unknown_size_hint() {
+    check_first_get_after_resume(-1, false).await;
+}
+
+#[tokio::test]
+async fn first_get_after_resume_preserves_queued_hint() {
+    check_first_get_after_resume(-1, true).await;
+}
+
+#[tokio::test]
+async fn first_get_after_resume_preserves_known_size_hint() {
+    check_first_get_after_resume(3, false).await;
+}
+
+#[tokio::test]
+async fn first_get_after_resume_without_hint_probes_before_asking() {
+    check_first_get_after_resume(0, false).await;
+}
+
+async fn check_first_get_after_resume(hint: i64, pause_in_queue: bool) {
+    let (selector, answers) = FakeSelector::new(true);
+    let (_root, mut fx) = registered_fixture(selector.clone(), FileExistsBehavior::Ask).await;
+    // 先用不应答的端口占住唯一槽位，目标链接的请求单独计数。
+    let blocker = if pause_in_queue {
+        Some(
+            fx.mgr
+                .create_task(fx.spec("busy.bin"))
+                .await
+                .expect("occupy slot"),
+        )
+    } else {
+        None
+    };
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let (url, server) = observed_fixture_server(move |method, ranged| {
+        tx.send((method == "GET", ranged)).expect("record request");
+    });
+    fx.base_url = url;
+    fx.write_existing("a.bin", b"mine");
+    let mut spec = fx.spec("a.bin");
+    spec.start_paused = !pause_in_queue;
+    spec.hint_file_size = hint;
+    spec.segments = 1;
+    let id = fx.mgr.create_task(spec).await.expect("create");
+    if let Some(blocker) = blocker {
+        assert!(fx.mgr.pending_queue.iter().any(|q| q.task_id == id));
+        fx.mgr.pause_task(&id).await;
+        fx.mgr.pause_task(&blocker).await;
+        fx.pump_until("slot released", |mgr| {
+            !mgr.runs.active(&blocker) && mgr.runs.test_pauses().is_empty()
+        })
+        .await;
+    }
+    assert_eq!(fx.status(&id).await, 2);
+    // A paused ordinary URL gets one background HEAD. Separate it from the
+    // resume probe; hinted URLs must still be untouched until the answer.
+    if hint == 0 {
+        let meta = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .expect("paused metadata probe");
+        assert_eq!(meta, Some((false, false)));
+    }
+    assert!(requests.is_empty());
+    fx.mgr.resume_task(&id).await;
+    fx.pump_until("file conflict prompt", |mgr| {
+        parked(mgr, &id) && selector.asked_count() == 1
+    })
+    .await;
+    let incoming = selector.asked.lock().expect("asked")[0].incoming_size;
+    assert_eq!(incoming, (hint >= 0).then_some(3));
+    assert_eq!(requests.is_empty(), hint != 0, "requests before prompt");
+
+    answers.send(FileExistsChoice::Rename).expect("rename");
+    fx.pump_until_status(&id, 3).await;
+    fx.pump_until("download retired", |mgr| !mgr.runs.active(&id))
+        .await;
+    assert_eq!(selector.asked_count(), 1);
+    assert_eq!(
+        std::fs::read(fx.dir.join("a.bin")).expect("original"),
+        b"mine"
+    );
+    assert_eq!(
+        std::fs::read(fx.dir.join("a (1).bin")).expect("output"),
+        b"abc"
+    );
+    fx.mgr.shutdown().await;
+    server.abort();
+    match server.await {
+        Err(error) if error.is_cancelled() => {}
+        result => panic!("fixture server stopped unexpectedly: {result:?}"),
+    }
+    if hint != 0 {
+        let (is_get, ranged) = requests.try_recv().expect("body GET");
+        assert!(is_get && !ranged, "expected an ordinary GET without Range");
+        assert!(requests.is_empty(), "unexpected second request");
+    }
 }
 
 #[tokio::test]
@@ -2379,13 +2581,7 @@ async fn missing_registered_outputs_never_claim_destination_files() {
     use crate::task_edit::{EditTask, snapshot};
 
     let (selector, _answers) = FakeSelector::new(false);
-    let mut fx = fixture(
-        "missing_registered",
-        1,
-        selector,
-        FileExistsBehavior::Rename,
-    )
-    .await;
+    let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
     let occupied = fx.dir.join("occupied");
     let next = fx.dir.join("next");
     std::fs::create_dir(&occupied).unwrap();
@@ -2439,7 +2635,7 @@ async fn missing_registered_outputs_never_claim_destination_files() {
 #[tokio::test]
 async fn hls_delete_only_removes_registered_audio_outputs() {
     let (selector, _answers) = FakeSelector::new(false);
-    let mut fx = fixture("audio_cleanup", 1, selector, FileExistsBehavior::Rename).await;
+    let (_root, mut fx) = registered_fixture(selector, FileExistsBehavior::Rename).await;
     for batch in [false, true] {
         for registered in [false, true] {
             let mut spec = fx.spec("clip.ts");

@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 
+mod ownership;
+mod rollback;
+pub(crate) use ownership::EditFence;
 pub(crate) mod storage;
 
 /// Browser provenance is display-only; it never becomes a request header or credentials.
@@ -61,6 +64,9 @@ pub struct TaskProperties {
     pub scheduled_at: i64,
     /// Reference to this task's own protected request material (never projected).
     pub(crate) credential_ref: String,
+    /// A successful save advances the owner even when the values change back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) edit_id: Option<[u8; 16]>,
     /// An explicit Re-download must not adopt any local artifact, including after a restart.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) fresh_download: bool,
@@ -204,13 +210,16 @@ pub(crate) async fn request_context(
     Ok((cookies, referrer, headers))
 }
 
-pub(crate) fn revision(
+fn revision(
     task: &TaskInfo,
     context: &(String, String, HashMap<String, String>),
+    fence: &EditFence,
 ) -> Result<String, DbError> {
     // Sort headers before hashing: HashMap iteration must not create false conflicts.
     let ordered: std::collections::BTreeMap<_, _> = context.2.iter().collect();
     let bytes = serde_json::to_vec(&(
+        &fence.request,
+        fence.request_revision,
         &task.file_name,
         &task.save_dir,
         &task.proxy_url,
@@ -248,7 +257,8 @@ pub async fn storage_move(
         .await
         .map_err(|e| format!("credentials: {e:#}"))?;
     Ok(Some(EditTask {
-        expected_revision: revision(&task, &context).map_err(|e| format!("db: {e:#}"))?,
+        expected_revision: revision(&task, &context, &EditFence::load(db, &task, false).await?)
+            .map_err(|e| format!("db: {e:#}"))?,
         task_id: task.task_id,
         save_dir: Some(save_dir.to_owned()),
         ..Default::default()
@@ -265,7 +275,8 @@ pub async fn snapshot(db: &Db, task_id: &str) -> Result<EditSnapshot, String> {
     let context = stored_context(db, &task)
         .await
         .map_err(|e| format!("credentials: {e:#}"))?;
-    let revision = revision(&task, &context).map_err(|e| format!("db: {e:#}"))?;
+    let revision = revision(&task, &context, &EditFence::load(db, &task, false).await?)
+        .map_err(|e| format!("db: {e:#}"))?;
     let mut capabilities = capabilities(&task);
     if task.status == 3
         && db.get_exists_decision(task_id).await.map_or(true, |value| {
@@ -281,6 +292,8 @@ pub async fn snapshot(db: &Db, task_id: &str) -> Result<EditSnapshot, String> {
             *value = SECRET_MASK.into();
         }
     }
+    let mut properties = task.properties;
+    properties.edit_id = None;
     Ok(EditSnapshot {
         task_id: task.task_id,
         url: if task.origin_url.is_empty() {
@@ -293,7 +306,7 @@ pub async fn snapshot(db: &Db, task_id: &str) -> Result<EditSnapshot, String> {
         file_name: task.file_name,
         proxy_url: task.proxy_url,
         segments: task.segments,
-        properties: task.properties,
+        properties,
         headers,
         cookies_configured: !context.0.is_empty(),
         capabilities,
@@ -330,15 +343,51 @@ pub(crate) fn protect_request_context(
     })
 }
 
+#[derive(Default)]
+struct PreparedHeaders {
+    values: HashMap<String, String>,
+    user_agent_changed: bool,
+}
+
+fn header_user_agent(headers: &HashMap<String, String>) -> Option<&str> {
+    headers.iter().find_map(|(name, value)| {
+        name.eq_ignore_ascii_case("user-agent")
+            .then_some(value.as_str())
+    })
+}
+
 pub(crate) struct PreparedEdit {
+    fence: EditFence,
     pub original: TaskInfo,
     pub updated: TaskInfo,
     pub cookies: String,
-    pub referrer: String,
-    pub headers: HashMap<String, String>,
+    headers: PreparedHeaders,
     pub profile: Option<auth::AuthProfile>,
+    context_changed: bool,
     pub reconnect: bool,
     pub relocate: bool,
+}
+
+impl PreparedEdit {
+    pub(crate) async fn rename(db: &Db, original: TaskInfo, name: &str) -> Result<Self, String> {
+        let relocate = !original.file_clear_state.retains_path_only();
+        let fence = EditFence::load(db, &original, relocate).await?;
+        let mut updated = original.clone();
+        updated.file_name = name.to_owned();
+        updated.properties.name_explicit = true;
+        updated.properties.edit_id = Some(*uuid::Uuid::new_v4().as_bytes());
+        Ok(Self {
+            fence,
+            original,
+            updated,
+            cookies: String::new(),
+            headers: PreparedHeaders::default(),
+            profile: None,
+            context_changed: false,
+            reconnect: false,
+            relocate,
+        })
+    }
 }
 
 /// Validate every field before interrupting a transfer or creating any files.
@@ -348,10 +397,22 @@ pub(crate) async fn prepare(db: &Db, patch: EditTask) -> Result<PreparedEdit, St
         .await
         .map_err(|e| format!("db: {e:#}"))?
         .ok_or("not-found")?;
+    let moving = !original.file_clear_state.retains_path_only()
+        && (patch
+            .file_name
+            .as_ref()
+            .is_some_and(|name| name.trim() != original.file_name)
+            || patch
+                .save_dir
+                .as_ref()
+                .is_some_and(|dir| dir.trim() != original.save_dir));
+    let fence = EditFence::load(db, &original, moving).await?;
     let context = stored_context(db, &original)
         .await
         .map_err(|e| format!("credentials: {e:#}"))?;
-    if revision(&original, &context).map_err(|e| format!("db: {e:#}"))? != patch.expected_revision {
+    if revision(&original, &context, &fence).map_err(|e| format!("db: {e:#}"))?
+        != patch.expected_revision
+    {
         return Err("edit-conflict".into());
     }
     let caps = capabilities(&original);
@@ -369,8 +430,11 @@ pub(crate) async fn prepare(db: &Db, patch: EditTask) -> Result<PreparedEdit, St
         return Err("field-unsupported".into());
     }
     let mut updated = original.clone();
-    let old_context = context.clone();
-    let (mut cookies, referrer, mut headers) = context;
+    updated.properties.edit_id = Some(*uuid::Uuid::new_v4().as_bytes());
+    let (mut cookies, _, mut headers) = context;
+    let old_context =
+        (patch.cookies.is_some() || patch.headers.is_some() || patch.user_agent.is_some())
+            .then(|| (cookies.clone(), headers.clone()));
     if let Some(value) = patch.file_name {
         let value = value.trim();
         if value.is_empty()
@@ -494,29 +558,42 @@ pub(crate) async fn prepare(db: &Db, patch: EditTask) -> Result<PreparedEdit, St
         }
         updated.properties.scheduled_at = value;
     }
+    // A complete editor form can round-trip a learned UA under a different
+    // header spelling. Only a change of value or task override takes ownership.
+    let user_agent_changed = original.properties.user_agent != updated.properties.user_agent
+        || old_context.as_ref().is_some_and(|(_, old_headers)| {
+            header_user_agent(old_headers) != header_user_agent(&headers)
+        });
+    let context_changed = old_context
+        .is_some_and(|(old_cookies, old_headers)| old_cookies != cookies || old_headers != headers);
     let reconnect = original.proxy_url != updated.proxy_url
         || original.segments != updated.segments
-        || original.properties.user_agent != updated.properties.user_agent
+        || user_agent_changed
         || original.properties.auth_ref != updated.properties.auth_ref
-        || old_context.0 != cookies
-        || old_context.1 != referrer
-        || old_context.2 != headers;
-    let relocate = !original.file_clear_state.retains_path_only()
-        && (original.save_dir != updated.save_dir || original.file_name != updated.file_name);
-    let profile = protect_request_context(&updated, &mut cookies, &mut headers);
-    updated.properties.credential_ref = profile
-        .as_ref()
-        .map(|profile| profile.auth_ref.clone())
-        .unwrap_or_default();
+        || context_changed;
+    let profile = if context_changed {
+        let profile = protect_request_context(&updated, &mut cookies, &mut headers);
+        updated.properties.credential_ref = profile
+            .as_ref()
+            .map(|profile| profile.auth_ref.clone())
+            .unwrap_or_default();
+        profile
+    } else {
+        None
+    };
     Ok(PreparedEdit {
+        fence,
         original,
         updated,
         cookies,
-        referrer,
-        headers,
+        headers: PreparedHeaders {
+            values: headers,
+            user_agent_changed,
+        },
         profile,
+        context_changed,
         reconnect,
-        relocate,
+        relocate: moving,
     })
 }
 
@@ -547,10 +624,22 @@ pub(crate) fn validate_proxy(value: &str) -> Result<(), String> {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TaskEditCommitError {
+    #[error("edit-conflict")]
+    Conflict,
     #[error(transparent)]
     Rejected(#[from] DbError),
     #[error(transparent)]
     Unconfirmed(sqlx::Error),
+}
+
+impl TaskEditCommitError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Conflict => "edit-conflict".into(),
+            Self::Rejected(error) => format!("db: {error:#}"),
+            Self::Unconfirmed(error) => format!("db: {error:#}; task edit commit unconfirmed"),
+        }
+    }
 }
 
 impl Db {
@@ -558,29 +647,23 @@ impl Db {
         &self,
         edit: &PreparedEdit,
         plan: Option<&mut storage::MovePlan>,
-    ) -> Result<(), TaskEditCommitError> {
+    ) -> Result<EditFence, TaskEditCommitError> {
         if let Some(plan) = plan.filter(|plan| !plan.pairs.is_empty()) {
             #[cfg(feature = "bt")]
-            let flat_handoff = if let Some((key, old, new)) = plan
+            let flat_handoff = plan
                 .flat
                 .replacement(self, &edit.updated.task_id, &plan.old_dir, &plan.new_dir)
                 .await
-                .map_err(DbError::InvalidConfig)?
-            {
-                let cleanup = plan
-                    .arm_flat_cleanup()
-                    .map_err(|e| DbError::InvalidConfig(format!("move journal: {e}")))?;
-                Some((key, old, new, cleanup))
-            } else {
-                None
-            };
-            plan.verify_raw_video().await?;
+                .map_err(DbError::InvalidConfig)?;
+            plan.verify_publication().await?;
             let mut write = self.durable_storage_write().await?;
             let result = async {
                 let mut tx = write.begin().await.map_err(DbError::from)?;
+                edit.check_transaction(&mut tx).await?;
+                let journal = plan.commit_journal(&mut tx, edit).await?;
                 Self::apply_task_edit(&mut tx, edit, Some(plan)).await?;
                 #[cfg(feature = "bt")]
-                if let Some((key, old, new, cleanup)) = flat_handoff {
+                if let Some((key, old, new)) = flat_handoff {
                     let updated =
                         sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
                             .bind(new)
@@ -595,19 +678,13 @@ impl Db {
                         )
                         .into());
                     }
-                    let armed = sqlx::query("UPDATE config SET value = $1 WHERE key = $2")
-                        .bind(cleanup)
-                        .bind(plan.key())
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(DbError::from)?;
-                    if armed.rows_affected() != 1 {
-                        return Err(
-                            DbError::InvalidConfig("missing task edit journal".into()).into()
-                        );
-                    }
                 }
-                tx.commit().await.map_err(TaskEditCommitError::Unconfirmed)
+                let committed = EditFence::read(&mut tx, &edit.updated, true, false).await?;
+                tx.commit()
+                    .await
+                    .map_err(TaskEditCommitError::Unconfirmed)?;
+                plan.accept_journal(journal);
+                Ok(committed)
             }
             .await;
             // Restore the checked-out connection without losing the
@@ -615,9 +692,23 @@ impl Db {
             return write.finish(Ok(result)).await?;
         }
 
-        let mut tx = self.pool().begin().await.map_err(DbError::from)?;
+        let mut tx = self.begin_write().await.map_err(DbError::from)?;
+        edit.check_transaction(&mut tx).await?;
+        if sqlx::query_scalar::<_, i32>("SELECT 1 FROM config WHERE key = $1")
+            .bind(storage::MovePlan::journal_key(&edit.original.task_id))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(DbError::from)?
+            .is_some()
+        {
+            return Err(TaskEditCommitError::Conflict);
+        }
         Self::apply_task_edit(&mut tx, edit, None).await?;
-        tx.commit().await.map_err(TaskEditCommitError::Unconfirmed)
+        let committed = EditFence::read(&mut tx, &edit.updated, edit.relocate, false).await?;
+        tx.commit()
+            .await
+            .map_err(TaskEditCommitError::Unconfirmed)?;
+        Ok(committed)
     }
 
     async fn apply_task_edit(
@@ -627,7 +718,10 @@ impl Db {
     ) -> Result<(), DbError> {
         let props = serde_json::to_string(&edit.updated.properties)
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
-        let headers = serde_json::to_string(&edit.headers)
+        let headers = edit
+            .context_changed
+            .then(|| serde_json::to_string(&edit.headers.values))
+            .transpose()
             .map_err(|_| DbError::InvalidConfig("task headers encoding failed".into()))?;
         let name_changed = edit.original.file_name != edit.updated.file_name;
         let dir_changed = edit.original.save_dir != edit.updated.save_dir;
@@ -638,16 +732,19 @@ impl Db {
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
             save_dir = CASE WHEN $12 THEN $2 ELSE save_dir END,
             proxy_url = $3, segments = $4, edit_properties = $5,
-            cookies = $6, referrer = $7, extra_headers = $8,
+            cookies = CASE WHEN $7 THEN $6 ELSE cookies END,
+            extra_headers = CASE WHEN $7 THEN $8 ELSE extra_headers END,
+            request_automatic = CASE WHEN $15 THEN request_automatic & ~1 ELSE request_automatic END,
             exists_decision = CASE WHEN NOT ($11 OR $12)
                 OR (status = 3 AND exists_decision IN ($13, $14)) THEN exists_decision ELSE '' END,
             bt_download_limit_bps = $9
             WHERE id = $10 RETURNING http_partial_name, audio_partial_name")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)
-            .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(&edit.referrer).bind(headers)
+            .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(edit.context_changed).bind(headers)
             .bind(edit.updated.bt_download_limit_bps).bind(&edit.updated.task_id)
             .bind(name_changed).bind(dir_changed)
             .bind(ExistsDecision::Skip.as_db()).bind(ExistsDecision::Reuse.as_db())
+            .bind(edit.headers.user_agent_changed)
             .fetch_one(&mut **tx).await?;
         if name_changed || dir_changed {
             let dir = Path::new(&edit.original.save_dir);
@@ -711,8 +808,34 @@ impl Db {
             }
         }
         if let Some(profile) = &edit.profile {
-            insert_inline_credential(tx, profile).await?;
-        } else if !edit.original.properties.credential_ref.is_empty()
+            if edit.original.properties.credential_ref.is_empty() {
+                // The editor never read a previous owner for this key. An intervening
+                // credential installation cannot be replaced by the old receipt.
+                let key = format!("plugin.{}.auth.{}", profile.plugin_id, profile.site);
+                let value = serde_json::to_string(profile).map_err(|_| {
+                    DbError::InvalidConfig("task credentials encoding failed".into())
+                })?;
+                let inserted = sqlx::query(
+                    "INSERT INTO config (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+                )
+                .bind(key)
+                .bind(value)
+                .execute(&mut **tx)
+                .await?;
+                if inserted.rows_affected() != 1 {
+                    return Err(DbError::InvalidConfig(
+                        "task credential owner changed".into(),
+                    ));
+                }
+            } else if profile.auth_ref == edit.original.properties.credential_ref {
+                insert_inline_credential(tx, profile).await?;
+            } else {
+                return Err(DbError::InvalidConfig(
+                    "task credential origin changed".into(),
+                ));
+            }
+        } else if edit.context_changed
+            && !edit.original.properties.credential_ref.is_empty()
             && let Some((id, site)) = edit.original.properties.credential_ref.split_once("::")
         {
             sqlx::query("DELETE FROM config WHERE key = $1")
@@ -775,5 +898,168 @@ fn capabilities(task: &TaskInfo) -> EditCapabilities {
         rename: !bt,
         segments: !bt && !completed,
         schedule: !completed,
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::{Db, EditTask, TaskEditCommitError, prepare, snapshot};
+    use crate::db::request_adaptation::{Agent, Outcome, Patch};
+
+    const ID: &str = "request-edit";
+
+    async fn learned_request(db: &Db) -> anyhow::Result<Db> {
+        db.insert_task(
+            ID,
+            "https://example.org/file",
+            "file",
+            "",
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let run = db.claim_run(ID, 1).await?;
+        adapt(&run, Agent::Neutral).await?;
+        Ok(run)
+    }
+
+    async fn adapt(run: &Db, agent: Agent) -> anyhow::Result<()> {
+        let patch = Patch {
+            agent,
+            inferred_origin: Some("https://example.org/"),
+        };
+        assert!(matches!(
+            run.save_request_patch(ID, patch).await?,
+            Outcome::Saved
+        ));
+        Ok(())
+    }
+
+    async fn header_edit(db: &Db) -> anyhow::Result<EditTask> {
+        let mut view = snapshot(db, ID).await.map_err(anyhow::Error::msg)?;
+        view.headers.insert("X-Task".into(), "added".into());
+        Ok(EditTask {
+            task_id: ID.into(),
+            expected_revision: view.revision,
+            headers: Some(view.headers),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn unrelated_header_edit_preserves_learned_fields_across_stop_and_reopen()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        {
+            let (db, _guard) = Db::open_exclusive(temp.path()).await?;
+            let run = learned_request(&db).await?;
+            let mut edit = prepare(&db, header_edit(&db).await?)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            run.update_task_status(ID, 2, "").await?;
+            run.release_run().await?;
+            assert!(
+                edit.can_restore(&db, true)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+            );
+            let paused = db.load_task_by_id(ID).await?.unwrap();
+            edit.freeze_layout(&db, paused, true)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            db.commit_task_edit(&edit, None).await?;
+            db.close().await;
+        }
+        let (db, _guard) = Db::open_exclusive(temp.path()).await?;
+        let run = db.claim_run(ID, 2).await?;
+        assert_eq!(run.automatic_request_fields(), (true, true));
+        let view = snapshot(&db, ID).await.map_err(anyhow::Error::msg)?;
+        assert_eq!(view.headers["x-task"], "added");
+        assert_eq!(view.headers["user-agent"], crate::downloader::DEFAULT_UA);
+        run.release_run().await?;
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_ua_replacement_or_removal_keeps_automatic_referrer() -> anyhow::Result<()> {
+        for task_override in [false, true] {
+            let db = Db::connect("sqlite::memory:").await?;
+            learned_request(&db).await?.release_run().await?;
+            let mut patch = header_edit(&db).await?;
+            if task_override {
+                patch.headers = None;
+                patch.user_agent = Some("Override".into());
+            } else {
+                patch.headers = Some([("uSeR-AgEnT".into(), "Edited".into())].into());
+            }
+            let edit = prepare(&db, patch).await.map_err(anyhow::Error::msg)?;
+            db.commit_task_edit(&edit, None).await?;
+            let resumed = db.claim_run(ID, 2).await?;
+            assert_eq!(resumed.automatic_request_fields(), (false, true));
+            let view = snapshot(&db, ID).await.map_err(anyhow::Error::msg)?;
+            if task_override {
+                assert_eq!(view.properties.user_agent, "Override");
+                assert!(view.headers.is_empty());
+            } else {
+                assert_eq!(view.headers["user-agent"], "Edited");
+            }
+            resumed.release_run().await?;
+            db.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopping_cannot_hide_an_automatic_header_round_trip() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let run = learned_request(&db).await?;
+        let patch = header_edit(&db).await?;
+        let mut edit = prepare(&db, patch.clone())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        adapt(&run, Agent::Browser).await?;
+        adapt(&run, Agent::Neutral).await?;
+        assert!(matches!(prepare(&db, patch).await, Err(e) if e == "edit-conflict"));
+        run.update_task_status(ID, 2, "").await?;
+        run.release_run().await?;
+        let paused = db.load_task_by_id(ID).await?.unwrap();
+        assert!(
+            !edit
+                .can_restore(&db, true)
+                .await
+                .map_err(anyhow::Error::msg)?
+        );
+        assert_eq!(
+            edit.freeze_layout(&db, paused, true).await,
+            Err("edit-conflict".into())
+        );
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provenance_change_alone_invalidates_the_editor() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        learned_request(&db).await?.release_run().await?;
+        let patch = header_edit(&db).await?;
+        let edit = prepare(&db, patch.clone())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        sqlx::query("UPDATE tasks SET request_automatic = 2 WHERE id = $1")
+            .bind(ID)
+            .execute(db.pool())
+            .await?;
+        assert!(matches!(prepare(&db, patch).await, Err(e) if e == "edit-conflict"));
+        assert!(matches!(
+            db.commit_task_edit(&edit, None).await,
+            Err(TaskEditCommitError::Conflict)
+        ));
+        db.close().await;
+        Ok(())
     }
 }

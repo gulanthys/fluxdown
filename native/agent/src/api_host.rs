@@ -124,12 +124,82 @@ impl AgentApiHost {
     }
 }
 
+struct HistorySession<'a, F> {
+    daemon: &'a DaemonClient,
+    current: F,
+}
+
+#[async_trait]
+impl<F: Fn() -> bool + Send + Sync> fluxdown_api::service::TaskResults for HistorySession<'_, F> {
+    async fn list_task_results(&self) -> Result<Vec<(String, i32, i64)>, ApiError> {
+        self.daemon
+            .call_classified_before_enqueue(
+                method::DAEMON_TASK_RESULT_LIST,
+                Some(json!({})),
+                async { (self.current)().then_some(()) },
+            )
+            .await
+            .map_err(|error| object_error(error.into_object()))
+    }
+
+    async fn remove_task_result(
+        &self,
+        task_id: &str,
+        status: i32,
+        result_revision: i64,
+    ) -> Result<(), ApiError> {
+        let args = json!({
+            "taskId": task_id, "status": status, "resultRevision": result_revision,
+            "operationId": uuid::Uuid::new_v4().to_string(),
+        });
+        let result = self
+            .daemon
+            .call_classified_before_enqueue::<_, Value, _>(
+                method::DAEMON_TASK_RESULT_REMOVE,
+                Some(&args),
+                async { (self.current)().then_some(()) },
+            )
+            .await;
+        match result {
+            Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => Ok(()),
+            Ok(_) | Err(crate::daemon_client::DaemonCallFailure::Uncertain(_)) => {
+                // A missing decision, an older peer or a changed connection is
+                // not proof of rejection. Never issue another removal.
+                let receipt = self
+                    .daemon
+                    .call_classified_before_enqueue::<_, Option<bool>, _>(
+                        method::DAEMON_TASK_RESULT_DECISION,
+                        Some(&args),
+                        async { (self.current)().then_some(()) },
+                    )
+                    .await;
+                match receipt {
+                    Ok(Some(true)) => Ok(()),
+                    Ok(Some(false)) => Err(ApiError::Conflict("result-changed".into())),
+                    Ok(None) | Err(_) => Err(match result {
+                        Err(error) => object_error(error.into_object()),
+                        Ok(_) => ApiError::Unavailable,
+                    }),
+                }
+            }
+            Err(error) => Err(object_error(error.into_object())),
+        }
+    }
+}
+
 #[async_trait]
 impl ApiHost for AgentApiHost {
     async fn list_tasks(&self) -> Result<Vec<TaskDto>, ApiError> {
         Ok(self
             .events
             .inspect(|snapshot| snapshot.daemon.tasks.clone()))
+    }
+
+    fn task_results(&self) -> Result<Box<dyn fluxdown_api::service::TaskResults + '_>, ApiError> {
+        Ok(Box::new(HistorySession {
+            daemon: &self.daemon,
+            current: self.daemon.connection_check(),
+        }))
     }
 
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskDto>, ApiError> {
@@ -954,6 +1024,74 @@ mod tests {
             map("thunder decode failed"),
             ApiError::Internal(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn lost_history_reply_requires_a_positive_decision() {
+        use fluxdown_api::service::TaskResults;
+        for decision in [Some(true), Some(false), None] {
+            let (daemon, mut calls) =
+                crate::daemon_client::DaemonClient::controlled_capture_calls();
+            let session = super::HistorySession {
+                daemon: &daemon,
+                current: || true,
+            };
+            let replies = async {
+                drop(calls.recv().await.unwrap());
+                calls
+                    .recv()
+                    .await
+                    .unwrap()
+                    .send(Ok(serde_json::json!(decision)))
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(session.remove_task_result("a", 4, 7), replies);
+            assert_eq!(result.is_ok(), decision == Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_history_ack_cannot_confirm_removal() {
+        use fluxdown_api::service::TaskResults;
+        for reply in [
+            serde_json::json!({}),
+            serde_json::json!({"ok":false}),
+            serde_json::json!(null),
+        ] {
+            let daemon = crate::daemon_client::DaemonClient::answering(move |name| match name {
+                fluxdown_protocol::method::DAEMON_TASK_RESULT_REMOVE => Ok(reply.clone()),
+                fluxdown_protocol::method::DAEMON_TASK_RESULT_DECISION => {
+                    Ok(serde_json::Value::Null)
+                }
+                _ => panic!("unexpected history action"),
+            });
+            let session = super::HistorySession {
+                daemon: &daemon,
+                current: || true,
+            };
+            assert!(matches!(
+                session.remove_task_result("a", 4, 7).await,
+                Err(fluxdown_api::service::ApiError::Unavailable)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_history_session_cannot_submit_to_another_daemon() {
+        use fluxdown_api::service::TaskResults;
+        let (daemon, calls) = crate::daemon_client::DaemonClient::recording();
+        let current = std::sync::atomic::AtomicBool::new(true);
+        let session = super::HistorySession {
+            daemon: &daemon,
+            current: || current.load(std::sync::atomic::Ordering::Acquire),
+        };
+        session.remove_task_result("first", 3, 7).await.unwrap();
+        current.store(false, std::sync::atomic::Ordering::Release);
+        assert!(session.remove_task_result("next", 3, 7).await.is_err());
+        assert!(session.list_task_results().await.is_err());
+        let sent = calls.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.as_ref().unwrap()["taskId"], "first");
     }
 
     #[test]

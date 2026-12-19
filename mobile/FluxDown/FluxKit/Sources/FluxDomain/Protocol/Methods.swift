@@ -160,7 +160,6 @@ public enum HostMethod {
     public static let daemonSelectionUnsubscribe = "daemon.selection.unsubscribe"
     public static let daemonSelectionResolve = "daemon.selection.resolve"
     public static let daemonWebhookGet = "daemon.webhook.get"
-    public static let daemonWebhookClearDeliveries = "daemon.webhook.clearDeliveries"
     public static let daemonWebhookSimulate = "daemon.webhook.simulate"
     public static let daemonWebhookTest = "daemon.webhook.test"
     public static let daemonCdnReportsPeek = "daemon.cdnReports.peek"

@@ -23,26 +23,15 @@ fn main() -> fluxdown_agent::runtime::AgentResult {
     }
     #[cfg(windows)]
     if let Some(result) = fluxdown_agent::notification::handle_activation(&args) {
-        fluxdown_agent::logging::init_desktop();
-        let result = result.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-            std::io::Error::other(error).into()
-        });
-        fluxdown_agent::logging::finish(&result);
-        return result;
+        return result.map_err(|error| std::io::Error::other(error).into());
     }
     // 以管理员身份运行的安装器经这个一次性模式拉起桌面（见 platform/elevation.rs）。
     #[cfg(windows)]
     if let Some((flag, desktop_args)) = args.split_first()
         && flag == fluxdown_agent::platform::elevation::LAUNCH_DESKTOP_ARG
     {
-        fluxdown_agent::logging::init_desktop();
-        let result = fluxdown_agent::platform::elevation::launch_desktop(desktop_args).map_err(
-            |error| -> Box<dyn std::error::Error + Send + Sync> {
-                std::io::Error::other(error).into()
-            },
-        );
-        fluxdown_agent::logging::finish(&result);
-        return result;
+        return fluxdown_agent::platform::elevation::launch_desktop(desktop_args)
+            .map_err(|error| std::io::Error::other(error).into());
     }
     // `--server`：headless 服务器形态（NAS / Docker）。不启动托盘、不接入桌面集成，
     // 监听地址、访问密钥、Web UI 等全部来自 `FLUXDOWN_*` 环境变量。
@@ -65,15 +54,12 @@ fn main() -> fluxdown_agent::runtime::AgentResult {
         && !args
             .iter()
             .any(|arg| arg == fluxdown_agent::update::restart::BACKGROUND_UPDATE_ARG);
-    fluxdown_agent::logging::init_desktop();
     // 提权（UAC 完整令牌）的常驻 agent 建的管道浏览器中继打不开：交给未提权实例后退出。
     #[cfg(windows)]
     if fluxdown_agent::platform::elevation::hand_off_if_elevated(&args)
         == fluxdown_agent::platform::elevation::Startup::HandedOff
     {
-        let result = Ok(());
-        fluxdown_agent::logging::finish(&result);
-        return result;
+        return Ok(());
     }
     let result = {
         #[cfg(feature = "desktop")]
@@ -90,7 +76,6 @@ fn main() -> fluxdown_agent::runtime::AgentResult {
     };
     // 托盘事件循环已结束且 runtime 线程已 join：daemon 已退出、`agent.lock` 已释放。
     run_restart_plan();
-    fluxdown_agent::logging::finish(&result);
     result
 }
 

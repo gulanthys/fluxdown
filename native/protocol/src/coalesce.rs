@@ -42,13 +42,11 @@ enum Touch<'a> {
 pub struct FrameQueue {
     slots: VecDeque<Option<EventFrame>>,
     /// `slots[0]` 的绝对下标。
-    head: u64,
+    head: usize,
     /// 实体 → 其最近一帧的绝对下标。
-    keys: HashMap<Key, u64>,
-    /// 任务 → 最近一帧触及它的绝对下标。
-    touched: HashMap<String, u64>,
-    /// 最近一次整体替换帧的绝对下标 + 1（之前的帧不可合并）。
-    barrier: u64,
+    keys: HashMap<Key, usize>,
+    /// 任务 → 最近可合并帧的绝对下标；任务屏障直接撤销该记录。
+    touched: HashMap<String, usize>,
     live: usize,
     /// 已取出的最后一帧序号；首帧以首个入队帧的覆盖起点为准。
     last_sent: Option<u64>,
@@ -77,29 +75,29 @@ impl FrameQueue {
         if self.first_from.is_none() && self.last_sent.is_none() {
             self.first_from = Some(frame.covers_from());
         }
-        let index = self.head + self.slots.len() as u64;
+        let index = self.head + self.slots.len();
         let mut frame = frame;
         match touch(&frame) {
             Touch::None => {}
             Touch::All => {
-                self.barrier = index + 1;
                 self.keys.clear();
                 self.touched.clear();
             }
             Touch::Tasks(ids) => {
                 for id in ids {
-                    self.touched.insert(id.to_owned(), index);
+                    self.touched.remove(id);
                 }
             }
             Touch::Keyed(key) => {
                 if let Some(earlier) = self.mergeable(&key) {
-                    let slot = (earlier - self.head) as usize;
-                    let merged = self
-                        .slots
-                        .get(slot)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|previous| merge(previous, &mut frame));
-                    if merged && let Some(slot) = self.slots.get_mut(slot) {
+                    let tail = earlier + 1 == index;
+                    if let Some(slot) = self.slots.get_mut(earlier - self.head)
+                        && slot.as_ref().is_some_and(|old| merge(old, &mut frame))
+                    {
+                        if tail {
+                            *slot = Some(frame);
+                            return;
+                        }
                         *slot = None;
                         self.live -= 1;
                     }
@@ -112,6 +110,7 @@ impl FrameQueue {
         }
         self.slots.push_back(Some(frame));
         self.live += 1;
+        self.reclaim();
     }
 
     /// 取出下一帧，`previous` 写成本队列上一帧的序号（与原序号相接时省略）。
@@ -128,20 +127,57 @@ impl FrameQueue {
                 .unwrap_or_else(|| frame.covers_from());
             frame.previous = (previous != frame.sequence.saturating_sub(1)).then_some(previous);
             self.last_sent = Some(frame.sequence);
-            if self.live == 0 {
-                self.slots.clear();
-                self.keys.clear();
-                self.touched.clear();
-            }
+            self.reclaim();
             return Some(frame);
         }
         None
     }
 
+    // 已发送位置和合并空洞都可能积累旧索引。只重排物理位置，不重做合并或改动线游标。
+    fn reclaim(&mut self) {
+        if self.live == 0 {
+            self.head = 0;
+            self.slots.clear();
+            self.keys.clear();
+            self.touched.clear();
+            return;
+        }
+        if self.head + self.slots.len() - self.live < self.live.max(64) {
+            return;
+        }
+
+        let head = std::mem::take(&mut self.head);
+        let mut positions = Vec::new();
+        if self.slots.len() != self.live {
+            positions.reserve_exact(self.slots.len());
+            let mut next = 0;
+            self.slots.retain(|slot| {
+                positions.push(slot.as_ref().map(|_| next));
+                next += usize::from(slot.is_some());
+                slot.is_some()
+            });
+        }
+        let remap = |index: &mut usize| {
+            let Some(offset) = index.checked_sub(head) else {
+                return false;
+            };
+            if positions.is_empty() {
+                *index = offset;
+            } else if let Some(&Some(position)) = positions.get(offset) {
+                *index = position;
+            } else {
+                return false;
+            }
+            true
+        };
+        self.keys.retain(|_, index| remap(index));
+        self.touched.retain(|_, index| remap(index));
+    }
+
     /// 该实体最近一帧仍在队列中、其后既无整体替换也无触及同一任务的帧时，返回其下标。
-    fn mergeable(&self, key: &Key) -> Option<u64> {
+    fn mergeable(&self, key: &Key) -> Option<usize> {
         let earlier = *self.keys.get(key)?;
-        if earlier < self.head || earlier < self.barrier {
+        if earlier < self.head {
             return None;
         }
         if let Some(task) = key_task(key)
@@ -613,6 +649,92 @@ mod tests {
                 "cut {cut}"
             );
         }
+    }
+
+    #[test]
+    fn stalled_updates_bound_storage_and_preserve_coverage() {
+        let mut queue = FrameQueue::new();
+        for sequence in 1..=1024 {
+            let id = if sequence % 2 == 0 { "b" } else { "a" };
+            let name = if sequence <= 2 { id } else { "" };
+            queue.push(frame(sequence, progress(id, 1, sequence as i64, name)));
+            assert!(queue.slots.len() <= queue.len() + 64);
+        }
+        for (id, sequence, previous) in [("a", 1023, 0), ("b", 1024, 1023)] {
+            let sent = queue.pop().unwrap();
+            assert_eq!((sent.sequence, sent.covers_from()), (sequence, previous));
+            assert!(matches!(
+                sent.event,
+                ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                    WsServerMsg::TaskProgress { task_id, file_name, downloaded_bytes, .. }
+                ))) if task_id == id && file_name == id && downloaded_bytes == sequence as i64
+            ));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn repeated_tail_replacement_keeps_one_physical_slot() {
+        let mut queue = FrameQueue::new();
+        for sequence in 1..=256 {
+            queue.push(frame(sequence, progress("a", 1, sequence as i64, "")));
+            assert_eq!(queue.slots.len(), 1);
+        }
+        let sent = queue.pop().unwrap();
+        assert_eq!((sent.sequence, sent.covers_from()), (256, 0));
+        queue.push(frame(257, progress("a", 2, 256, "")));
+        assert_eq!(queue.pop().unwrap().covers_from(), 256);
+    }
+
+    #[test]
+    fn historical_batch_barriers_do_not_pin_sent_task_keys() {
+        let mut queue = FrameQueue::new();
+        let mut ids = Vec::new();
+        for i in 0..160 {
+            let id = i.to_string();
+            queue.push(frame(2 * i + 1, progress(&id, 1, 1, "")));
+            ids.push(id);
+            queue.push(frame(
+                2 * i + 2,
+                DaemonEvent::TasksDeleted {
+                    task_ids: ids.clone(),
+                },
+            ));
+            while queue.len() > 1 {
+                queue.pop().unwrap();
+            }
+            assert!(queue.touched.is_empty());
+            assert!(queue.keys.len() <= 64);
+        }
+        assert_eq!(queue.pop().unwrap().sequence, 320);
+    }
+
+    #[test]
+    fn partial_drain_and_compaction_preserve_barriers_and_cursor() {
+        let mut queue = FrameQueue::new();
+        queue.push(frame(1, progress("a", 1, 1, "")));
+        queue.push(frame(2, progress("b", 1, 2, "")));
+        assert_eq!(queue.pop().unwrap().sequence, 1);
+        queue.push(frame(3, DaemonEvent::TaskChanged(task("b"))));
+        for sequence in 4..=260 {
+            let id = if sequence % 2 == 0 { "b" } else { "a" };
+            queue.push(frame(sequence, progress(id, 1, 3, "")));
+        }
+        queue.push(frame(
+            261,
+            DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks: vec![] }),
+        ));
+        queue.push(frame(262, progress("b", 1, 4, "")));
+        queue.push(frame(263, progress("b", 1, 5, "")));
+        queue.push(frame(264, progress("b", 2, 6, "")));
+        let mut cursor = 1;
+        for sequence in [2, 3, 259, 260, 261, 263, 264] {
+            let sent = queue.pop().unwrap();
+            assert_eq!(sent.sequence, sequence);
+            assert_eq!(judge_frame("e", cursor, &sent), FrameVerdict::Accept);
+            cursor = sequence;
+        }
+        assert!(queue.is_empty());
     }
 
     #[test]

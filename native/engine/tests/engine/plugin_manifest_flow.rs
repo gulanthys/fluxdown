@@ -191,7 +191,9 @@ fn uuid_like() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{}-{}", std::process::id(), nanos)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
 }
 
 /// 把 [`EngineEvent`] 转发到无界通道的测试专用 sink（照 scout §7 模板：
@@ -777,17 +779,9 @@ async fn single_item_selection_creates_plain_task_without_group() {
 /// 用户选的基础目录保留。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_folder_group_root_is_named_and_pruned_on_delete() {
-    let work = std::env::temp_dir().join(format!("fluxdown-manifest-it-{}", uuid_like()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir work");
-    let mut engine = Engine::new(
-        engine_config(&work),
-        Arc::new(NoopSink),
-        Arc::new(NoopSelection),
-    )
-    .await
-    .expect("engine");
-    let base = work.join("downloads");
-    tokio::fs::create_dir_all(&base).await.expect("mkdir base");
+    let work = super::managed_store::Work::new();
+    let mut engine = work.engine(["downloads"], 2).await;
+    let base = work.0.join("downloads");
 
     let item = |file: &str, rel: &str| GroupItemSpec {
         resolver_item: file.to_owned(),
@@ -843,12 +837,7 @@ async fn shared_folder_group_root_is_named_and_pruned_on_delete() {
     assert_eq!(outcome.failed, 0);
     assert!(!root.exists(), "the empty group folder is removed");
     assert!(base.exists(), "the user's base directory stays");
-
-    if let Err(error) = tokio::fs::remove_dir_all(&work).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("best-effort test directory cleanup: {error}");
-    }
+    work.finish(engine).await;
 }
 
 /// 场景 4：清单总大小超过 `FISSION_AUTO_START_MAX_TOTAL_BYTES`（10GiB）阈值
@@ -1138,8 +1127,9 @@ async fn source_archive_groups_preserve_paths_and_explicit_directory_choice() ->
         .expect("mother");
     assert_eq!(std::path::Path::new(&persisted.save_dir), automatic);
     assert_eq!(persisted.status, 2);
+    drop(resolve_rx);
     drop(pm);
-    drop(engine);
+    engine.shutdown().await.map_err(std::io::Error::other)?;
 
     let restarted = Engine::new(
         engine_config(&work),
@@ -1161,17 +1151,6 @@ async fn source_archive_groups_preserve_paths_and_explicit_directory_choice() ->
             .iter()
             .any(|group| std::path::Path::new(&group.save_dir) == automatic)
     );
-    drop(restarted);
-    // QuickJS shuts its worker runtime down in the background; its audit writer may
-    // briefly retain SQLite handles on Windows after the last engine is dropped.
-    let mut cleanup_attempt = 0;
-    while let Err(error) = tokio::fs::remove_dir_all(&work).await {
-        if !cfg!(windows) || !matches!(error.raw_os_error(), Some(32 | 33)) || cleanup_attempt == 2
-        {
-            return Err(error);
-        }
-        cleanup_attempt += 1;
-        tokio::time::sleep(Duration::from_secs(1 << cleanup_attempt)).await;
-    }
-    Ok(())
+    restarted.shutdown().await.map_err(std::io::Error::other)?;
+    tokio::fs::remove_dir_all(&work).await
 }

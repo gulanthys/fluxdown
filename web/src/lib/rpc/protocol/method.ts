@@ -170,7 +170,6 @@ export const METHOD = {
   DAEMON_SELECTION_RESOLVE: 'daemon.selection.resolve',
 
   DAEMON_WEBHOOK_GET: 'daemon.webhook.get',
-  DAEMON_WEBHOOK_CLEAR_DELIVERIES: 'daemon.webhook.clearDeliveries',
   DAEMON_WEBHOOK_SIMULATE: 'daemon.webhook.simulate',
   DAEMON_WEBHOOK_TEST: 'daemon.webhook.test',
   // 以下 agent 专用边界方法，Web 不使用：仅为与 ALL_METHODS 对齐而保留。

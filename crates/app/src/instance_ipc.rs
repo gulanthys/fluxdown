@@ -117,14 +117,14 @@ impl ActivationRequest {
 }
 /// 通道端点（socket 路径或管道名）。
 #[derive(Debug, Clone)]
-pub struct Endpoint(String);
+pub struct Endpoint(#[cfg(unix)] PathBuf, #[cfg(windows)] String);
 
 impl Endpoint {
     #[must_use]
     pub fn for_instance_dir(instance_dir: &Path) -> Self {
         #[cfg(unix)]
         {
-            Self(instance_dir.join("activate.sock").display().to_string())
+            Self(instance_dir.join("activate.sock"))
         }
         #[cfg(windows)]
         {
@@ -188,7 +188,9 @@ fn is_pipe_busy(error: &io::Error) -> bool {
 /// 已绑定的主实例激活端点。端点在完整 UI 初始化前建立，以便内核排队并发启动的请求。
 pub struct Listener {
     #[cfg(unix)]
-    path: PathBuf,
+    lock: std::sync::Arc<crate::launch::InstanceLock>,
+    #[cfg(unix)]
+    identity: (u64, u64),
     #[cfg(unix)]
     listener: std::os::unix::net::UnixListener,
     #[cfg(windows)]
@@ -197,49 +199,83 @@ pub struct Listener {
     server: tokio::net::windows::named_pipe::NamedPipeServer,
 }
 
-impl Listener {
-    /// 在成为主实例后立即绑定端点。旧 Unix socket 只能来自已经退出的主实例。
-    pub fn bind(endpoint: Endpoint) -> Result<Self, io::Error> {
-        #[cfg(unix)]
-        {
-            let path = PathBuf::from(&endpoint.0);
-            if let Err(error) = std::fs::remove_file(&path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                return Err(error);
-            }
-            let listener = std::os::unix::net::UnixListener::bind(&path)?;
-            listener.set_nonblocking(true)?;
-            Ok(Self { path, listener })
-        }
-        #[cfg(windows)]
-        {
-            use tokio::net::windows::named_pipe::ServerOptions;
+#[cfg(unix)]
+fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
-            let server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .create(&endpoint.0)?;
-            Ok(Self {
-                name: endpoint.0,
-                server,
-            })
+    let meta = path.symlink_metadata()?;
+    if !meta.file_type().is_socket() || meta.nlink() != 1 {
+        return Err(io::Error::other("invalid desktop activation socket"));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn remove_socket(lock: &crate::launch::InstanceLock, expected: (u64, u64)) -> io::Result<()> {
+    let path = lock.socket_path();
+    lock.verify()?;
+    if socket_identity(&path)? != expected {
+        return Err(io::Error::other("desktop activation socket replaced"));
+    }
+    std::fs::remove_file(path)
+}
+
+impl Listener {
+    #[cfg(unix)]
+    pub fn bind(lock: std::sync::Arc<crate::launch::InstanceLock>) -> io::Result<Self> {
+        let path = lock.socket_path();
+        lock.verify()?;
+        match socket_identity(&path) {
+            Ok(identity) => match std::os::unix::net::UnixStream::connect(&path) {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    remove_socket(&lock, identity)?;
+                }
+                Err(error) => return Err(error),
+                Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
+        lock.verify()?;
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        let bound = Self {
+            lock,
+            identity: socket_identity(&path)?,
+            listener,
+        };
+        bound.lock.verify()?;
+        bound.listener.set_nonblocking(true)?;
+        Ok(bound)
+    }
+
+    #[cfg(windows)]
+    pub fn bind(endpoint: Endpoint) -> Result<Self, io::Error> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&endpoint.0)?;
+        Ok(Self {
+            name: endpoint.0,
+            server,
+        })
     }
 
     /// 主实例：将已确认的请求送入 UI 事件泵。
-    pub async fn listen(mut self, tx: mpsc::Sender<ActivationRequest>) {
-        #[cfg(unix)]
-        self.listen_unix(tx).await;
-        #[cfg(windows)]
-        self.listen_windows(tx).await;
+    #[cfg(unix)]
+    pub fn listen(
+        &self,
+        tx: mpsc::Sender<ActivationRequest>,
+    ) -> io::Result<impl Future<Output = ()> + Send + use<>> {
+        // Keep cleanup on the foreground stack even if the background runtime outlives the UI.
+        Ok(Self::listen_unix(self.listener.try_clone()?, tx))
     }
 
     #[cfg(unix)]
-    async fn listen_unix(&mut self, tx: mpsc::Sender<ActivationRequest>) {
-        let Ok(listener) = self.listener.try_clone() else {
-            log::error!("desktop activation socket unavailable: clone failed");
-            return;
-        };
+    async fn listen_unix(
+        listener: std::os::unix::net::UnixListener,
+        tx: mpsc::Sender<ActivationRequest>,
+    ) {
         let listener = match tokio::net::UnixListener::from_std(listener) {
             Ok(listener) => listener,
             Err(error) => {
@@ -267,7 +303,7 @@ impl Listener {
     }
 
     #[cfg(windows)]
-    async fn listen_windows(&mut self, tx: mpsc::Sender<ActivationRequest>) {
+    pub async fn listen(mut self, tx: mpsc::Sender<ActivationRequest>) {
         let mut failures = 0_u32;
         loop {
             if let Err(error) = self.server.connect().await {
@@ -312,7 +348,7 @@ async fn create_pipe_instance(name: &str) -> tokio::net::windows::named_pipe::Na
 #[cfg(unix)]
 impl Drop for Listener {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.path)
+        if let Err(error) = remove_socket(&self.lock, self.identity)
             && error.kind() != io::ErrorKind::NotFound
         {
             // 监听 socket 可能已被外部移除；其余清理失败保留诊断。
@@ -470,9 +506,9 @@ async fn receive_and_ack_windows(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
     #[cfg(unix)]
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::launch::instance_test_dir as test_dir;
+    use std::time::Duration;
 
     use fluxdown_protocol::capture_link::SystemOpenTarget;
 
@@ -487,15 +523,6 @@ mod tests {
         assert_eq!(listener_retry_delay(7), Duration::from_millis(3_200));
         assert_eq!(listener_retry_delay(8), LISTENER_RETRY_MAX);
         assert_eq!(listener_retry_delay(u32::MAX), LISTENER_RETRY_MAX);
-    }
-
-    #[cfg(unix)]
-    fn test_dir(label: &str) -> std::path::PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        std::path::PathBuf::from("/tmp").join(format!("fd-{label}-{}-{nonce}", std::process::id()))
     }
 
     #[test]
@@ -536,12 +563,59 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn primary(dir: &std::path::Path) -> std::sync::Arc<crate::launch::InstanceLock> {
+        let (registry, root) = crate::launch::fixture(dir);
+        crate::launch::InstanceLock::try_acquire(&registry, &root)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_refused_sockets_are_reclaimed_and_replacements_survive_drop() {
+        let dir = test_dir("reclaim");
+        let lock = primary(&dir);
+        let path = lock.socket_path();
+        std::fs::write(&path, b"unrelated").unwrap();
+        assert!(Listener::bind(lock.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"unrelated");
+        std::fs::remove_file(&path).unwrap();
+        let active = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(Listener::bind(lock.clone()).is_err());
+        drop(active);
+        let listener = Listener::bind(lock).expect("recover after abnormal exit");
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(listener);
+        std::os::unix::net::UnixStream::connect(&path).expect("replacement still active");
+        drop(replacement);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_lock_blocks_socket_cleanup_and_rebind() {
+        let dir = test_dir("lost");
+        let lock = primary(&dir);
+        let path = lock.socket_path();
+        let listener = Listener::bind(lock.clone()).unwrap();
+        let name = path.with_file_name("desktop.lock");
+        std::fs::rename(&name, name.with_extension("old")).unwrap();
+        std::fs::write(name, b"replacement").unwrap();
+        drop(listener);
+        assert!(path.try_exists().unwrap());
+        assert!(Listener::bind(lock).is_err());
+        assert!(path.try_exists().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn queued_request_is_confirmed_after_listener_task_starts() {
         let dir = test_dir("queued");
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let endpoint = Endpoint::for_instance_dir(&dir);
-        let listener = Listener::bind(endpoint.clone()).expect("bind listener");
+        let lock = primary(&dir);
+        let endpoint = Endpoint(lock.socket_path());
+        let listener = Listener::bind(lock).expect("bind listener");
         let sent = ActivateMessage {
             urls: vec!["magnet:?xt=abc".to_owned()],
             files: Vec::new(),
@@ -563,7 +637,7 @@ mod tests {
             .build()
             .expect("runtime");
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let task = runtime.spawn(listener.listen(tx));
+        let task = runtime.spawn(listener.listen(tx).unwrap());
         let received = runtime
             .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
             .expect("timeout")
@@ -581,6 +655,8 @@ mod tests {
         let error = runtime.block_on(task).expect_err("aborted listener task");
         assert!(error.is_cancelled(), "listener task panicked: {error}");
         drop(runtime);
+        drop(listener);
+        assert!(!endpoint.0.try_exists().unwrap());
         if let Err(error) = std::fs::remove_dir_all(dir) {
             log::warn!("could not remove queued activation fixture: {error}");
         }
@@ -590,11 +666,14 @@ mod tests {
     #[test]
     fn missing_listener_is_retryable() {
         let dir = test_dir("missing");
-        let endpoint = Endpoint::for_instance_dir(&dir);
+        let lock = primary(&dir);
+        let endpoint = Endpoint(lock.socket_path());
         let error =
             send_to_primary(&endpoint, &ActivateMessage::default()).expect_err("no listener");
         assert!(matches!(error, SendError::Io(_)));
         assert!(error.is_retryable());
+        drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -610,11 +689,12 @@ mod tests {
         use std::io::Read as _;
 
         let dir = test_dir("no-ack");
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let endpoint = Endpoint::for_instance_dir(&dir);
-        let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).expect("bind listener");
+        let lock = primary(&dir);
+        let endpoint = Endpoint(lock.socket_path());
+        let listener = Listener::bind(lock).expect("bind listener");
+        listener.listener.set_nonblocking(false).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept request");
+            let (mut stream, _) = listener.listener.accept().expect("accept request");
             // 只需确认请求已经写达，不读取固定大块而让短请求互相等待。
             let mut request = [0_u8; 1];
             stream

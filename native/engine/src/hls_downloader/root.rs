@@ -32,7 +32,7 @@ impl RootRequest<'_> {
         identity: Option<&Arc<ActiveRequestIdentity>>,
     ) -> Result<Option<Self>, DownloadError> {
         let started = Instant::now();
-        let (spec, response) = request_root(p, identity, inspect_replacement).await?;
+        let (spec, response) = request_root(p, identity, inspect_root::<true>).await?;
         match response {
             Replacement::Playlist(response) => {
                 let root = prepared(p, spec, response).map_err(super::reject_not_hls)?;
@@ -42,12 +42,9 @@ impl RootRequest<'_> {
                     replacing: true,
                 }))
             }
-            Replacement::File(resp, prefix) => {
-                p.spec = (*spec.current()).clone();
-                p.sync_request_mirrors();
-                p.preprobed = Some(Ok(crate::downloader::inspected_file(
-                    &p.url, &p.spec, *resp, prefix,
-                )));
+            Replacement::File(mut resp, prefix) => {
+                resp.extensions_mut().insert(crate::downloader::ReplacesHls);
+                hand_off_file(p, &spec, *resp, prefix);
                 Ok(None)
             }
         }
@@ -99,8 +96,30 @@ async fn prepare_root(
     p: &mut DownloadParams,
     active_identity: Option<&Arc<ActiveRequestIdentity>>,
 ) -> Result<Box<PreparedRoot>, DownloadError> {
-    let (spec, response) = request_root(p, active_identity, super::read_small).await?;
-    prepared(p, spec, response)
+    let (spec, response) = request_root(p, active_identity, inspect_root::<false>).await?;
+    match response {
+        Replacement::Playlist(response) => {
+            prepared(p, spec, response).map_err(super::reject_not_hls)
+        }
+        Replacement::File(resp, prefix) => {
+            hand_off_file(p, &spec, *resp, prefix);
+            Err(DownloadError::NotAnHlsPlaylist("missing #EXTM3U".into()))
+        }
+    }
+}
+
+fn hand_off_file(
+    p: &mut DownloadParams,
+    spec: &DownloadSpec,
+    resp: reqwest::Response,
+    prefix: bytes::Bytes,
+) {
+    p.spec = (*spec.current()).clone();
+    p.sync_request_mirrors();
+    p.hint_file_size = 0;
+    p.preprobed = Some(Ok(crate::downloader::inspected_file(
+        &p.url, &p.spec, resp, prefix,
+    )));
 }
 
 async fn request_root<T, F>(
@@ -173,16 +192,24 @@ enum Replacement {
 }
 
 // 只有识别出清单头才收集完整正文。普通文件最多预读一个嗅探窗口及其最后一个网络块。
-async fn inspect_replacement(mut resp: reqwest::Response) -> Result<Replacement, DownloadError> {
+async fn inspect_root<const REPLACING: bool>(
+    mut resp: reqwest::Response,
+) -> Result<Replacement, DownloadError> {
     const PREFIX: usize = 4096;
     let invalid = || {
         DownloadError::Other(
             "replacement URL did not return an HLS playlist or a recognizable file".into(),
         )
     };
-    if resp.status() != reqwest::StatusCode::OK
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
         || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
-        || crate::downloader::detect_content_encoding(resp.headers()).is_some()
+    {
+        return Err(DownloadError::Other(
+            "unexpected partial response for HLS playlist or key".into(),
+        ));
+    }
+    if resp.status() != reqwest::StatusCode::OK
+        || (REPLACING && crate::downloader::detect_content_encoding(resp.headers()).is_some())
     {
         return Err(invalid());
     }
@@ -194,8 +221,17 @@ async fn inspect_replacement(mut resp: reqwest::Response) -> Result<Replacement,
         if playlist {
             continue;
         }
-        if super::trim_playlist_prefix(&bytes).starts_with(b"#EXTM3U") {
+        let trimmed = super::trim_playlist_prefix(&bytes);
+        if trimmed.starts_with(b"#EXTM3U") {
             playlist = true;
+        } else if !REPLACING {
+            // 网络块可能恰好切在 BOM 或清单标识内。只有确定不是清单才转移原流。
+            if !b"\xef\xbb\xbf".starts_with(&bytes) && !b"#EXTM3U".starts_with(trimmed) {
+                return Ok(Replacement::File(Box::new(resp), bytes.freeze()));
+            }
+            if bytes.len() >= PREFIX {
+                return Err(DownloadError::Other("ambiguous HLS root prefix".into()));
+            }
         } else if crate::naming::sniff_extension(&bytes).is_some() {
             return Ok(Replacement::File(Box::new(resp), bytes.freeze()));
         } else if bytes.len() >= PREFIX {
@@ -212,7 +248,10 @@ async fn inspect_replacement(mut resp: reqwest::Response) -> Result<Replacement,
             || line.starts_with(b"#EXT-X-MEDIA-SEQUENCE:")
             || line.starts_with(b"#EXT-X-VERSION:")
     };
-    if !playlist || !bytes.as_ref().split(|b| *b == b'\n').any(has_hls_tag) {
+    if !REPLACING && !playlist {
+        return Ok(Replacement::File(Box::new(resp), bytes.freeze()));
+    }
+    if REPLACING && (!playlist || !bytes.as_ref().split(|b| *b == b'\n').any(has_hls_tag)) {
         return Err(invalid());
     }
     Ok(Replacement::Playlist(super::SmallResponse::new(

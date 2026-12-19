@@ -42,22 +42,27 @@ pub(crate) fn task_id_to_gid(task_id: &str) -> String {
 /// （管理 API 使用的原生 ID）同样可直接作为 `gid` 传入。空串、含非十六进制
 /// 字符、或长度超过完整 GID（32 位无连字符 UUID）一律直接判定 not
 /// found，不进入前缀匹配——避免畸形输入被当成「空前缀命中全表」。
-pub(crate) fn resolve_gid<'a>(tasks: &'a [TaskDto], gid: &str) -> Result<&'a TaskDto, String> {
-    let needle: String = gid
-        .chars()
-        .filter(|c| *c != '-')
-        .collect::<String>()
-        .to_ascii_lowercase();
-    // 详见上方文档;这里额外说明:不做该检查的话,空前缀会命中全表第一条,
-    // 或因长度必然唯一而误判 unique。
-    let is_malformed =
-        needle.is_empty() || needle.len() > 32 || !needle.chars().all(|c| c.is_ascii_hexdigit());
-    if is_malformed {
+pub(crate) fn resolve_gid<T>(
+    tasks: impl IntoIterator<Item = T>,
+    gid: &str,
+    task_id: impl Fn(&T) -> &str,
+) -> Result<T, String> {
+    let needle: Vec<_> = gid
+        .bytes()
+        .filter(|b| *b != b'-')
+        .take(33)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    if needle.is_empty() || needle.len() > 32 || !needle.iter().all(u8::is_ascii_hexdigit) {
         return Err(format!("GID {gid} is not found"));
     }
-    let mut matches = tasks.iter().filter(|t| {
-        let stripped: String = t.task_id.chars().filter(|c| *c != '-').collect();
-        stripped.to_ascii_lowercase().starts_with(&needle)
+    let mut matches = tasks.into_iter().filter(|task| {
+        task_id(task)
+            .bytes()
+            .filter(|b| *b != b'-')
+            .take(needle.len())
+            .map(|b| b.to_ascii_lowercase())
+            .eq(needle.iter().copied())
     });
     match (matches.next(), matches.next()) {
         (None, _) => Err(format!("GID {gid} is not found")),
@@ -846,28 +851,31 @@ mod tests {
     fn resolve_gid_roundtrips_through_task_id_to_gid() {
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
         let gid = task_id_to_gid(&tasks[0].task_id);
-        let found = resolve_gid(&tasks, &gid).unwrap();
+        let found = resolve_gid(&tasks, &gid, |task| &task.task_id).unwrap();
         assert_eq!(found.task_id, tasks[0].task_id);
     }
 
     #[test]
     fn resolve_gid_accepts_full_task_id_with_hyphens() {
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
-        let found = resolve_gid(&tasks, "550E8400-E29B-41D4-A716-446655440000").unwrap();
+        let found = resolve_gid(&tasks, "550E8400-E29B-41D4-A716-446655440000", |task| {
+            &task.task_id
+        })
+        .unwrap();
         assert_eq!(found.task_id, tasks[0].task_id);
     }
 
     #[test]
     fn resolve_gid_matches_unique_prefix() {
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
-        let found = resolve_gid(&tasks, "550e84").unwrap();
+        let found = resolve_gid(&tasks, "550e84", |task| &task.task_id).unwrap();
         assert_eq!(found.task_id, tasks[0].task_id);
     }
 
     #[test]
     fn resolve_gid_not_found_for_unknown_prefix() {
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
-        let err = resolve_gid(&tasks, "ffffffff").unwrap_err();
+        let err = resolve_gid(&tasks, "ffffffff", |task| &task.task_id).unwrap_err();
         assert_eq!(err, "GID ffffffff is not found");
     }
 
@@ -876,14 +884,14 @@ mod tests {
         // 空 needle 不得被当成「匹配任意任务」的空前缀——否则会命中列表里
         // 第一个任务（或因长度必然唯一而误判 unique），而非真正的 not found。
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
-        let err = resolve_gid(&tasks, "").unwrap_err();
+        let err = resolve_gid(&tasks, "", |task| &task.task_id).unwrap_err();
         assert_eq!(err, "GID  is not found");
     }
 
     #[test]
     fn resolve_gid_rejects_non_hex_characters() {
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
-        let err = resolve_gid(&tasks, "zz-not-hex").unwrap_err();
+        let err = resolve_gid(&tasks, "zz-not-hex", |task| &task.task_id).unwrap_err();
         assert_eq!(err, "GID zz-not-hex is not found");
     }
 
@@ -892,7 +900,7 @@ mod tests {
         // 32 hex 字符是无连字符 UUID 的完整长度；再长必然不是合法 GID/task_id。
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
         let overlong = "5".repeat(33);
-        let err = resolve_gid(&tasks, &overlong).unwrap_err();
+        let err = resolve_gid(&tasks, &overlong, |task| &task.task_id).unwrap_err();
         assert_eq!(err, format!("GID {overlong} is not found"));
     }
 
@@ -902,7 +910,7 @@ mod tests {
             task("aaaa1111-0000-0000-0000-000000000000", 1),
             task("aaaa2222-0000-0000-0000-000000000000", 1),
         ];
-        let err = resolve_gid(&tasks, "aaaa").unwrap_err();
+        let err = resolve_gid(&tasks, "aaaa", |task| &task.task_id).unwrap_err();
         assert_eq!(err, "GID aaaa is not unique");
     }
 

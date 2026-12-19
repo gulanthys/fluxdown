@@ -18,10 +18,17 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+fn writers(path: &Path) -> (std::fs::File, std::fs::File) {
+    (
+        std::fs::File::create(path).unwrap(),
+        std::fs::OpenOptions::new().write(true).open(path).unwrap(),
+    )
+}
+
 fn remux_bytes(ts: &[u8], dir: &Path, chunk: usize) -> Result<(Vec<u8>, Mp4Summary), ErrorKind> {
     let out = dir.join("out.mp4");
     let cancel = CancellationToken::new();
-    remux_with(|| Ok(Cursor::new(ts)), &out, chunk, &cancel)
+    remux_with(|| Ok(Cursor::new(ts)), writers(&out), chunk, &cancel)
         .map(|summary| (std::fs::read(&out).expect("read output"), summary))
         .map_err(|e| e.kind())
 }
@@ -78,7 +85,12 @@ fn cancelled_remux_stops_with_interrupted() {
     let ts = synth(1000, true);
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let result = remux_with(|| Ok(Cursor::new(&ts)), &dir.join("out.mp4"), 4096, &cancel);
+    let result = remux_with(
+        || Ok(Cursor::new(&ts)),
+        writers(&dir.join("out.mp4")),
+        4096,
+        &cancel,
+    );
     assert_eq!(result.map_err(|e| e.kind()), Err(ErrorKind::Interrupted));
     std::fs::remove_dir_all(&dir).expect("remove scratch dir");
 }

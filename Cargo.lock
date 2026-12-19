@@ -3573,6 +3573,7 @@ dependencies = [
  "fluxdown_link",
  "fluxdown_logfile",
  "fluxdown_protocol",
+ "fluxdown_storage_guard",
  "fluxdown_ui_i18n",
  "fs2",
  "futures-util",
@@ -3642,6 +3643,7 @@ dependencies = [
  "fluxdown_api",
  "fluxdown_engine",
  "fluxdown_protocol",
+ "fluxdown_storage_guard",
  "mimalloc",
  "reqwest 0.12.28",
  "serde",
@@ -3660,6 +3662,7 @@ dependencies = [
  "fluxdown_engine",
  "fluxdown_engine_protocol",
  "fluxdown_protocol",
+ "fluxdown_storage_guard",
  "fs2",
  "futures-util",
  "libc",
@@ -3696,6 +3699,7 @@ dependencies = [
  "file-format",
  "flate2",
  "fluxdown_logfile",
+ "fluxdown_storage_guard",
  "fs2",
  "futures-util",
  "hex 0.4.3",
@@ -3783,6 +3787,7 @@ dependencies = [
  "fluxdown_agent",
  "fluxdown_daemon",
  "fluxdown_protocol",
+ "fluxdown_storage_guard",
  "futures-util",
  "rand 0.10.3",
  "rustls",
@@ -3802,6 +3807,7 @@ dependencies = [
 name = "fluxdown_nmh"
 version = "0.1.0"
 dependencies = [
+ "fluxdown_storage_guard",
  "serde",
  "serde_json",
  "winresource",
@@ -3842,6 +3848,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxdown_storage_guard"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.59.0",
+ "winreg 0.55.0",
+]
+
+[[package]]
 name = "fluxdown_ui_account"
 version = "0.1.0"
 dependencies = [
@@ -3866,6 +3884,7 @@ dependencies = [
  "directories",
  "fluxdown_logfile",
  "fluxdown_protocol",
+ "fluxdown_storage_guard",
  "fluxdown_ui_account",
  "fluxdown_ui_assistant",
  "fluxdown_ui_command_palette",

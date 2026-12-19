@@ -6,8 +6,8 @@
 //!
 //! - `TaskProgress` 是状态迁移的权威来源；`delete` 合成信号（`status=4` 且
 //!   `error_message="deleted"`）既不发事件也不覆盖前态。
-//! - `TasksSnapshot` 只做对账：消失且前态非终态的任务发 `Stop`，终态静默移除，
-//!   首次观测只登记不发事件，已登记的前态不被快照往回冲。
+//! - 快照缺行和删除事件只清理状态与速度，不能证明任务因删除而停止。
+//!   快照首次观测只登记不发事件，已登记的前态不被快照往回冲。
 //! - `BtComplete` 无法产生：daemon 事件中心不转发引擎的 `BtDataFinished`。
 
 use std::collections::{HashMap, HashSet};
@@ -22,12 +22,6 @@ use tokio::sync::broadcast;
 use crate::event_hub::AgentEventHub;
 
 const TASK_EVENT_CAPACITY: usize = 256;
-
-/// 任务是否处于终态（completed / error）。终态任务消失不发 `Stop`（镜像 aria2
-/// `removeDownloadResult` 不通知的语义）。
-const fn is_terminal_status(status: i32) -> bool {
-    matches!(status, 3 | 4)
-}
 
 /// 引擎用 `status=4` + `error_message="deleted"` 的合成进度清理各 sink 的状态表，
 /// 不是真实错误。
@@ -55,32 +49,22 @@ impl Tracker {
         }
     }
 
-    /// 快照对账：返回需要广播 `Stop` 的任务。
-    fn reconcile(&mut self, tasks: &[TaskDto]) -> Vec<TaskEvent> {
+    /// 快照只对账，不从缺行推断停止原因。
+    fn reconcile(&mut self, tasks: &[TaskDto]) {
         let live: HashSet<&str> = tasks.iter().map(|task| task.task_id.as_str()).collect();
         self.speeds.retain(|id, _| live.contains(id.as_str()));
-        let mut stopped = Vec::new();
-        self.states.retain(|id, status| {
-            if live.contains(id.as_str()) {
-                return true;
-            }
-            if !is_terminal_status(*status) {
-                stopped.push(Self::event(id, TaskEventKind::Stop));
-            }
-            false
-        });
+        self.states.retain(|id, _| live.contains(id.as_str()));
         for task in tasks {
-            self.states
-                .entry(task.task_id.clone())
-                .or_insert(task.status);
+            if !self.states.contains_key(task.task_id.as_str()) {
+                self.states.insert(task.task_id.clone(), task.status);
+            }
         }
-        stopped
     }
 
     /// daemon 快照整体替换（重连）：速率全部作废，前态按快照对账。
-    fn replace(&mut self, tasks: &[TaskDto]) -> Vec<TaskEvent> {
+    fn replace(&mut self, tasks: &[TaskDto]) {
         self.speeds.clear();
-        self.reconcile(tasks)
+        self.reconcile(tasks);
     }
 
     fn transition(&mut self, task_id: &str, status: i32) -> Option<TaskEvent> {
@@ -125,10 +109,9 @@ impl Tracker {
         self.transition(&task.task_id, task.status)
     }
 
-    fn task_deleted(&mut self, task_id: &str) -> Option<TaskEvent> {
+    fn task_deleted(&mut self, task_id: &str) {
         self.speeds.remove(task_id);
-        let prev = self.states.remove(task_id)?;
-        (!is_terminal_status(prev)).then(|| Self::event(task_id, TaskEventKind::Stop))
+        self.states.remove(task_id);
     }
 
     fn apply(&mut self, event: &DaemonEvent) -> Vec<TaskEvent> {
@@ -152,7 +135,10 @@ impl Tracker {
                 )
                 .into_iter()
                 .collect(),
-            DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks }) => self.reconcile(tasks),
+            DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks }) => {
+                self.reconcile(tasks);
+                Vec::new()
+            }
             DaemonEvent::TaskChanged(task) => self.task_changed(task).into_iter().collect(),
             // 批量事实事件 = 按序逐条 `TaskChanged`。
             DaemonEvent::TasksChanged(tasks) => tasks
@@ -160,12 +146,15 @@ impl Tracker {
                 .filter_map(|task| self.task_changed(task))
                 .collect(),
             DaemonEvent::TaskDeleted { task_id } => {
-                self.task_deleted(task_id).into_iter().collect()
+                self.task_deleted(task_id);
+                Vec::new()
             }
-            DaemonEvent::TasksDeleted { task_ids } => task_ids
-                .iter()
-                .filter_map(|task_id| self.task_deleted(task_id))
-                .collect(),
+            DaemonEvent::TasksDeleted { task_ids } => {
+                for task_id in task_ids {
+                    self.task_deleted(task_id);
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -187,7 +176,7 @@ impl TaskEventHub {
         let mut tracker = Tracker::default();
         if let SnapshotBody::Agent(agent) = &snapshot.body {
             // 基线只登记：启动时的历史状态不构成通知风暴。
-            let _ = tracker.reconcile(&agent.daemon.tasks);
+            tracker.reconcile(&agent.daemon.tasks);
         }
         let this = Self {
             tracker: Arc::new(Mutex::new(tracker)),
@@ -231,9 +220,8 @@ impl TaskEventHub {
                     if frame.sequence <= baseline {
                         continue;
                     }
-                    let events = match &frame.event {
-                        // 整表替换在广播里只带头 / 重载宣告，任务表不在帧内：按 hub 当前
-                        // 完整投影对账（只在对账那一刻持 hub 锁，回放无关）。
+                    match &frame.event {
+                        // 重载宣告和快照头不带任务行，按 hub 的完整投影对账。
                         ServiceEvent::Agent(
                             AgentEvent::DaemonSnapshotReplaced(_)
                             | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(_)),
@@ -247,17 +235,16 @@ impl TaskEventHub {
                             lock_or_recover(&self.tracker).reconcile(&snapshot.daemon.tasks)
                         }),
                         ServiceEvent::Agent(AgentEvent::Daemon(event)) => {
-                            lock_or_recover(&self.tracker).apply(event)
+                            let events = lock_or_recover(&self.tracker).apply(event);
+                            self.publish(events);
                         }
                         _ => continue,
-                    };
-                    self.publish(events);
+                    }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // 丢帧后以当前投影对账，速率缓存保持到下一帧进度覆盖。
                     let tasks = hub.inspect(|snapshot| snapshot.daemon.tasks.clone());
-                    let stopped = lock_or_recover(&self.tracker).reconcile(&tasks);
-                    self.publish(stopped);
+                    lock_or_recover(&self.tracker).reconcile(&tasks);
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             }
@@ -402,16 +389,14 @@ mod tests {
                 .apply(&progress_full("t", 4, 0, 0, 0, "deleted"))
                 .is_empty()
         );
-        // 前态仍是 downloading：随后快照里任务消失 → Stop（而不是静默或 Error）。
-        assert_eq!(
-            kinds(&tracker.apply(&snapshot_event(Vec::new()))),
-            [("t".to_owned(), TaskEventKind::Stop)]
-        );
+        assert_eq!(tracker.states.get("t"), Some(&1));
+        assert!(tracker.apply(&snapshot_event(Vec::new())).is_empty());
+        assert!(tracker.states.is_empty());
         assert!(tracker.speeds.is_empty());
     }
 
     #[test]
-    fn snapshot_reconcile_stops_vanished_active_tasks_and_registers_new_ones_silently() {
+    fn snapshot_reconcile_silently_prunes_missing_tasks() {
         let mut tracker = Tracker::default();
         tracker.apply(&progress("active", 1, 1));
         tracker.apply(&progress("paused", 1, 1));
@@ -419,19 +404,13 @@ mod tests {
         tracker.apply(&progress("done", 1, 1));
         tracker.apply(&progress("done", 3, 0));
 
-        let events = tracker.apply(&snapshot_event(vec![task("fresh", 1)]));
-        let mut stopped = kinds(&events);
-        stopped.sort_by(|a, b| a.0.cmp(&b.0));
-        // 终态 `done` 静默移除；`active` / `paused` 消失 → Stop；`fresh` 首次观测不发事件。
-        assert_eq!(
-            stopped,
-            [
-                ("active".to_owned(), TaskEventKind::Stop),
-                ("paused".to_owned(), TaskEventKind::Stop),
-            ]
-        );
+        let snapshot = snapshot_event(vec![task("fresh", 1)]);
+        assert!(tracker.apply(&snapshot).is_empty());
+        assert!(tracker.apply(&snapshot).is_empty());
+        assert_eq!(tracker.states.len(), 1);
         assert_eq!(tracker.states.get("fresh"), Some(&1));
-        assert!(!tracker.states.contains_key("done"));
+        assert!(tracker.speeds.is_empty());
+        assert!(tracker.apply(&progress("active", 2, 0)).is_empty());
     }
 
     #[test]
@@ -451,31 +430,20 @@ mod tests {
     }
 
     #[test]
-    fn task_deleted_stops_only_non_terminal_tasks() {
+    fn task_deleted_silently_prunes_state_and_speed() {
         let mut tracker = Tracker::default();
         tracker.apply(&progress("run", 1, 1));
         tracker.apply(&progress("done", 1, 1));
         tracker.apply(&progress("done", 3, 0));
-        assert_eq!(
-            kinds(&tracker.apply(&DaemonEvent::TaskDeleted {
-                task_id: "run".into()
-            })),
-            [("run".to_owned(), TaskEventKind::Stop)]
-        );
-        assert!(
-            tracker
-                .apply(&DaemonEvent::TaskDeleted {
-                    task_id: "done".into()
-                })
-                .is_empty()
-        );
-        assert!(
-            tracker
-                .apply(&DaemonEvent::TaskDeleted {
-                    task_id: "unknown".into()
-                })
-                .is_empty()
-        );
+        for id in ["run", "run", "done", "unknown"] {
+            assert!(
+                tracker
+                    .apply(&DaemonEvent::TaskDeleted { task_id: id.into() })
+                    .is_empty()
+            );
+        }
+        assert!(tracker.states.is_empty());
+        assert!(tracker.speeds.is_empty());
     }
 
     #[test]
@@ -484,12 +452,18 @@ mod tests {
         tracker.apply(&progress("run", 1, 1));
         tracker.apply(&progress("done", 1, 1));
         tracker.apply(&progress("done", 3, 0));
-        assert_eq!(
-            kinds(&tracker.apply(&DaemonEvent::TasksDeleted {
-                task_ids: vec!["run".into(), "done".into(), "unknown".into()]
-            })),
-            [("run".to_owned(), TaskEventKind::Stop)]
+        tracker.apply(&progress("kept", 1, 9));
+        assert!(
+            tracker
+                .apply(&DaemonEvent::TasksDeleted {
+                    task_ids: vec!["run".into(), "done".into(), "unknown".into(), "run".into()]
+                })
+                .is_empty()
         );
+        assert_eq!(tracker.states.len(), 1);
+        assert_eq!(tracker.states.get("kept"), Some(&1));
+        assert_eq!(tracker.speeds.len(), 1);
+        assert_eq!(tracker.speeds["kept"].download_bps, 9);
     }
 
     #[test]
@@ -570,7 +544,7 @@ mod tests {
         assert_eq!(tracker.speeds.len(), 1);
         assert!(tracker.speeds.contains_key("a"));
 
-        assert!(tracker.replace(&[task("a", 1)]).is_empty());
+        tracker.replace(&[task("a", 1)]);
         assert!(tracker.speeds.is_empty());
     }
 
@@ -607,8 +581,7 @@ mod tests {
         Ok(())
     }
 
-    /// 超过内联上限的整表替换在广播里只是重载宣告：对账改读 hub 的完整投影，消失的任务照常
-    /// 得到 `Stop`，而不是被空表（宣告里没有任务）清空整个前态。
+    /// 仅收到重载宣告也要按完整投影清缺行，不能误发 Stop 或重复 Start。
     #[tokio::test]
     async fn pump_reconciles_from_the_projection_when_a_large_table_is_only_announced()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -626,18 +599,17 @@ mod tests {
         tasks.push(task("kept", 1));
         hub.apply_daemon_event(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks }));
 
+        // 用同一泵的下一次真实迁移作为屏障，错误的 Stop 或 Start 会先到。
+        hub.apply_daemon_event(progress("kept", 1, 5));
+        hub.apply_daemon_event(progress("kept", 2, 0));
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
         assert_eq!(
             (event.task_id.as_str(), event.kind),
-            ("gone", TaskEventKind::Stop)
+            ("kept", TaskEventKind::Pause)
         );
-        // `kept` 的前态没有被冲掉：同状态进度不再触发事件。
-        hub.apply_daemon_event(progress("kept", 1, 5));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), rx.recv())
-                .await
-                .is_err()
-        );
+        let tracker = super::lock_or_recover(&task_hub.tracker);
+        assert!(!tracker.states.contains_key("gone"));
+        assert_eq!(tracker.states.get("kept"), Some(&2));
         Ok(())
     }
 }

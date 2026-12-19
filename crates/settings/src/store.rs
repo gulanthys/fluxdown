@@ -9,6 +9,7 @@ use std::time::Duration;
 use fluxdown_protocol::browser_extension::{
     BrowserExtensionInstallResult, BrowserExtensionStatusDto, BrowserKind,
 };
+use fluxdown_protocol::daemon::{WebhookHistoryCommand, WebhookHistoryIntent, WebhookHistoryReply};
 use fluxdown_protocol::{
     AgentEvent, AgentPreferencesDto, AgentSnapshot, ApplicationErrorCode,
     BtGuardFilterSourcesRefreshDto, BtGuardStateDto, BtPortStatusDto, ComponentStatusDto,
@@ -50,6 +51,62 @@ const PAGE_VIEW_STATE: &[&str] = &[PROXY_MANUAL_EXPANDED];
 pub(crate) const BROWSER_EXTENSION_LOAD: &str = "browserExtensions";
 /// 浏览器扩展一键安装的在途动作名（按钮标签 = 浏览器线上取值）。
 pub(crate) const BROWSER_EXTENSION_INSTALL: &str = "browserExtensionInstall";
+pub(crate) const WEBHOOK_HISTORY_ACTION: &str = "webhookClear";
+/// 只排除无法取得本机用户身份的平台；实际 IPC 会话仍须由 agent 鉴权。
+pub(crate) const WEBHOOK_HISTORY_SUPPORTED: bool =
+    cfg!(any(target_os = "linux", target_os = "macos"));
+
+#[derive(Default)]
+struct WebhookHistory {
+    /// 换连接即作废旧回调；同一连接上也不让旧按钮清除重绘后才出现的记录。
+    session: u64,
+    view: u64,
+    command: Option<WebhookHistoryCommand>,
+    /// 仅用于核对，重连后绝不拿本地缓存直接续发命令。重启后由原库返还 Pending。
+    unresolved: Option<WebhookHistoryIntent>,
+    notice: HistoryNotice,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum HistoryNotice {
+    #[default]
+    Idle,
+    Changed,
+    NothingPending,
+    Unsupported,
+    Unknown,
+    Committed,
+    Rejected,
+    CommittedUnconfirmed,
+    RejectedUnconfirmed,
+}
+
+impl WebhookHistory {
+    fn interrupted(&mut self, command: WebhookHistoryCommand) {
+        use WebhookHistoryCommand::*;
+        match command {
+            Commit(intent) | Resolve(intent) | Acknowledge(intent) => {
+                self.unresolved = Some(intent)
+            }
+            Prepare { .. } => {}
+        }
+        self.notice = match self.notice {
+            HistoryNotice::Committed => HistoryNotice::CommittedUnconfirmed,
+            HistoryNotice::Rejected => HistoryNotice::RejectedUnconfirmed,
+            _ => HistoryNotice::Unknown,
+        };
+    }
+
+    fn needs_check(&self) -> bool {
+        matches!(
+            self.notice,
+            HistoryNotice::Unknown
+                | HistoryNotice::Unsupported
+                | HistoryNotice::CommittedUnconfirmed
+                | HistoryNotice::RejectedUnconfirmed
+        )
+    }
+}
 
 /// 设置写回失败的 UI 可展示分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +184,7 @@ pub struct SettingsStore {
     plugins: Vec<PluginDto>,
     components: Vec<ComponentStatusDto>,
     webhook_deliveries: Vec<WebhookDeliveryDto>,
+    webhook_history: WebhookHistory,
     session: Option<fluxdown_protocol::AgentSessionDto>,
     /// 云账号下的全部设备（含本机）：侧栏设备区「未设置时自动显示」的依据。
     cloud_devices: Vec<fluxdown_protocol::CloudDevice>,
@@ -205,6 +263,7 @@ impl SettingsStore {
             plugins: Vec::new(),
             components: Vec::new(),
             webhook_deliveries: Vec::new(),
+            webhook_history: WebhookHistory::default(),
             session: None,
             cloud_devices: Vec::new(),
             cloud_notify: fluxdown_protocol::CloudNotifyStateDto::default(),
@@ -287,6 +346,7 @@ impl SettingsStore {
     /// 连上 / 重连拿到全量快照：退出断线只读，并重新放行渲染期按需加载（系统集成状态、
     /// 网关 token 等）。首次连接失败、断线期间失败过的读取都靠这里在恢复后重发。
     fn reopen_load_gates(&mut self) {
+        self.reset_webhook_session();
         self.stale = false;
         self.load_attempts.clear();
         self.gateway_token_stale = true;
@@ -299,8 +359,9 @@ impl SettingsStore {
                 fluxdown_protocol::merge_webhook_deliveries(&mut self.webhook_deliveries, delta);
             }
             DaemonEvent::WebhooksCleared => self.webhook_deliveries.clear(),
-            _ => {}
+            _ => return,
         }
+        self.webhook_history.view = self.webhook_history.view.wrapping_add(1);
     }
 
     pub fn apply_event(&mut self, event: &ServiceEvent, cx: &mut Context<Self>) {
@@ -352,6 +413,7 @@ impl SettingsStore {
             AgentEvent::CloudNotifyChanged(state) => self.cloud_notify.clone_from(state),
             AgentEvent::LinkedDevicesChanged(devices) => self.linked_devices.clone_from(devices),
             AgentEvent::DaemonSnapshotReplaced(snapshot) => {
+                self.reset_webhook_session();
                 self.daemon.clone_from(&snapshot.config);
                 self.refresh_daemon_baselines();
                 self.queues.clone_from(&snapshot.queues);
@@ -364,6 +426,7 @@ impl SettingsStore {
                 self.load_attempts.clear();
             }
             AgentEvent::DaemonConnectionChanged(connected) => {
+                self.reset_webhook_session();
                 self.daemon_connected = *connected;
                 if *connected {
                     self.load_attempts.clear();
@@ -377,6 +440,7 @@ impl SettingsStore {
     }
 
     pub fn mark_stale(&mut self, cx: &mut Context<Self>) {
+        self.reset_webhook_session();
         self.stale = true;
         self.bt_port_status = None;
         self.pending_daemon.clear();
@@ -569,6 +633,188 @@ impl SettingsStore {
     #[must_use]
     pub fn webhook_deliveries(&self) -> &[WebhookDeliveryDto] {
         &self.webhook_deliveries
+    }
+
+    fn reset_webhook_session(&mut self) {
+        let history = &mut self.webhook_history;
+        history.session = history.session.wrapping_add(1);
+        history.view = history.view.wrapping_add(1);
+        if let Some(command) = history.command.take() {
+            self.busy.remove(WEBHOOK_HISTORY_ACTION);
+            history.interrupted(command);
+        } else if !history.needs_check() {
+            history.notice = HistoryNotice::Idle;
+        }
+    }
+
+    pub(crate) fn webhook_history_view(&self) -> u64 {
+        self.webhook_history.view
+    }
+
+    pub(crate) fn can_clear_webhook_history(&self) -> bool {
+        WEBHOOK_HISTORY_SUPPORTED
+            && !self.webhook_deliveries.is_empty()
+            && !self.webhook_history.needs_check()
+    }
+
+    pub(crate) fn webhook_history_notice(&self) -> Option<&'static str> {
+        Some(match self.webhook_history.notice {
+            HistoryNotice::Idle => return None,
+            HistoryNotice::Changed => "webhookLogChanged",
+            HistoryNotice::NothingPending => "webhookLogNothingPending",
+            HistoryNotice::Unsupported => "webhookLogUnsupported",
+            HistoryNotice::Unknown => "webhookLogUnknown",
+            HistoryNotice::Committed => "webhookLogCommitted",
+            HistoryNotice::Rejected => "webhookLogRejected",
+            HistoryNotice::CommittedUnconfirmed => "webhookLogCommittedUnconfirmed",
+            HistoryNotice::RejectedUnconfirmed => "webhookLogRejectedUnconfirmed",
+        })
+    }
+
+    /// 核实按钮即使在非空日志上也只传空集，不能获得新清空授权。
+    fn prepare_webhook_history(&mut self, view: u64, check_only: bool) -> bool {
+        if !WEBHOOK_HISTORY_SUPPORTED
+            || !self.daemon_connected()
+            || view != self.webhook_history.view
+            || self.webhook_history.command.is_some()
+            || (!check_only && !self.can_clear_webhook_history())
+        {
+            return false;
+        }
+        let visible_ids = if check_only {
+            Vec::new()
+        } else {
+            self.webhook_deliveries
+                .iter()
+                .map(|delivery| delivery.delivery_id.clone())
+                .collect()
+        };
+        let history = &mut self.webhook_history;
+        history.view = history.view.wrapping_add(1);
+        history.notice = HistoryNotice::Idle;
+        history.command = Some(WebhookHistoryCommand::Prepare { visible_ids });
+        true
+    }
+
+    /// 一次只消费当前命令的回执。只有新准备号能进入 Commit，失答至多自动核实一次。
+    fn accept_webhook_history(
+        &mut self,
+        session: u64,
+        result: Result<Value, RpcErrorData>,
+    ) -> bool {
+        use WebhookHistoryCommand::*;
+        use WebhookHistoryReply::*;
+
+        let history = &mut self.webhook_history;
+        if session != history.session {
+            return false;
+        }
+        let Some(command) = history.command.take() else {
+            return false;
+        };
+        let reply = match result {
+            Ok(value) => decode_wire::<WebhookHistoryReply>(value),
+            Err(error) if error.code == ApplicationErrorCode::Unsupported => {
+                history.interrupted(command);
+                if history.notice == HistoryNotice::Unknown {
+                    history.notice = HistoryNotice::Unsupported;
+                }
+                return true;
+            }
+            Err(_) => None,
+        };
+        history.command = match (command, reply) {
+            (Prepare { visible_ids }, Some(Prepared(intent)))
+                if !visible_ids.is_empty()
+                    && visible_ids
+                        .iter()
+                        .eq(self.webhook_deliveries.iter().map(|row| &row.delivery_id)) =>
+            {
+                Some(Commit(intent))
+            }
+            (Prepare { .. }, Some(Pending(intent) | Prepared(intent))) => {
+                if history.unresolved.as_ref().is_some_and(|id| id != &intent) {
+                    history.notice = HistoryNotice::Unknown;
+                    None
+                } else {
+                    Some(Resolve(intent))
+                }
+            }
+            (Prepare { visible_ids }, Some(Stale)) => {
+                history.unresolved = None;
+                history.notice = if visible_ids.is_empty() {
+                    HistoryNotice::NothingPending
+                } else {
+                    HistoryNotice::Changed
+                };
+                None
+            }
+            (Commit(id) | Resolve(id), Some(Committed(actual))) if id == actual => {
+                history.notice = HistoryNotice::Committed;
+                Some(Acknowledge(id))
+            }
+            (Commit(id) | Resolve(id), Some(Rejected(actual))) if id == actual => {
+                history.notice = HistoryNotice::Rejected;
+                Some(Acknowledge(id))
+            }
+            (Commit(id), _) => Some(Resolve(id)),
+            (Acknowledge(id), Some(Acknowledged(actual))) if id == actual => {
+                history.unresolved = None;
+                None
+            }
+            (command, _) => {
+                history.interrupted(command);
+                None
+            }
+        };
+        true
+    }
+
+    pub(crate) fn request_webhook_history(
+        &mut self,
+        view: u64,
+        check_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy(WEBHOOK_HISTORY_ACTION) || !self.prepare_webhook_history(view, check_only) {
+            return;
+        }
+        self.begin_busy(WEBHOOK_HISTORY_ACTION, cx);
+        if check_only {
+            self.tag_busy(WEBHOOK_HISTORY_ACTION, "check");
+        }
+        cx.notify();
+        self.send_webhook_history(cx);
+    }
+
+    fn send_webhook_history(&mut self, cx: &mut Context<Self>) {
+        let history = &mut self.webhook_history;
+        let Some(command) = history.command.take() else {
+            self.busy.remove(WEBHOOK_HISTORY_ACTION);
+            cx.notify();
+            return;
+        };
+        let Ok(params) = serde_json::to_value(&command) else {
+            history.interrupted(command);
+            self.busy.remove(WEBHOOK_HISTORY_ACTION);
+            cx.notify();
+            return;
+        };
+        let session = history.session;
+        history.command = Some(command);
+        let future = self.raw_call(method::AGENT_WEBHOOK_HISTORY, params);
+        cx.spawn(async move |this, cx| {
+            let result = future.await;
+            let Ok(()) = this.update(cx, |store, cx| {
+                if store.accept_webhook_history(session, result) {
+                    store.send_webhook_history(cx);
+                }
+            }) else {
+                // 窗口已释放；下一次显式 Prepare 从原库找回未确认操作。
+                return;
+            };
+        })
+        .detach();
     }
     #[must_use]
     pub fn integration(&self) -> Option<&PlatformIntegrationDto> {
@@ -1625,6 +1871,14 @@ fn daemon_string_to_json(spec_key: &str, wire: &str) -> Value {
 mod tests {
     use std::sync::Arc;
 
+    use fluxdown_protocol::DaemonEvent;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use fluxdown_protocol::daemon::{
+        WebhookHistoryCommand as Command, WebhookHistoryIntent as Intent,
+        WebhookHistoryReply as Reply,
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData};
     use serde_json::json;
 
     use super::{SettingsErrorKind, SettingsStore, preference_is_synced};
@@ -1704,6 +1958,218 @@ mod tests {
         assert_eq!(store.webhook_deliveries().len(), 3);
         store.apply_webhook_event(&DaemonEvent::WebhooksCleared);
         assert!(store.webhook_deliveries().is_empty());
+    }
+
+    fn history_store() -> SettingsStore {
+        let mut store = SettingsStore::new(Arc::new(NullPort));
+        store.reopen_load_gates();
+        store.daemon_connected = true;
+        store
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn webhook_history_without_local_identity_refuses_clear_and_check_before_prepare() {
+        let mut store = history_store();
+        for populated in [false, true] {
+            if populated {
+                store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("new", 1)]));
+            }
+            let view = store.webhook_history_view();
+            assert!(!store.can_clear_webhook_history());
+            for check_only in [false, true] {
+                assert!(!store.prepare_webhook_history(view, check_only));
+                assert_eq!(store.webhook_history_view(), view);
+                assert!(store.webhook_history.command.is_none());
+            }
+        }
+        assert_eq!(store.webhook_deliveries()[0].delivery_id, "new");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn history_intent() -> Intent {
+        Intent {
+            library_id: "original-library".into(),
+            grant_id: "local-grant".into(),
+            generation: 7,
+            operation_id: "first-clear".into(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn history_reply(store: &mut SettingsStore, reply: Reply) {
+        assert!(store.accept_webhook_history(
+            store.webhook_history.session,
+            Ok(serde_json::to_value(reply).unwrap()),
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn webhook_history_lost_commit_resolves_once_without_erasing_later_deliveries() {
+        let mut store = history_store();
+        store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![
+            delivery("old", 1),
+            delivery("recent", 2),
+        ]));
+        let id = history_intent();
+        let view = store.webhook_history_view();
+        assert!(store.prepare_webhook_history(view, false));
+        assert_eq!(
+            store.webhook_history.command,
+            Some(Command::Prepare {
+                visible_ids: vec!["recent".into(), "old".into()],
+            })
+        );
+        assert!(!store.prepare_webhook_history(store.webhook_history_view(), false));
+        history_reply(&mut store, Reply::Prepared(id.clone()));
+        assert_eq!(
+            store.webhook_history.command,
+            Some(Command::Commit(id.clone()))
+        );
+
+        store.apply_webhook_event(&DaemonEvent::WebhooksCleared);
+        store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("later", 3)]));
+        assert!(store.accept_webhook_history(
+            store.webhook_history.session,
+            Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+        ));
+        assert_eq!(
+            store.webhook_history.command,
+            Some(Command::Resolve(id.clone()))
+        );
+        history_reply(&mut store, Reply::Committed(id.clone()));
+        assert_eq!(
+            store.webhook_history.command,
+            Some(Command::Acknowledge(id.clone()))
+        );
+        history_reply(&mut store, Reply::Acknowledged(id));
+        assert!(store.webhook_history.command.is_none());
+        assert_eq!(store.webhook_history_notice(), Some("webhookLogCommitted"));
+        assert_eq!(store.webhook_deliveries()[0].delivery_id, "later");
+        assert!(!store.prepare_webhook_history(view, false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn webhook_history_restart_recovers_old_number_with_or_without_visible_deliveries() {
+        for populated in [false, true] {
+            let mut store = history_store();
+            if populated {
+                store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("new", 1)]));
+            }
+            let id = history_intent();
+            assert!(store.prepare_webhook_history(store.webhook_history_view(), !populated));
+            history_reply(&mut store, Reply::Pending(id.clone()));
+            assert_eq!(
+                store.webhook_history.command,
+                Some(Command::Resolve(id.clone()))
+            );
+            history_reply(&mut store, Reply::Rejected(id.clone()));
+            assert_eq!(
+                store.webhook_history.command,
+                Some(Command::Acknowledge(id.clone()))
+            );
+            history_reply(&mut store, Reply::Acknowledged(id));
+            assert!(store.webhook_history.command.is_none());
+            assert_eq!(store.webhook_history_notice(), Some("webhookLogRejected"));
+            assert_eq!(store.can_clear_webhook_history(), populated);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn webhook_history_stale_view_and_reconnect_cannot_inherit_a_prepared_clear() {
+        let mut store = history_store();
+        store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("before", 1)]));
+        let old_view = store.webhook_history_view();
+        store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("new", 2)]));
+        assert!(!store.prepare_webhook_history(old_view, false));
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), false));
+        let old_session = store.webhook_history.session;
+        store.reopen_load_gates();
+        assert!(!store.can_clear_webhook_history());
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), true));
+        let id = history_intent();
+        assert!(!store.accept_webhook_history(
+            old_session,
+            Ok(serde_json::to_value(Reply::Prepared(id.clone())).unwrap()),
+        ));
+        assert_eq!(
+            store.webhook_history.command,
+            Some(Command::Prepare {
+                visible_ids: vec![]
+            })
+        );
+        history_reply(&mut store, Reply::Stale);
+        assert_eq!(
+            store.webhook_history_notice(),
+            Some("webhookLogNothingPending")
+        );
+
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), false));
+        store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("newer", 3)]));
+        history_reply(&mut store, Reply::Prepared(id.clone()));
+        assert_eq!(store.webhook_history.command, Some(Command::Resolve(id)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn webhook_history_mismatched_decisions_and_lost_ack_never_authorize_another_clear() {
+        let mut store = history_store();
+        store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("record", 1)]));
+        let id = history_intent();
+        let other = Intent {
+            grant_id: "replacement".into(),
+            ..id.clone()
+        };
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), false));
+        history_reply(&mut store, Reply::Prepared(id.clone()));
+        history_reply(&mut store, Reply::Committed(other.clone()));
+        assert_eq!(
+            store.webhook_history.command,
+            Some(Command::Resolve(id.clone()))
+        );
+        history_reply(&mut store, Reply::Rejected(other.clone()));
+        assert!(store.webhook_history.command.is_none());
+        assert_eq!(store.webhook_history_notice(), Some("webhookLogUnknown"));
+        assert!(!store.prepare_webhook_history(store.webhook_history_view(), false));
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), true));
+        history_reply(&mut store, Reply::Pending(other));
+        assert!(store.webhook_history.command.is_none());
+
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), true));
+        history_reply(&mut store, Reply::Pending(id.clone()));
+        history_reply(&mut store, Reply::Committed(id));
+        assert!(store.accept_webhook_history(store.webhook_history.session, Ok(json!({}))));
+        assert_eq!(
+            store.webhook_history_notice(),
+            Some("webhookLogCommittedUnconfirmed")
+        );
+        assert!(!store.can_clear_webhook_history());
+        assert_eq!(store.webhook_deliveries()[0].delivery_id, "record");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn webhook_history_unsupported_or_invalid_prepare_never_falls_back() {
+        let mut store = history_store();
+        store.apply_webhook_event(&DaemonEvent::WebhooksChanged(vec![delivery("record", 1)]));
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), false));
+        assert!(store.accept_webhook_history(
+            store.webhook_history.session,
+            Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),
+        ));
+        assert_eq!(
+            store.webhook_history_notice(),
+            Some("webhookLogUnsupported")
+        );
+        assert!(store.webhook_history.command.is_none());
+        assert!(store.prepare_webhook_history(store.webhook_history_view(), true));
+        assert!(store.accept_webhook_history(store.webhook_history.session, Ok(json!(true))));
+        assert_eq!(store.webhook_history_notice(), Some("webhookLogUnknown"));
+        assert!(store.webhook_history.command.is_none());
+        assert!(!store.can_clear_webhook_history());
     }
 
     const PREF: &str = "download.max_concurrent_tasks";

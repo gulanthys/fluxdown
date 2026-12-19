@@ -70,6 +70,8 @@ pub enum PeerFault {
     PoisonHashset,
     /// SENDINGPART 声明 `end_exclusive` 超文件尾。
     OutOfBounds,
+    /// 数据正确，但分片属于另一个文件。
+    WrongFile,
     /// 数据实际长度 ≠ 声明区间长度。
     LengthMismatch,
     /// 发送客户端从未请求的（但在界内的）区间数据。
@@ -165,7 +167,7 @@ async fn serve_peer(
             OP_REQUESTFILENAME => {
                 // 对端持有文件 → FileAnswer：hash(16) + nameLen(u16) + name。
                 let mut p = Vec::new();
-                p.extend_from_slice(&[0u8; 16]);
+                p.extend_from_slice(&payload[..16]);
                 p.extend_from_slice(&4u16.to_le_bytes());
                 p.extend_from_slice(b"mock");
                 stream
@@ -177,7 +179,7 @@ async fn serve_peer(
                 // FileStatus：hash(16) + bitCount(u16=0)（全量持有的简写，
                 // leech 端只按 opcode 推进协商，不读位图）。
                 let mut p = Vec::new();
-                p.extend_from_slice(&[0u8; 16]);
+                p.extend_from_slice(&payload[..16]);
                 p.extend_from_slice(&0u16.to_le_bytes());
                 stream
                     .write_all(&proto::frame(OP_FILESTATUS, &p))
@@ -203,7 +205,7 @@ async fn serve_peer(
                     hashes[0] = [0xAB; 16];
                 }
                 let mut p = Vec::new();
-                p.extend_from_slice(&[0u8; 16]); // file hash（peer 不校验此字段）
+                p.extend_from_slice(&payload[..16]);
                 p.extend_from_slice(&(pc as u16).to_le_bytes());
                 for h in &hashes {
                     p.extend_from_slice(h);
@@ -223,14 +225,25 @@ async fn serve_peer(
                 }
                 let large = opcode == OP_REQUESTPARTS_I64;
                 let rp = RequestParts::decode(&payload, large)?;
+                let mut root = rp.file_hash;
+                if fault == PeerFault::WrongFile {
+                    root[0] ^= 1;
+                }
                 if fault == PeerFault::Unrequested && !fired {
                     fired = true;
                     // 界内但从未请求的区间：[3*BS, 4*BS)（要求块 ≥ 4*BLOCK_SIZE）。
                     let bs = hash::BLOCK_SIZE;
                     let s = 3 * bs;
                     let e = (4 * bs).min(total);
-                    send_sending_part(&mut stream, s, e, &data[s as usize..e as usize], large)
-                        .await?;
+                    send_sending_part(
+                        &mut stream,
+                        &root,
+                        s,
+                        e,
+                        &data[s as usize..e as usize],
+                        large,
+                    )
+                    .await?;
                     continue;
                 }
                 for r in rp.ranges.iter().flatten() {
@@ -247,20 +260,41 @@ async fn serve_peer(
                     let slice = &data[r.start as usize..r.end_exclusive as usize];
                     match (apply, fault) {
                         (true, PeerFault::OutOfBounds) => {
-                            send_sending_part(&mut stream, r.start, total + 100, slice, large)
-                                .await?;
+                            send_sending_part(
+                                &mut stream,
+                                &root,
+                                r.start,
+                                total + 100,
+                                slice,
+                                large,
+                            )
+                            .await?;
                         }
                         (true, PeerFault::LengthMismatch) => {
                             let short = &slice[..slice.len().saturating_sub(1)];
-                            send_sending_part(&mut stream, r.start, r.end_exclusive, short, large)
-                                .await?;
+                            send_sending_part(
+                                &mut stream,
+                                &root,
+                                r.start,
+                                r.end_exclusive,
+                                short,
+                                large,
+                            )
+                            .await?;
                         }
                         (true, PeerFault::Compressed) => {
-                            send_compressed_part(&mut stream, r.start, slice).await?;
+                            send_compressed_part(&mut stream, &root, r.start, slice).await?;
                         }
                         _ => {
-                            send_sending_part(&mut stream, r.start, r.end_exclusive, slice, large)
-                                .await?;
+                            send_sending_part(
+                                &mut stream,
+                                &root,
+                                r.start,
+                                r.end_exclusive,
+                                slice,
+                                large,
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -272,13 +306,14 @@ async fn serve_peer(
 
 async fn send_sending_part(
     stream: &mut TcpStream,
+    root: &[u8; 16],
     start: u64,
     end_exclusive: u64,
     data: &[u8],
     large: bool,
 ) -> Result<(), DownloadError> {
     let mut p = Vec::new();
-    p.extend_from_slice(&[0u8; 16]); // file hash（peer 端忽略）
+    p.extend_from_slice(root);
     if large {
         p.extend_from_slice(&start.to_le_bytes());
         p.extend_from_slice(&end_exclusive.to_le_bytes());
@@ -304,6 +339,7 @@ async fn send_sending_part(
 
 async fn send_compressed_part(
     stream: &mut TcpStream,
+    root: &[u8; 16],
     start: u64,
     data: &[u8],
 ) -> Result<(), DownloadError> {
@@ -317,7 +353,7 @@ async fn send_compressed_part(
     let packed = enc.finish().map_err(DownloadError::Io)?;
 
     let mut p = Vec::new();
-    p.extend_from_slice(&[0u8; 16]); // file hash
+    p.extend_from_slice(root);
     p.extend_from_slice(&(start as u32).to_le_bytes());
     p.extend_from_slice(&(packed.len() as u32).to_le_bytes());
     p.extend_from_slice(&packed);

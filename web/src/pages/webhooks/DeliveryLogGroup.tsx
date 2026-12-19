@@ -1,4 +1,4 @@
-// 投递记录分组：最近投递（实时，来自 `webhooksChanged` 事件）+ 模拟一次完成事件 + 清空。
+// 投递记录分组：最近投递（实时，来自 `webhooksChanged` 事件）+ 模拟一次完成事件。
 
 import { useMemo, useState } from 'react'
 import { useT } from '../../i18n'
@@ -7,7 +7,6 @@ import { errorMessage, rpc, useDaemon } from '../../lib/rpc'
 import { Button } from '../../ui'
 import { NO_DELIVERIES, selectDeliveries } from './endpoints'
 import { WebhookGroup } from './WebhookGroup'
-import type { RunWrite } from './write'
 
 /** 页面只渲染最近这么多条（GPUI 同）。 */
 const VISIBLE_DELIVERIES = 50
@@ -20,7 +19,7 @@ function formatTimestamp(ms: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-export function DeliveryLogGroup({ disabled, runWrite }: { disabled: boolean; runWrite: RunWrite }) {
+export function DeliveryLogGroup({ disabled }: { disabled: boolean }) {
   const t = useT()
   const deliveries = useDaemon(selectDeliveries, NO_DELIVERIES)
   const [simulating, setSimulating] = useState(false)
@@ -47,11 +46,6 @@ export function DeliveryLogGroup({ disabled, runWrite }: { disabled: boolean; ru
       setSimulating(false)
     }
   }
-
-  const clear = () =>
-    runWrite(async () => {
-      await rpc.daemon.webhook.clearDeliveries()
-    })
 
   return (
     <WebhookGroup title={t('webhookDeliveryLog')} subtitle={t('webhookLogSubtitle')}>
@@ -86,9 +80,6 @@ export function DeliveryLogGroup({ disabled, runWrite }: { disabled: boolean; ru
         <div className="flex w-full flex-wrap justify-end gap-2 pt-2 narrow:[&>*]:flex-1">
           <Button loading={simulating} disabled={disabled || simulating} onClick={() => void simulate()}>
             {simulating ? t('webhookLogPending') : t('webhookLogSimulate')}
-          </Button>
-          <Button disabled={disabled || deliveries.length === 0} onClick={() => void clear()}>
-            {t('webhookLogClear')}
           </Button>
         </div>
       </div>

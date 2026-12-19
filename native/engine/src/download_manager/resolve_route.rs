@@ -1,25 +1,117 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::FutureExt;
 
-use super::{DownloadProtocol, ProtocolProxies, ProxyConfig, is_bt_url, is_ed2k_url};
+use super::{DownloadProtocol, ProtocolProxies, ProxyConfig, QueuedTask, is_bt_url, is_ed2k_url};
+use crate::auto_proxy::RoutePath;
+use crate::logger::log_info;
 use crate::plugin::call_egress::{EgressOutcome, EgressPlan, PlanTask, plan_call};
-use crate::plugin::{PluginError, PluginManager, ResolveRequest, ResolveResult, ResolveVariant};
+use crate::plugin::{
+    CancelReason, PluginError, PluginManager, ResolveRequest, ResolveResult, ResolveVariant,
+};
+use crate::selection::HostSelection;
+
+type Plan = Result<EgressPlan, PluginError>;
+type Resolution = Result<Option<ResolveResult>, PluginError>;
+
+fn is_audio_track(url: &str) -> bool {
+    !url.trim().is_empty()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OriginalRequest {
+    has_audio: bool,
+    hls_hint: bool,
+    repeatable: bool,
+}
+
+impl OriginalRequest {
+    pub(super) fn start(queued: &QueuedTask) -> Self {
+        Self {
+            has_audio: queued.audio_url.as_deref().is_some_and(is_audio_track),
+            hls_hint: queued.hls_hint,
+            repeatable: repeatable_capture(
+                queued.method.as_deref(),
+                queued.body.is_some(),
+                queued.hint_file_size,
+                queued.range_supported,
+            ),
+        }
+    }
+
+    pub(super) fn resume(method: &str, hls_hint: bool) -> Self {
+        // On resume the old resolver's stored audio URL is a cleanup marker, not a live track.
+        Self {
+            has_audio: false,
+            hls_hint,
+            repeatable: method.is_empty(),
+        }
+    }
+
+    fn target(self, result: &ResolveResult) -> Option<ResolvedRoute> {
+        if result.manifest.is_some() || is_bt_url(&result.url) || is_ed2k_url(&result.url) {
+            return None;
+        }
+        let has_audio = result
+            .audio_url
+            .as_deref()
+            .map_or(self.has_audio, is_audio_track);
+        Some(ResolvedRoute {
+            protocol: DownloadProtocol::for_source(&result.url, has_audio, self.hls_hint),
+            has_audio,
+        })
+    }
+}
+
+fn repeatable_capture(
+    method: Option<&str>,
+    has_body: bool,
+    hint: i64,
+    range_verified: bool,
+) -> bool {
+    !has_body
+        && method.is_none_or(|method| {
+            let method = method.trim();
+            method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+        })
+        && (hint == 0 || (hint > 0 && range_verified))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedRoute {
+    protocol: DownloadProtocol,
+    has_audio: bool,
+}
+
+struct Replan {
+    global: ProxyConfig,
+    initial: DownloadProtocol,
+    forced: Option<RoutePath>,
+    tried: Vec<RoutePath>,
+}
 
 pub(super) struct ResolverRoutes {
-    pub overrides: Arc<ProtocolProxies>,
-    replan: Option<(ProxyConfig, DownloadProtocol)>,
+    pub(super) overrides: Arc<ProtocolProxies>,
+    original: OriginalRequest,
+    replan: Option<Replan>,
+}
+
+fn exit_pinned(url: &str) -> bool {
+    crate::segment_coordinator::extract_host(url)
+        .as_deref()
+        .is_some_and(crate::route_health::exit_pinned_active)
 }
 
 impl ResolverRoutes {
-    pub fn new(
+    pub(super) fn new(
         global: &ProxyConfig,
         overrides: Arc<ProtocolProxies>,
         url: &str,
         task: PlanTask<'_>,
-        has_audio: bool,
-    ) -> (Result<EgressPlan, PluginError>, Self) {
-        let protocol = DownloadProtocol::for_http_family(url, has_audio);
+        mut original: OriginalRequest,
+    ) -> (Plan, Self) {
+        let protocol = DownloadProtocol::for_source(url, original.has_audio, original.hls_hint);
         let use_protocol = task.proxy_url.is_empty()
             && !global
                 .rules
@@ -28,47 +120,81 @@ impl ResolverRoutes {
             && overrides.has_http_family_override()
             && !is_bt_url(url)
             && !is_ed2k_url(url);
-        let initial = if use_protocol {
+        let mut initial = if use_protocol {
             protocol_plan(global, &overrides, url, task, protocol)
         } else {
             Ok(plan_call(global, url, task))
         };
+        if let Ok(plan) = &mut initial {
+            if original.repeatable && (use_protocol || plan.steps.len() > 1) {
+                original.repeatable = !exit_pinned(url);
+            }
+            if !original.repeatable {
+                plan.steps.truncate(1);
+            }
+        }
         (
             initial,
             Self {
                 overrides,
-                replan: use_protocol.then(|| (global.clone(), protocol)),
+                original,
+                replan: use_protocol.then(|| Replan {
+                    global: global.clone(),
+                    initial: protocol,
+                    forced: task.forced,
+                    tried: task.tried.to_vec(),
+                }),
             },
         )
     }
 
-    pub fn retry_protocol(&self, url: &str, result: &ResolveResult) -> Option<DownloadProtocol> {
-        let (_, initial) = self.replan.as_ref()?;
-        let actual = result_protocol(url, result)?;
-        (self.overrides.raw(*initial) != self.overrides.raw(actual)).then_some(actual)
-    }
-
-    pub async fn retry_plan(
+    fn retry(
         &self,
-        url: &str,
-        protocol: DownloadProtocol,
-    ) -> Result<EgressPlan, PluginError> {
-        let (global, _) = self.replan.as_ref().ok_or_else(|| {
-            PluginError::Runtime("Missing protocol proxy context for resolver".to_owned())
-        })?;
-        let global = global.clone();
-        let overrides = self.overrides.clone();
-        let url = url.to_owned();
-        tokio::task::spawn_blocking(move || {
-            protocol_plan(&global, &overrides, &url, PlanTask::default(), protocol)
-        })
-        .await
-        .map_err(|error| PluginError::Runtime(format!("Plan protocol proxy: {error}")))?
+        request: Option<ResolveRequest>,
+        resolved: &ResolveResult,
+        choice: Option<VariantChoice>,
+    ) -> Result<Option<ResolverRetry<'_>>, PluginError> {
+        let Some(replan) = &self.replan else {
+            return Ok(None);
+        };
+        let Some(target) = self.original.target(resolved) else {
+            return Ok(None);
+        };
+        if self.overrides.raw(replan.initial) == self.overrides.raw(target.protocol) {
+            return Ok(None);
+        }
+        resolved
+            .check_repeatable_get()
+            .map_err(|_| replay_denied())?;
+        let request = request
+            .filter(|req| {
+                self.original.repeatable && !exit_pinned(&req.url) && !exit_pinned(&resolved.url)
+            })
+            .ok_or_else(replay_denied)?;
+        if choice.as_ref().is_some_and(|choice| !choice.unique) {
+            return Err(variant_changed());
+        }
+        Ok(Some(ResolverRetry {
+            request,
+            target,
+            choice,
+            replan,
+            routes: self,
+        }))
     }
+}
 
-    pub fn may_retry(&self) -> bool {
-        self.replan.is_some()
-    }
+fn replay_denied() -> PluginError {
+    PluginError::InvalidOutput(
+        "Cannot replay a single-use resolver request on another exit".to_owned(),
+    )
+}
+
+fn variant_changed() -> PluginError {
+    PluginError::InvalidOutput(
+        "Resolver changed or ambiguously matched the selected variant after switching protocol proxy"
+            .to_owned(),
+    )
 }
 
 fn protocol_plan(
@@ -87,7 +213,7 @@ fn protocol_plan(
     })
 }
 
-pub(super) async fn attempt(
+async fn attempt(
     manager: &PluginManager,
     identity: &str,
     req: ResolveRequest,
@@ -102,28 +228,152 @@ pub(super) async fn attempt(
         .await
     {
         Ok(result) => result,
-        Err(panic) => {
-            let message = panic
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("resolver panicked");
-            (
-                Err(PluginError::Runtime(message.to_owned())),
-                EgressOutcome::default(),
-            )
-        }
+        Err(_) => (
+            Err(PluginError::Runtime("resolver panicked".to_owned())),
+            EgressOutcome::default(),
+        ),
     }
 }
 
-fn result_protocol(source: &str, result: &ResolveResult) -> Option<DownloadProtocol> {
-    let url = if result.url.is_empty() {
-        source
-    } else {
-        &result.url
+/// The same plugin, original request (including resolver_item) and output preference
+/// apply to both calls. A successful first call is the only source of a retry.
+pub(super) async fn resolve(
+    (plan, routes): (Plan, &ResolverRoutes),
+    manager: &PluginManager,
+    identity: &str,
+    request: ResolveRequest,
+    selector: Option<&dyn HostSelection>,
+    container: impl Future<Output = String>,
+) -> (Resolution, EgressOutcome, Option<CancelReason>) {
+    let selector = selector.filter(|_| request.resolver_item.is_empty());
+    let original = (routes.replan.is_some() && routes.original.repeatable).then(|| request.clone());
+    let task_id = (selector.is_some() && original.is_none()).then(|| request.task_id.clone());
+    let (mut result, mut egress) = attempt(manager, identity, request, plan).await;
+    let Ok(Some(resolved)) = &mut result else {
+        return (result, egress, None);
     };
-    (result.manifest.is_none() && !is_bt_url(url) && !is_ed2k_url(url))
-        .then(|| DownloadProtocol::for_http_family(url, result.audio_url.is_some()))
+    let container = if !resolved.variants.is_empty()
+        || resolved.audio_url.as_deref().is_some_and(is_audio_track)
+    {
+        container.await
+    } else {
+        String::new()
+    };
+    let choice = match collapse_resolve_variants(
+        original
+            .as_ref()
+            .map(|req| req.task_id.as_str())
+            .or(task_id.as_deref())
+            .unwrap_or_default(),
+        resolved,
+        selector,
+        &container,
+        original.is_some(),
+    )
+    .await
+    {
+        Ok(choice) => choice,
+        Err(()) => {
+            return (
+                Ok(None),
+                egress,
+                Some(CancelReason::VariantSelectionCancelled),
+            );
+        }
+    };
+    match routes.retry(original, resolved, choice) {
+        Ok(None) => {}
+        Err(error) => return (Err(error), egress, None),
+        Ok(Some(retry)) => {
+            (result, egress) = retry.run(manager, identity, egress).await;
+        }
+    }
+    if let Ok(Some(resolved)) = &mut result {
+        finalize_output(resolved, &container);
+    }
+    (result, egress, None)
+}
+
+struct ResolverRetry<'a> {
+    request: ResolveRequest,
+    target: ResolvedRoute,
+    choice: Option<VariantChoice>,
+    replan: &'a Replan,
+    routes: &'a ResolverRoutes,
+}
+
+impl ResolverRetry<'_> {
+    async fn plan(&self, first: &EgressOutcome) -> Plan {
+        let global = self.replan.global.clone();
+        let overrides = self.routes.overrides.clone();
+        let protocol = self.target.protocol;
+        let url = self.request.url.clone();
+        let used = first.used.as_ref().and_then(|step| step.route);
+        let forced = self
+            .replan
+            .forced
+            .filter(|_| used.is_none() && first.failed.is_empty());
+        let mut tried = self.replan.tried.clone();
+        tried.extend_from_slice(&first.failed);
+        tokio::task::spawn_blocking(move || {
+            let task = PlanTask {
+                proxy_url: "",
+                forced,
+                tried: &tried,
+            };
+            let plan = protocol_plan(&global, &overrides, &url, task, protocol)?;
+            remaining_plan(plan, task, used)
+        })
+        .await
+        .map_err(|_| PluginError::Runtime("Failed to plan protocol proxy".to_owned()))?
+    }
+
+    async fn run(
+        self,
+        manager: &PluginManager,
+        identity: &str,
+        mut first: EgressOutcome,
+    ) -> (Resolution, EgressOutcome) {
+        let plan = self.plan(&first).await;
+        let (replacement, mut egress) = attempt(manager, identity, self.request, plan).await;
+        if !first.failed.is_empty() {
+            first.failed.append(&mut egress.failed);
+            egress.failed = first.failed;
+        }
+        let result = replacement.and_then(|result| {
+            accept_retry(
+                result,
+                self.choice.as_ref(),
+                self.target,
+                self.routes.original,
+            )
+        });
+        (result, egress)
+    }
+}
+
+// plan_call excludes tried alternatives, but its chosen takeoff can also be spent.
+// A forced Auto route was reserved (and marked tried) before the first fixed exit.
+fn remaining_plan(mut plan: EgressPlan, task: PlanTask<'_>, used: Option<RoutePath>) -> Plan {
+    if let Some(forced) = task.forced
+        && let Some(takeoff) = plan.steps.first().and_then(|step| step.route)
+        && forced != takeoff
+    {
+        return Err(PluginError::Runtime(
+            "Reserved resolver exit unavailable".to_owned(),
+        ));
+    }
+    plan.steps.retain(|step| {
+        step.route.is_none_or(|route| {
+            Some(route) != used && (Some(route) == task.forced || !task.tried.contains(&route))
+        })
+    });
+    if plan.steps.is_empty() {
+        return Err(PluginError::Runtime(
+            "No unused resolver exit available".to_owned(),
+        ));
+    }
+    Ok(plan)
 }
 
 pub(super) struct VariantChoice {
@@ -132,10 +382,11 @@ pub(super) struct VariantChoice {
     width: i64,
     height: i64,
     required_bandwidth: Option<i64>,
+    unique: bool,
 }
 
 impl VariantChoice {
-    pub fn new(variants: &[ResolveVariant], index: usize) -> Option<Self> {
+    fn new(variants: &[ResolveVariant], index: usize) -> Option<Self> {
         let variant = variants.get(index)?;
         let mut choice = Self {
             label: variant.label.clone(),
@@ -143,6 +394,7 @@ impl VariantChoice {
             width: variant.width,
             height: variant.height,
             required_bandwidth: None,
+            unique: true,
         };
         if variants
             .iter()
@@ -151,6 +403,7 @@ impl VariantChoice {
             .is_some()
         {
             choice.required_bandwidth = Some(variant.bandwidth);
+            choice.unique = choice.matching_index(variants).is_some();
         }
         Some(choice)
     }
@@ -175,38 +428,26 @@ impl VariantChoice {
     }
 }
 
-/// Accepts only the same uniquely identifiable variant on the second pass; a
-/// result from another protocol could be bound to yet another exit and must not
-/// reach the download.
-pub(super) fn accept_retry(
-    source: &str,
-    mut result: Option<ResolveResult>,
+fn accept_retry(
+    result: Option<ResolveResult>,
     choice: Option<&VariantChoice>,
-    protocol: DownloadProtocol,
-    overrides: &ProtocolProxies,
-) -> Result<Option<ResolveResult>, PluginError> {
-    if let Some(resolved) = &mut result {
+    target: ResolvedRoute,
+    original: OriginalRequest,
+) -> Resolution {
+    if let Some(mut resolved) = result {
         if let Some(choice) = choice {
-            let Some(index) = choice
+            let index = choice
                 .matching_index(&resolved.variants)
-                .and_then(|index| i32::try_from(index).ok())
-            else {
-                return Err(PluginError::InvalidOutput(
-                    "Resolver changed or ambiguously matched the selected variant after switching protocol proxy"
-                        .to_owned(),
-                ));
-            };
-            let variants = std::mem::take(&mut resolved.variants);
-            super::apply_chosen_variant(resolved, variants, index);
+                .ok_or_else(variant_changed)?;
+            resolved.apply_variant(index);
         } else if !resolved.variants.is_empty() {
-            return Err(PluginError::InvalidOutput(
-                "Resolver returned unexpected variants after switching protocol proxy".to_owned(),
-            ));
+            return Err(variant_changed());
         }
-        if result_protocol(source, resolved)
-            .is_some_and(|actual| overrides.raw(actual) == overrides.raw(protocol))
-        {
-            return Ok(result);
+        resolved
+            .check_repeatable_get()
+            .map_err(|_| replay_denied())?;
+        if original.target(&resolved) == Some(target) {
+            return Ok(Some(resolved));
         }
     }
     Err(PluginError::InvalidOutput(
@@ -214,38 +455,79 @@ pub(super) fn accept_retry(
     ))
 }
 
-/// 收尾时由引擎合并 / 转封装的结果（独立音轨、HLS、DASH）按全局输出容器改写展示用容器，
-/// 独立音轨的文件名换成最终扩展名，使选择框与落盘文件一致。格式取决于码流
-/// （`auto` / `original`）时清空容器、不改文件名。重试结果须先经同一改写再做变体匹配。
-pub(super) fn align_output_container(result: &mut ResolveResult, container: &str) {
-    let ext = crate::media_output::predicted_ext(container);
-    let top_pair = result.audio_url.as_deref().is_some_and(|a| !a.is_empty());
-    for variant in &mut result.variants {
-        let pair = match variant.audio_url.as_deref() {
-            Some(audio) => !audio.is_empty(),
-            None => top_pair,
-        };
-        if !pair && !engine_finalized(&variant.url) {
-            continue;
-        }
-        variant.container = ext.unwrap_or_default().to_owned();
-        if pair
-            && let Some(ext) = ext
-            && let Some(name) = &mut variant.file_name
-        {
-            *name = with_extension(name, ext);
+pub(super) async fn collapse_resolve_variants(
+    task_id: &str,
+    result: &mut ResolveResult,
+    selector: Option<&dyn HostSelection>,
+    container: &str,
+    track_choice: bool,
+) -> Result<Option<VariantChoice>, ()> {
+    let mut index = result.default_variant();
+    if result.variants.len() > 1
+        && let Some(selector) = selector
+    {
+        // PluginManager validates at most 50 variants; both indexes fit the host's i32.
+        let top_pair = result.audio_url.as_deref().is_some_and(is_audio_track);
+        let options: Vec<_> = result
+            .variants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| crate::model::ResolveVariantOption {
+                index: i as i32,
+                label: v.label.clone(),
+                container: display_container(v, top_pair, container).to_owned(),
+                bandwidth: v.bandwidth,
+                width: v.width,
+                height: v.height,
+                total_bytes: v.total_bytes.unwrap_or(0),
+            })
+            .collect();
+        let outcome = selector
+            .select_resolve_variant(task_id, &options, index as i32, Duration::from_secs(60))
+            .await;
+        log_info!("[plugin-resolve] task {task_id} variant selection outcome: {outcome:?}");
+        let selected = usize::try_from(outcome.into_inner()).map_err(|_| ())?;
+        if selected < result.variants.len() {
+            index = selected;
         }
     }
-    if top_pair
-        && let Some(ext) = ext
+    let choice = if track_choice {
+        VariantChoice::new(&result.variants, index)
+    } else {
+        None
+    };
+    result.apply_variant(index);
+    Ok(choice)
+}
+
+// Never replace the plugin's original container in the selection evidence with a
+// display-only prediction: two different tracks can both be shown as e.g. MKV.
+fn display_container<'a>(variant: &'a ResolveVariant, top_pair: bool, container: &str) -> &'a str {
+    let pair = variant
+        .audio_url
+        .as_deref()
+        .map_or(top_pair, is_audio_track);
+    if pair || crate::source_kind::manifest(&variant.url).is_some() {
+        crate::media_output::predicted_ext(container).unwrap_or_default()
+    } else {
+        &variant.container
+    }
+}
+
+fn finalize_output(result: &mut ResolveResult, container: &str) {
+    let Some(audio) = &mut result.audio_url else {
+        return;
+    };
+    if !is_audio_track(audio) {
+        // The queue inherits on None and clears a previous track on Some("").
+        audio.clear();
+        return;
+    }
+    if let Some(ext) = crate::media_output::predicted_ext(container)
         && let Some(name) = &mut result.file_name
     {
         *name = with_extension(name, ext);
     }
-}
-
-fn engine_finalized(url: &str) -> bool {
-    crate::hls_downloader::is_hls_url(url) || crate::dash_downloader::is_dash_url(url)
 }
 
 /// 换扩展名：末段 `.xxx`（1–5 位字母数字）视为扩展名，否则直接追加。
@@ -263,226 +545,4 @@ fn with_extension(name: &str, ext: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        ProxyConfig, ResolveResult, ResolveVariant, ResolverRoutes, VariantChoice, accept_retry,
-        align_output_container, with_extension,
-    };
-    use crate::protocol_proxy::{DownloadProtocol, ProtocolProxies};
-    use std::sync::Arc;
-
-    fn overrides(http: &str, hls: &str) -> ProtocolProxies {
-        ProtocolProxies::from_config(
-            &[
-                ("proxy_protocol_http".to_owned(), http.to_owned()),
-                ("proxy_protocol_hls".to_owned(), hls.to_owned()),
-            ]
-            .into(),
-        )
-    }
-
-    fn resolved(url: &str) -> ResolveResult {
-        ResolveResult {
-            url: url.to_owned(),
-            ..ResolveResult::default()
-        }
-    }
-
-    fn variant(url: &str, bandwidth: i64) -> ResolveVariant {
-        ResolveVariant {
-            label: "1080p".to_owned(),
-            url: url.to_owned(),
-            bandwidth,
-            width: 1920,
-            height: 1080,
-            container: "mp4".to_owned(),
-            ..ResolveVariant::default()
-        }
-    }
-
-    fn pair_variant(label: &str, audio: Option<&str>, name: &str) -> ResolveVariant {
-        ResolveVariant {
-            label: label.to_owned(),
-            url: format!("https://cdn.test/{label}.mp4"),
-            audio_url: audio.map(str::to_owned),
-            file_name: Some(name.to_owned()),
-            container: "mp4".to_owned(),
-            ..ResolveVariant::default()
-        }
-    }
-
-    #[test]
-    fn merged_variants_follow_output_container() {
-        let mut res = ResolveResult {
-            variants: vec![
-                pair_variant("1080p", Some("https://cdn.test/a.m4a"), "Mix｜開車.mp4"),
-                // 仅音频：显式空音轨 = 普通下载，保持插件给的容器与文件名。
-                pair_variant("audio", Some(""), "Mix｜開車.m4a"),
-                ResolveVariant {
-                    label: "hls".to_owned(),
-                    url: "https://cdn.test/master.m3u8".to_owned(),
-                    file_name: Some("live.mp4".to_owned()),
-                    container: "mp4".to_owned(),
-                    ..ResolveVariant::default()
-                },
-            ],
-            ..ResolveResult::default()
-        };
-        align_output_container(&mut res, "mkv");
-        assert_eq!(res.variants[0].container, "mkv");
-        assert_eq!(res.variants[0].file_name.as_deref(), Some("Mix｜開車.mkv"));
-        assert_eq!(res.variants[1].container, "mp4");
-        assert_eq!(res.variants[1].file_name.as_deref(), Some("Mix｜開車.m4a"));
-        // HLS 的文件名由下载器归一（.ts → 收尾改名），只改展示容器。
-        assert_eq!(res.variants[2].container, "mkv");
-        assert_eq!(res.variants[2].file_name.as_deref(), Some("live.mp4"));
-    }
-
-    #[test]
-    fn undetermined_container_is_cleared_and_top_level_pair_renamed() {
-        let mut res = ResolveResult {
-            audio_url: Some("https://cdn.test/a.m4a".to_owned()),
-            file_name: Some("clip.webm".to_owned()),
-            variants: vec![pair_variant("720p", None, "clip.webm")],
-            ..ResolveResult::default()
-        };
-        align_output_container(&mut res, "auto");
-        assert_eq!(res.variants[0].container, "");
-        assert_eq!(res.variants[0].file_name.as_deref(), Some("clip.webm"));
-        align_output_container(&mut res, "bogus");
-        assert_eq!(res.variants[0].container, "mp4");
-        assert_eq!(res.file_name.as_deref(), Some("clip.mp4"));
-    }
-
-    #[test]
-    fn extension_replacement_keeps_dotted_titles() {
-        assert_eq!(with_extension("a.b.webm", "mkv"), "a.b.mkv");
-        assert_eq!(with_extension("Vol.1 第二集", "mp4"), "Vol.1 第二集.mp4");
-        assert_eq!(with_extension(".hidden", "mp4"), ".hidden.mp4");
-        assert_eq!(with_extension("noext", "mkv"), "noext.mkv");
-    }
-
-    #[test]
-    fn does_not_retry_when_protocols_share_exit() {
-        let overrides = overrides("socks5://proxy.test:1080", "socks5://proxy.test:1080");
-        let routes = ResolverRoutes {
-            overrides: Arc::new(overrides),
-            replan: Some((ProxyConfig::default(), DownloadProtocol::Http)),
-        };
-
-        assert_eq!(
-            routes.retry_protocol(
-                "https://source.test/video",
-                &resolved("https://cdn.test/live.m3u8")
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn retry_accepts_same_variant_after_protocol_switch() {
-        let overrides = overrides("socks5://http.test:1080", "socks5://hls.test:1080");
-        let mut first = resolved("");
-        let lower_quality = |url| ResolveVariant {
-            label: "720p".to_owned(),
-            ..variant(url, 500)
-        };
-        first.variants = vec![
-            lower_quality("https://cdn.test/old-720.m3u8"),
-            variant("https://cdn.test/old.m3u8", 1_000),
-        ];
-        let choice = VariantChoice::new(&first.variants, 1).expect("selected variant");
-        let mut replacement = resolved("");
-        replacement.variants = vec![
-            variant("https://cdn.test/new.m3u8", 1_500),
-            lower_quality("https://cdn.test/new-720.m3u8"),
-        ];
-
-        let accepted = accept_retry(
-            "https://source.test/video",
-            Some(replacement),
-            Some(&choice),
-            DownloadProtocol::Hls,
-            &overrides,
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(accepted.url, "https://cdn.test/new.m3u8");
-        assert!(accepted.variants.is_empty());
-    }
-
-    #[test]
-    fn retry_rejects_variant_mismatch() {
-        let overrides = overrides("socks5://http.test:1080", "socks5://hls.test:1080");
-        let choice = VariantChoice::new(&[variant("https://cdn.test/old.m3u8", 1_000)], 0)
-            .expect("selected variant");
-        let mut replacement = resolved("");
-        replacement.variants = vec![ResolveVariant {
-            label: "720p".to_owned(),
-            ..variant("https://cdn.test/new.m3u8", 1_000)
-        }];
-
-        assert!(
-            accept_retry(
-                "https://source.test/video",
-                Some(replacement),
-                Some(&choice),
-                DownloadProtocol::Hls,
-                &overrides,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn retry_rejects_a_different_exit() {
-        let overrides = overrides("socks5://http.test:1080", "socks5://hls.test:1080");
-
-        assert!(
-            accept_retry(
-                "https://source.test/video",
-                Some(resolved("https://cdn.test/video.mp4")),
-                None,
-                DownloadProtocol::Hls,
-                &overrides,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn protocol_switch_is_selected_for_the_replacement_plan() {
-        let overrides = overrides("socks5://http.test:1080", "socks5://hls.test:1080");
-        let routes = ResolverRoutes {
-            overrides: Arc::new(overrides),
-            replan: Some((ProxyConfig::default(), DownloadProtocol::Http)),
-        };
-
-        assert_eq!(
-            routes.retry_protocol(
-                "https://source.test/video",
-                &resolved("https://cdn.test/live.m3u8")
-            ),
-            Some(DownloadProtocol::Hls)
-        );
-    }
-
-    #[tokio::test]
-    async fn retry_plan_uses_resolved_protocol_override() {
-        let routes = ResolverRoutes {
-            overrides: Arc::new(overrides(
-                "socks5://http.test:1080",
-                "socks5://hls.test:1080",
-            )),
-            replan: Some((ProxyConfig::default(), DownloadProtocol::Http)),
-        };
-
-        let plan = routes
-            .retry_plan("https://source.test/video", DownloadProtocol::Hls)
-            .await
-            .unwrap();
-
-        assert_eq!(plan.steps[0].proxy.host, "hls.test");
-    }
-}
+mod tests;

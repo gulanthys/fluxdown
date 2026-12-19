@@ -28,7 +28,7 @@ mod menus;
 mod offline_visibility;
 mod plugin_contributions;
 mod plugin_notices;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[path = "../../../native/portable_process.rs"]
 mod portable_process;
 mod power;
@@ -42,6 +42,9 @@ mod settings_port;
 #[cfg(windows)]
 mod shell_open;
 mod shortcuts;
+#[cfg(test)]
+#[path = "../../../native/storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
 #[cfg(windows)]
 mod text_scale;
 mod update_notices;
@@ -63,7 +66,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    logging::init();
     let result = app::run();
     logging::finish(
         result

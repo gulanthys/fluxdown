@@ -18,8 +18,8 @@ use fluxdown_protocol::{
     ServiceEvent, ThrottleOverrideParams,
 };
 use serde_json::Value;
-use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon_client::DaemonClient;
@@ -28,6 +28,8 @@ use crate::platform::system_load::{SystemLoadSample, SystemLoadSampler};
 
 /// 系统负载采样间隔（纯内存/procfs，不碰磁盘）。
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const THROTTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const THROTTLE_RETRY: Duration = Duration::from_secs(2);
 /// 连续超过进入阈值达到此时长后自动开启游戏模式。
 const ENTER_DELAY: Duration = Duration::from_secs(10);
 /// 连续低于退出阈值达到此时长后自动退出游戏模式（防止加载画面反复抖动）。
@@ -312,6 +314,7 @@ pub struct GameModeService {
     events: AgentEventHub,
     daemon: Option<Arc<DaemonClient>>,
     wake: Notify,
+    sender: tokio::sync::Mutex<()>,
 }
 
 impl GameModeService {
@@ -329,6 +332,7 @@ impl GameModeService {
             events,
             daemon,
             wake: Notify::new(),
+            sender: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -345,195 +349,172 @@ impl GameModeService {
 
     /// 设置或清除手动覆盖（`Some(true)` 强制开启，`Some(false)` 暂停自动，`None` 恢复自动）。
     pub fn set_manual(&self, active: Option<bool>) -> GameModeStatusDto {
-        let status = {
-            let mut guard = self.lock();
-            guard.set_manual(active);
-            guard.status()
+        self.apply_manual(&mut self.lock(), active)
+    }
+
+    /// 托盘一键切换：当前激活则关闭（手动禁用/恢复），当前未激活则强制开启。
+    pub fn toggle_manual(&self) -> GameModeStatusDto {
+        let mut guard = self.lock();
+        let next = if guard.status().active {
+            // 自动模式处于激活时，手动切换为暂停自动（免得 10s 后又自动弹回）。
+            guard.config.enabled.then_some(false)
+        } else {
+            Some(true)
         };
+        self.apply_manual(&mut guard, next)
+    }
+
+    fn apply_manual(&self, engine: &mut GameModeEngine, active: Option<bool>) -> GameModeStatusDto {
+        engine.set_manual(active);
+        let status = engine.status();
         self.publish_status(status);
         self.wake.notify_one();
         status
     }
 
-    /// 托盘一键切换：当前激活则关闭（手动禁用/恢复），当前未激活则强制开启。
-    pub fn toggle_manual(&self) -> GameModeStatusDto {
-        let next = {
-            let guard = self.lock();
-            if guard.status().active {
-                if guard.config.enabled {
-                    // 自动模式处于激活时，手动切换为暂停自动（免得 10s 后又自动弹回）。
-                    Some(false)
-                } else {
-                    None
-                }
-            } else {
-                Some(true)
-            }
-        };
-        self.set_manual(next)
-    }
-
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
-        let available = self.lock().available;
-        if !available {
+        let Some(daemon) = self.daemon.as_deref().filter(|_| self.lock().available) else {
             cancel.cancelled().await;
             return;
-        }
+        };
+        self.run_with(cancel, |params| Self::push_throttle(daemon, params))
+            .await;
+    }
 
+    async fn run_with<Fut: Future<Output = Option<Value>>>(
+        &self,
+        cancel: CancellationToken,
+        push: impl FnMut(ThrottleOverrideParams) -> Fut,
+    ) {
+        let Ok(_sender) = self.sender.try_lock() else {
+            tracing::warn!("game mode throttle sender already running");
+            return;
+        };
+        // None 表示断连；Some(default) 是必须送达的清空指令。重连即使同值也推进 watch 版本。
+        let (targets, pending) = watch::channel(None);
+        tokio::join!(
+            biased;
+            self.watch_targets(targets, cancel),
+            deliver_throttle(pending, push),
+        );
+    }
+
+    async fn watch_targets(
+        &self,
+        targets: watch::Sender<Option<ThrottleOverrideParams>>,
+        cancel: CancellationToken,
+    ) {
         let mut events = self.events.subscribe();
         let mut sampler = SystemLoadSampler::new();
-        let mut applied_throttle = ThrottleOverrideParams::default();
         let mut last_wall = SystemTime::now();
         let mut last_mono = Instant::now();
+        let mut next_sample = None;
+        let mut replay = true;
+        let mut sample = None;
 
-        loop {
-            let should_poll = self.lock().should_poll();
-            if !should_poll {
-                sampler.reset();
-            }
-
-            let mut need_replay_daemon = false;
-            let mut do_sample = false;
+        while !cancel.is_cancelled() {
+            // 事件只负责唤醒。失答期间积压的旧偏好、活动或连接事件不能覆盖最新快照。
+            let (target, should_poll) = {
+                let mut engine = self.lock();
+                let connected = self.events.inspect(|snapshot| {
+                    engine.set_config(GameModeConfig::from_preferences(&snapshot.preferences));
+                    engine.update_activity(&snapshot.daemon.runtime_stats);
+                    snapshot.daemon_connected
+                });
+                if !connected {
+                    engine.reset_observations();
+                }
+                if let Some(observation) = sample.take()
+                    && connected
+                    && engine.should_poll()
+                {
+                    engine.observe_sample(observation, last_mono);
+                }
+                self.publish_status(engine.status());
+                (
+                    connected.then(|| engine.desired_throttle()),
+                    connected && engine.should_poll(),
+                )
+            };
+            targets.send_if_modified(|current| {
+                if !replay && *current == target {
+                    return false;
+                }
+                *current = target;
+                true
+            });
 
             if should_poll {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = self.wake.notified() => {}
-                    _ = tokio::time::sleep(SAMPLE_INTERVAL) => {
-                        do_sample = true;
-                    }
-                    recv = events.recv() => {
-                        need_replay_daemon = self.handle_event_recv(recv, &mut sampler);
-                    }
-                }
+                next_sample.get_or_insert_with(|| tokio::time::Instant::now() + SAMPLE_INTERVAL);
             } else {
+                next_sample = None;
+                sampler.reset();
+            }
+            replay = false;
+            loop {
                 tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = self.wake.notified() => {}
-                    recv = events.recv() => {
-                        need_replay_daemon = self.handle_event_recv(recv, &mut sampler);
+                    _ = cancel.cancelled() => return,
+                    _ = self.wake.notified() => break,
+                    _ = async {
+                        if let Some(deadline) = next_sample {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if should_poll => {
+                        next_sample = None;
+                        let now_wall = SystemTime::now();
+                        let now_mono = Instant::now();
+                        if detect_system_resume(last_wall, now_wall, last_mono, now_mono) {
+                            sampler.reset();
+                            self.lock().reset_observations();
+                        } else {
+                            sample = Some(sampler.sample());
+                        }
+                        last_wall = now_wall;
+                        last_mono = now_mono;
+                        break;
+                    }
+                    recv = events.recv() => match recv {
+                        Ok(frame) => match &frame.event {
+                            ServiceEvent::Agent(AgentEvent::DaemonConnectionChanged(connected)) => {
+                                replay = *connected;
+                                break;
+                            }
+                            ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(_)) => {
+                                replay = true;
+                                break;
+                            }
+                            ServiceEvent::Agent(AgentEvent::PreferencesChanged(_)
+                                | AgentEvent::Daemon(DaemonEvent::RuntimeStatsChanged(_))) => break,
+                            _ => {}
+                        },
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::debug!(skipped, "game mode watcher lagged; resyncing from snapshot");
+                            replay = true;
+                            break;
+                        }
+                        Err(RecvError::Closed) => return,
                     }
                 }
             }
-
-            if do_sample {
-                let now_wall = SystemTime::now();
-                let now_mono = Instant::now();
-                let resumed_from_sleep =
-                    detect_system_resume(last_wall, now_wall, last_mono, now_mono);
-                last_wall = now_wall;
-                last_mono = now_mono;
-                if resumed_from_sleep {
-                    sampler.reset();
-                    self.lock().reset_observations();
-                } else {
-                    let sample = sampler.sample();
-                    let status = {
-                        let mut guard = self.lock();
-                        guard.observe_sample(sample, now_mono);
-                        guard.status()
-                    };
-                    self.publish_status(status);
-                }
-            }
-
-            let desired = self.lock().desired_throttle();
-            if (need_replay_daemon || desired != applied_throttle)
-                && self.push_throttle(desired).await
-            {
-                applied_throttle = desired;
-            }
-        }
-
-        if applied_throttle != ThrottleOverrideParams::default() {
-            let _ = self.push_throttle(ThrottleOverrideParams::default()).await;
         }
     }
 
-    fn handle_event_recv(
-        &self,
-        recv: Result<Arc<fluxdown_protocol::EventFrame>, RecvError>,
-        sampler: &mut SystemLoadSampler,
-    ) -> bool {
-        match recv {
-            Ok(frame) => match &frame.event {
-                ServiceEvent::Agent(AgentEvent::PreferencesChanged(prefs)) => {
-                    let config = GameModeConfig::from_preferences(prefs);
-                    let status = {
-                        let mut guard = self.lock();
-                        guard.set_config(config);
-                        guard.status()
-                    };
-                    self.publish_status(status);
-                    false
-                }
-                ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::RuntimeStatsChanged(
-                    stats,
-                ))) => {
-                    let status = {
-                        let mut guard = self.lock();
-                        guard.update_activity(stats);
-                        guard.status()
-                    };
-                    self.publish_status(status);
-                    false
-                }
-                ServiceEvent::Agent(AgentEvent::DaemonConnectionChanged(connected)) => {
-                    if *connected {
-                        true
-                    } else {
-                        sampler.reset();
-                        self.lock().reset_observations();
-                        false
-                    }
-                }
-                ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(snapshot)) => {
-                    let status = {
-                        let mut guard = self.lock();
-                        guard.update_activity(&snapshot.runtime_stats);
-                        guard.status()
-                    };
-                    self.publish_status(status);
-                    true
-                }
-                _ => false,
-            },
-            Err(RecvError::Lagged(skipped)) => {
-                tracing::debug!(skipped, "game mode watcher lagged; resyncing from snapshot");
-                let status = {
-                    let mut guard = self.lock();
-                    self.events.inspect(|snapshot| {
-                        guard.set_config(GameModeConfig::from_preferences(&snapshot.preferences));
-                        guard.update_activity(&snapshot.daemon.runtime_stats);
-                    });
-                    guard.status()
-                };
-                self.publish_status(status);
-                true
-            }
-            Err(RecvError::Closed) => false,
-        }
-    }
-
-    async fn push_throttle(&self, params: ThrottleOverrideParams) -> bool {
-        let Some(daemon) = &self.daemon else {
-            return true;
-        };
+    async fn push_throttle(daemon: &DaemonClient, params: ThrottleOverrideParams) -> Option<Value> {
         let payload = match serde_json::to_value(params) {
             Ok(v) => v,
             Err(error) => {
                 tracing::warn!(%error, "failed to serialize throttle override params");
-                return false;
+                return None;
             }
         };
         match daemon
             .call::<Value, Value>(method::DAEMON_THROTTLE_SET, Some(payload))
             .await
         {
-            Ok(_) => true,
+            Ok(reply) => Some(reply),
             Err(error) => {
-                tracing::debug!(code = ?error.code, "daemon.throttle.set failed (will retry on reconnect)");
-                false
+                tracing::debug!(code = ?error.code, "daemon.throttle.set failed");
+                None
             }
         }
     }
@@ -548,6 +529,50 @@ impl GameModeService {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+async fn deliver_throttle<Fut: Future<Output = Option<Value>>>(
+    mut targets: watch::Receiver<Option<ThrottleOverrideParams>>,
+    mut push: impl FnMut(ThrottleOverrideParams) -> Fut,
+) {
+    let clear = ThrottleOverrideParams::default();
+    let mut needs_clear = false;
+    while targets.has_changed().is_ok() {
+        // 发送前消费版本，而非回执后。RPC 期间即使发生 A → B → A 或同值重连，
+        // 旧回执也不能消费新版本；下一轮只发最新目标。
+        let target = *targets.borrow_and_update();
+        if let Some(params) = target {
+            let confirmed = throttle_confirmed(push(params), THROTTLE_TIMEOUT).await;
+            needs_clear = !confirmed || params != clear;
+            if !confirmed {
+                // 不知道服务端是否已应用，不能退回旧确认值。新意图无需等重试定时器。
+                if let Ok(Err(_)) = tokio::time::timeout(THROTTLE_RETRY, targets.changed()).await {
+                    break;
+                }
+                continue;
+            }
+        }
+        if targets.changed().await.is_err() {
+            break;
+        }
+    }
+    if needs_clear && !throttle_confirmed(push(clear), THROTTLE_TIMEOUT).await {
+        tracing::warn!("game mode shutdown throttle clear was not acknowledged");
+    }
+}
+
+async fn throttle_confirmed(
+    request: impl Future<Output = Option<Value>>,
+    timeout: Duration,
+) -> bool {
+    match tokio::time::timeout(timeout, request).await {
+        Ok(Some(reply)) => reply.get("ok").and_then(Value::as_bool) == Some(true),
+        Ok(None) => false,
+        Err(_) => {
+            tracing::debug!("daemon.throttle.set timed out");
+            false
+        }
     }
 }
 
@@ -567,12 +592,167 @@ fn detect_system_resume(
 
 #[cfg(test)]
 mod tests {
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
-    use fluxdown_protocol::{DaemonRuntimeStatsDto, GameModeReason, ThrottleOverrideParams};
+    use fluxdown_protocol::{
+        AgentEvent, AgentSnapshot, DaemonRuntimeStatsDto, GAME_MODE_DOWNLOAD_LIMIT_PREF,
+        GameModeReason, ServiceEvent, ThrottleOverrideParams,
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_util::sync::CancellationToken;
 
-    use super::{ENTER_DELAY, EXIT_DELAY, GameModeConfig, GameModeEngine};
+    use super::{
+        ENTER_DELAY, EXIT_DELAY, GameModeConfig, GameModeEngine, GameModeService,
+        throttle_confirmed,
+    };
+    use crate::event_hub::AgentEventHub;
     use crate::platform::system_load::SystemLoadSample;
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[tokio::test]
+    async fn only_positive_daemon_receipt_confirms_throttle() {
+        for reply in [
+            None,
+            Some(Value::Null),
+            Some(json!({})),
+            Some(json!({"ok":false})),
+            Some(json!({"ok":"true"})),
+        ] {
+            assert!(!throttle_confirmed(std::future::ready(reply), Duration::ZERO).await);
+        }
+        assert!(!throttle_confirmed(std::future::pending(), Duration::ZERO).await);
+        assert!(
+            throttle_confirmed(std::future::ready(Some(json!({"ok":true}))), Duration::ZERO).await
+        );
+    }
+
+    #[tokio::test]
+    async fn one_sender_replays_latest_limit_and_clear_despite_late_receipts() {
+        let events = AgentEventHub::new(AgentSnapshot::default());
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        let service = GameModeService::new(events, None, true);
+        let cancel = CancellationToken::new();
+        let (sent, mut requests) = mpsc::unbounded_channel();
+        let send = |params| {
+            let (reply, receipt) = oneshot::channel::<Option<Value>>();
+            sent.send((params, reply)).expect("request observer");
+            async move { receipt.await.expect("controlled receipt") }
+        };
+        let mut run = pin!(service.run_with(cancel.clone(), send));
+        assert!(poll_once(run.as_mut()).is_pending());
+        let mut duplicate = pin!(service.run_with(cancel.clone(), send));
+        assert!(poll_once(duplicate.as_mut()).is_ready());
+        let clear = ThrottleOverrideParams::default();
+        let (initial, first) = requests.try_recv().expect("initial synchronization");
+        assert_eq!(initial, clear);
+
+        service.set_manual(Some(true));
+        let mut updates = service.events.subscribe();
+        for limit in [111_000, 222_000] {
+            let mut prefs = service.events.inspect(|s| s.preferences.clone());
+            prefs
+                .values
+                .insert(GAME_MODE_DOWNLOAD_LIMIT_PREF.to_owned(), json!(limit));
+            service
+                .events
+                .publish(AgentEvent::PreferencesChanged(prefs));
+        }
+        assert!(poll_once(run.as_mut()).is_pending());
+        assert_eq!(service.status().effective_download_limit_bytes, 222_000);
+        while !updates.is_empty() {
+            let frame = updates.try_recv().expect("queued game mode event");
+            if let ServiceEvent::Agent(AgentEvent::GameModeChanged(status)) = &frame.event {
+                assert_eq!(
+                    status.effective_download_limit_bytes, 222_000,
+                    "stale preference published"
+                );
+            }
+        }
+        assert!(requests.is_empty(), "only one RPC may be in flight");
+        first
+            .send(Some(json!({"ok":true})))
+            .expect("initial receipt");
+        assert!(poll_once(run.as_mut()).is_pending());
+        let (active, old) = requests.try_recv().expect("latest preference");
+        assert_eq!(active.download_limit_bytes, Some(222_000));
+
+        service
+            .events
+            .publish(AgentEvent::DaemonConnectionChanged(false));
+        assert!(poll_once(run.as_mut()).is_pending());
+        service
+            .events
+            .publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(poll_once(run.as_mut()).is_pending());
+        assert!(requests.is_empty());
+        old.send(Some(json!({"ok":true})))
+            .expect("old connection receipt");
+        assert!(poll_once(run.as_mut()).is_pending());
+        let (replayed, lost) = requests.try_recv().expect("same limit after reconnect");
+        assert_eq!(replayed, active);
+
+        // 即使最后确认的是清空，未确认的限速仍可能已经生效，不能跳过新清空。
+        lost.send(None).expect("lost receipt");
+        assert!(poll_once(run.as_mut()).is_pending());
+        service.set_manual(Some(false));
+        assert!(poll_once(run.as_mut()).is_pending());
+        let (off, reply) = requests.try_recv().expect("clear after uncertain limit");
+        assert_eq!(off, clear);
+        reply.send(Some(json!({"ok":true}))).expect("clear receipt");
+        assert!(poll_once(run.as_mut()).is_pending());
+        service
+            .events
+            .publish(AgentEvent::DaemonConnectionChanged(false));
+        service
+            .events
+            .publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(poll_once(run.as_mut()).is_pending());
+        let (off, reply) = requests.try_recv().expect("same clear after reconnect");
+        assert_eq!(off, clear);
+        reply
+            .send(Some(json!({"ok":true})))
+            .expect("replay receipt");
+        assert!(poll_once(run.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(poll_once(run.as_mut()).is_ready());
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_clears_even_when_first_limit_receipt_was_lost() {
+        let mut snapshot = AgentSnapshot::default();
+        snapshot
+            .preferences
+            .values
+            .insert(GAME_MODE_DOWNLOAD_LIMIT_PREF.to_owned(), json!(500_000));
+        let events = AgentEventHub::new(snapshot);
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        let service = GameModeService::new(events, None, true);
+        service.set_manual(Some(true));
+        let cancel = CancellationToken::new();
+        let mut sent = Vec::new();
+        service
+            .run_with(cancel.clone(), |params| {
+                sent.push(params);
+                let reply = if sent.len() == 1 {
+                    cancel.cancel();
+                    None
+                } else {
+                    Some(json!({"ok":true}))
+                };
+                std::future::ready(reply)
+            })
+            .await;
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0], ThrottleOverrideParams::default());
+        assert_eq!(sent[1], ThrottleOverrideParams::default());
+    }
 
     fn active_stats() -> DaemonRuntimeStatsDto {
         DaemonRuntimeStatsDto {

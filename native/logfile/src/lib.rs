@@ -77,10 +77,60 @@ pub struct LogFile {
     path: PathBuf,
     rotated_path: PathBuf,
     max_file_bytes: u64,
-    redact: Option<fn(&str) -> String>,
-    fallback_dir: Option<PathBuf>,
-    fallback: OnceLock<Box<LogFile>>,
+    sink: Sink,
     state: Mutex<State>,
+}
+
+type Verify = dyn Fn(&Path, Option<&File>) -> io::Result<()> + Send + Sync;
+
+enum Sink {
+    Plain,
+    Redacted {
+        redact: fn(&str) -> String,
+        fallback_dir: Option<PathBuf>,
+        fallback: OnceLock<Box<LogFile>>,
+    },
+    Guarded(Box<Verify>),
+}
+
+impl Sink {
+    fn redacted(redact: fn(&str) -> String, fallback_dir: Option<PathBuf>) -> Self {
+        Self::Redacted {
+            redact,
+            fallback_dir,
+            fallback: OnceLock::new(),
+        }
+    }
+
+    fn open_append(&self, path: &Path, fresh: bool) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.append(true);
+        let Self::Guarded(verify) = self else {
+            return options.create(true).open(path);
+        };
+        verify(path, None)?;
+        if !fresh {
+            match options.open(path) {
+                Ok(file) => return Ok(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => verify(path, None)?,
+                Err(error) => return Err(error),
+            }
+        }
+        // A replaced name must not redirect creation, including after a rename.
+        options.create_new(true).open(path)
+    }
+
+    fn rotate(&self, path: &Path, rotated_path: &Path, file: File) -> io::Result<File> {
+        if let Self::Guarded(verify) = self {
+            verify(path, None)?;
+            verify(rotated_path, None)?;
+            verify(path, Some(&file))?;
+        }
+        // Replace the backup in one rename; on failure leave both names intact.
+        fs::rename(path, rotated_path)?;
+        drop(file);
+        self.open_append(path, true)
+    }
 }
 
 struct State {
@@ -95,7 +145,7 @@ impl LogFile {
     ///
     /// `header` 是宿主提供的多行环境描述（版本、路径、关键环境变量……），每次轮转后重写。
     pub fn open(dir: &Path, stem: &str, header: String) -> io::Result<Self> {
-        Self::open_with_limit(dir, stem, header, MAX_FILE_BYTES, None, None)
+        Self::open_with_limit(dir, stem, header, MAX_FILE_BYTES, Sink::Plain)
     }
 
     fn open_with_limit(
@@ -103,41 +153,46 @@ impl LogFile {
         stem: &str,
         header: String,
         max_file_bytes: u64,
-        redact: Option<fn(&str) -> String>,
-        fallback_dir: Option<PathBuf>,
+        sink: Sink,
     ) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join(format!("{stem}.log"));
-        let rotated_path = dir.join(format!("{stem}.log.1"));
-        let existing = match fs::metadata(&path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
-        };
-        if existing >= max_file_bytes {
-            rotate_files(&path, &rotated_path)?;
+        let name = format!("{stem}.log");
+        if matches!(sink, Sink::Guarded(_)) {
+            if Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "guarded log must be a direct child",
+                ));
+            }
+        } else {
+            fs::create_dir_all(dir)?;
         }
-        let file = open_append(&path)?;
-        let size = file.metadata()?.len();
+        let path = dir.join(name);
+        let rotated_path = dir.join(format!("{stem}.log.1"));
+        let mut file = sink.open_append(&path, false)?;
+        let mut size = file.metadata()?.len();
+        if size >= max_file_bytes {
+            file = sink.rotate(&path, &rotated_path, file)?;
+            size = 0;
+        }
+        let header = match &sink {
+            Sink::Redacted { redact, .. } => redact(&header),
+            _ => header,
+        };
         let log = Self {
             path,
             rotated_path,
             max_file_bytes,
-            redact,
-            fallback_dir,
-            fallback: OnceLock::new(),
+            sink,
             state: Mutex::new(State {
                 file: Some(file),
                 size,
-                header: match redact {
-                    Some(redact) => redact(&header),
-                    None => header,
-                },
+                header,
                 throttle: Throttle::new(),
             }),
         };
         let mut state = log.lock();
         log.write_banner(&mut state, "session started")?;
+        log.rotate_if_full(&mut state)?;
         drop(state);
         Ok(log)
     }
@@ -145,9 +200,12 @@ impl LogFile {
     /// 当前日志文件路径。
     #[must_use]
     pub fn path(&self) -> &Path {
-        self.fallback
-            .get()
-            .map_or(self.path.as_path(), |log| log.path())
+        match &self.sink {
+            Sink::Redacted { fallback, .. } => {
+                fallback.get().map_or(self.path.as_path(), |log| log.path())
+            }
+            _ => &self.path,
+        }
     }
 
     /// 写一条日志（受重复限流约束）。`text` 可含换行，续行缩进对齐。
@@ -207,7 +265,7 @@ impl LogFile {
         );
         let mut banner = banner.trim_end().to_owned();
         banner.push('\n');
-        self.append(state, banner.as_bytes())
+        self.write_bytes(state, banner.as_bytes())
     }
 
     fn write_summary(&self, state: &mut State, summary: &Summary) {
@@ -222,7 +280,7 @@ impl LogFile {
 
     fn write_line(&self, state: &mut State, level: Level, text: &str, suffix: Option<&str>) {
         let sanitized;
-        let text = if let Some(redact) = self.redact {
+        let text = if let Sink::Redacted { redact, .. } = &self.sink {
             sanitized = redact(text);
             sanitized.as_str()
         } else {
@@ -239,12 +297,17 @@ impl LogFile {
     }
 
     fn append_or_fallback(&self, state: &mut State, bytes: &[u8]) -> io::Result<()> {
-        if let Some(log) = self.fallback.get() {
-            return log.append(&mut log.lock(), bytes);
-        }
-        let Some(dir) = self.fallback_dir.as_deref() else {
+        let Sink::Redacted {
+            fallback_dir: Some(dir),
+            fallback,
+            ..
+        } = &self.sink
+        else {
             return self.append(state, bytes);
         };
+        if let Some(log) = fallback.get() {
+            return log.append(&mut log.lock(), bytes);
+        }
         if state.file.is_some() {
             match self.append(state, bytes) {
                 Ok(()) => return Ok(()),
@@ -264,61 +327,39 @@ impl LogFile {
             stem,
             state.header.clone(),
             self.max_file_bytes,
-            None,
-            None,
+            Sink::Plain,
         )?;
-        let log = self.fallback.get_or_init(|| Box::new(log));
+        let log = fallback.get_or_init(|| Box::new(log));
         log.append(&mut log.lock(), bytes)
     }
 
     fn append(&self, state: &mut State, bytes: &[u8]) -> io::Result<()> {
-        let Some(file) = state.file.as_mut() else {
-            return Ok(());
-        };
+        self.write_bytes(state, bytes)?;
+        self.rotate_if_full(state)
+    }
+
+    fn write_bytes(&self, state: &mut State, bytes: &[u8]) -> io::Result<()> {
+        let file = state.file.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        if let Sink::Guarded(verify) = &self.sink {
+            verify(&self.path, Some(file))?;
+        }
         if let Err(error) = file.write_all(bytes) {
             state.file = None;
             return Err(error);
         }
         state.size = state.size.saturating_add(bytes.len() as u64);
-        if state.size >= self.max_file_bytes {
-            self.rotate(state)?;
-        }
         Ok(())
     }
 
-    fn rotate(&self, state: &mut State) -> io::Result<()> {
-        state.file = None;
+    fn rotate_if_full(&self, state: &mut State) -> io::Result<()> {
+        if state.size < self.max_file_bytes {
+            return Ok(());
+        }
+        let file = state.file.take().ok_or(io::ErrorKind::NotConnected)?;
+        state.file = Some(self.sink.rotate(&self.path, &self.rotated_path, file)?);
         state.size = 0;
-        let reopened = rotate_files(&self.path, &self.rotated_path)
-            .and_then(|()| open_append(&self.path))
-            // 改名失败（例如被其它进程占用）时退回截断当前文件，保证总量仍有界。
-            .or_else(|error| {
-                eprintln!(
-                    "fluxdown_logfile: rotating {} failed: {error}; truncating current file",
-                    self.path.display()
-                );
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&self.path)
-            });
-        state.file = Some(reopened?);
         self.write_banner(state, "continued after rotation")
     }
-}
-
-fn open_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
-}
-
-fn rotate_files(path: &Path, rotated_path: &Path) -> io::Result<()> {
-    match fs::remove_file(rotated_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    fs::rename(path, rotated_path)
 }
 
 /// `<UTC 时间> <级别> <文本>[ <后缀>]`，多行文本的续行缩进 4 格；超长截断。
@@ -354,13 +395,53 @@ fn truncate(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
     ))
 }
 
-/// 初始化进程级日志文件；重复调用返回首次打开的实例。
-pub fn init_global(dir: &Path, stem: &str, header: String) -> io::Result<&'static LogFile> {
-    if let Some(existing) = GLOBAL.get() {
+fn initialize<'a>(
+    global: &'a OnceLock<LogFile>,
+    dir: &Path,
+    stem: &str,
+    header: String,
+    sink: Sink,
+) -> io::Result<&'a LogFile> {
+    // Serialize the check and the first write, not just publication in OnceLock.
+    static INIT: Mutex<()> = Mutex::new(());
+    let _init = INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = global.get() {
+        if matches!(sink, Sink::Guarded(_)) || matches!(existing.sink, Sink::Guarded(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cannot reuse or replace a process log across guarded initializations",
+            ));
+        }
         return Ok(existing);
     }
-    let log = LogFile::open(dir, stem, header)?;
-    Ok(GLOBAL.get_or_init(|| log))
+    let log = LogFile::open_with_limit(dir, stem, header, MAX_FILE_BYTES, sink)?;
+    Ok(global.get_or_init(|| log))
+}
+
+/// 初始化普通进程级日志文件；重复调用返回首次打开的非受保护实例。
+pub fn init_global(dir: &Path, stem: &str, header: String) -> io::Result<&'static LogFile> {
+    initialize(&GLOBAL, dir, stem, header, Sink::Plain)
+}
+
+/// 在宿主已固定的目录中初始化进程日志。不能复用先前的权限或回退至其它目录。
+///
+/// 创建或轮转前以 `None` 校验文件名，写入和轮转前以 `Some` 校验打开的原件。
+/// 宿主须同时检查目录、租约和进程锁；验证器不能递归调用日志器。
+///
+/// ```no_run
+/// # use std::{fs::File, io, path::Path};
+/// # fn start(dir: &Path, check: fn(&Path, Option<&File>) -> io::Result<()>) -> io::Result<()> {
+/// let log = fluxdown_logfile::init_guarded(dir, "desktop", "session".into(), check)?;
+/// log.log(fluxdown_logfile::Level::Info, "started");
+/// # Ok(()) }
+/// ```
+pub fn init_guarded(
+    dir: &Path,
+    stem: &str,
+    header: String,
+    verify: impl Fn(&Path, Option<&File>) -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<&'static LogFile> {
+    initialize(&GLOBAL, dir, stem, header, Sink::Guarded(Box::new(verify)))
 }
 
 /// Open the process log with a redactor applied before file writes, including panic records.
@@ -371,18 +452,13 @@ pub fn init_global_redacted(
     redact: fn(&str) -> String,
     fallback_dir: Option<&Path>,
 ) -> io::Result<&'static LogFile> {
-    if let Some(existing) = GLOBAL.get() {
-        return Ok(existing);
-    }
-    let log = LogFile::open_with_limit(
+    initialize(
+        &GLOBAL,
         dir,
         stem,
         header,
-        MAX_FILE_BYTES,
-        Some(redact),
-        fallback_dir.map(Path::to_path_buf),
-    )?;
-    Ok(GLOBAL.get_or_init(|| log))
+        Sink::redacted(redact, fallback_dir.map(Path::to_path_buf)),
+    )
 }
 
 /// 进程级日志文件（未初始化时为 `None`）。
@@ -468,6 +544,199 @@ mod tests {
         fs::read_to_string(path).unwrap_or_else(|error| panic!("read test log: {error}"))
     }
 
+    fn in_log_dir(name: &str, run: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+        struct Cleanup(PathBuf);
+
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Err(error) = fs::remove_dir_all(&self.0) {
+                    eprintln!("clean test directory failed: {error}");
+                }
+            }
+        }
+
+        let dir = temp_dir(name);
+        fs::create_dir(&dir)?;
+        run(&Cleanup(dir).0)
+    }
+
+    fn guarded_log(
+        dir: &Path,
+        verify: impl Fn(&Path, Option<&File>) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<LogFile> {
+        LogFile::open_with_limit(
+            dir,
+            "agent",
+            "guarded header".to_owned(),
+            512,
+            Sink::Guarded(Box::new(verify)),
+        )
+    }
+
+    #[test]
+    fn guarded_init_requires_an_existing_directory_and_authorized_first_write() -> io::Result<()> {
+        in_log_dir("guarded_init", |dir| {
+            let missing = dir.join("missing");
+            assert!(matches!(
+                guarded_log(&missing, |_, _| Ok(())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            ));
+            assert!(!missing.try_exists()?);
+            let path = dir.join("agent.log");
+            assert!(matches!(
+                guarded_log(dir, |_, _| Err(io::ErrorKind::PermissionDenied.into())),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(!path.try_exists()?);
+            for size in [32, 512] {
+                let original = vec![b'a'; size];
+                fs::write(&path, &original)?;
+                assert!(matches!(
+                    guarded_log(dir, |_, file| {
+                        if file.is_some() {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                        Ok(())
+                    }),
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+                ));
+                assert_eq!(fs::read(&path)?, original);
+                assert!(!dir.join("agent.log.1").try_exists()?);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn guarded_init_never_reuses_a_process_log_or_lease() -> io::Result<()> {
+        in_log_dir("guarded_global", |dir| {
+            let guarded = || Sink::Guarded(Box::new(|_, _| Ok(())));
+            for (first, second, stem) in [
+                (Sink::Plain, guarded(), "agent"),
+                (guarded(), guarded(), "agent"),
+                (guarded(), guarded(), "desktop"),
+                (guarded(), Sink::Plain, "desktop"),
+            ] {
+                let global = OnceLock::new();
+                let log = initialize(&global, dir, "agent", String::new(), first)?;
+                let before = fs::read(log.path())?;
+                assert!(matches!(
+                    initialize(&global, dir, stem, String::new(), second),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists
+                ));
+                assert_eq!(fs::read(log.path())?, before);
+                assert!(!dir.join("desktop.log").try_exists()?);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn guarded_revocation_blocks_events_summaries_panics_and_rotation() -> io::Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        in_log_dir("guarded_revoked", |dir| {
+            let revoked = Arc::new(AtomicBool::new(false));
+            let check = Arc::clone(&revoked);
+            let log = guarded_log(dir, move |_, _| {
+                if check.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })?;
+            let now = Instant::now();
+            for _ in 0..12 {
+                log.log_at(Level::Warn, "repeat", now);
+            }
+            let before = fs::read(log.path())?;
+            let backup = dir.join("agent.log.1");
+            fs::write(&backup, "previous")?;
+            revoked.store(true, Ordering::Relaxed);
+            log.flush_suppressed();
+            log.log(Level::Error, "revoked");
+            log.write_panic("panic after revocation");
+            log.log_unthrottled(Level::Info, &"x".repeat(512));
+            assert_eq!(fs::read(log.path())?, before);
+            assert_eq!(read(&backup), "previous");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn guarded_rotation_replaces_one_backup_and_repeats_the_header() -> io::Result<()> {
+        in_log_dir("guarded_rotate", |dir| {
+            let path = dir.join("agent.log");
+            let backup = dir.join("agent.log.1");
+            let original = "x".repeat(512);
+            fs::write(&path, &original)?;
+            let log = guarded_log(dir, |_, _| Ok(()))?;
+            assert_eq!(read(&backup), original);
+            log.log_unthrottled(Level::Info, &"y".repeat(512));
+            let previous = read(&backup);
+            assert!(previous.contains("session started"));
+            assert!(previous.contains("guarded header"));
+            log.write_panic("crash in new session");
+            let current = read(&path);
+            assert!(current.contains("continued after rotation"));
+            assert!(current.contains("guarded header"));
+            assert!(current.contains("ERROR crash in new session"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn guarded_rotation_cannot_write_to_a_rejected_reopen() -> io::Result<()> {
+        in_log_dir("guarded_reopen", |dir| {
+            let backup = dir.join("agent.log.1");
+            let rotated = backup.clone();
+            let log = guarded_log(dir, move |_, file| {
+                if file.is_some() && rotated.try_exists()? {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })?;
+            log.log_unthrottled(Level::Info, &"x".repeat(512));
+            log.write_panic("not authorized");
+            assert!(read(&backup).contains("guarded header"));
+            assert!(fs::read(log.path())?.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn guarded_rotation_preserves_a_replaced_backup_and_the_current_log() -> io::Result<()> {
+        in_log_dir("guarded_backup", |dir| {
+            let log = guarded_log(dir, |path, file| {
+                if file.is_none() && path.ends_with("agent.log.1") && path.try_exists()? {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })?;
+            let backup = dir.join("agent.log.1");
+            fs::write(&backup, "substitute")?;
+            log.log_unthrottled(Level::Info, &"x".repeat(512));
+            assert_eq!(read(&backup), "substitute");
+            let current = read(log.path());
+            assert!(current.contains("guarded header"));
+            assert!(current.contains(&"x".repeat(512)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_rename_never_truncates_the_current_log() -> io::Result<()> {
+        in_log_dir("rename_failure", |dir| {
+            let log = guarded_log(dir, |_, _| Ok(()))?;
+            fs::create_dir(dir.join("agent.log.1"))?;
+            log.log_unthrottled(Level::Info, &"x".repeat(512));
+            let current = read(log.path());
+            assert!(current.contains("guarded header"));
+            assert!(current.contains(&"x".repeat(512)));
+            Ok(())
+        })
+    }
+
     #[test]
     fn redacted_sink_persists_headers_events_and_panics_without_the_secret() -> io::Result<()> {
         let dir = temp_dir("redacted");
@@ -477,8 +746,7 @@ mod tests {
                 "agent",
                 "header secret".to_owned(),
                 2048,
-                Some(|text| text.replace("secret", "[REDACTED]")),
-                None,
+                Sink::redacted(|text| text.replace("secret", "[REDACTED]"), None),
             )?;
             log.log(Level::Info, "event secret");
             log.write_panic("panic secret");
@@ -503,8 +771,10 @@ mod tests {
                 "agent",
                 String::new(),
                 2048,
-                Some(|text| text.replace("secret", "[REDACTED]")),
-                Some(private.clone()),
+                Sink::redacted(
+                    |text| text.replace("secret", "[REDACTED]"),
+                    Some(private.clone()),
+                ),
             )?;
             log.lock().file = Some(File::open(log.path())?);
             log.write_panic("panic secret");
@@ -528,8 +798,7 @@ mod tests {
             "desktop",
             "  version: 1.2.3\n".to_owned(),
             2048,
-            None,
-            None,
+            Sink::Plain,
         )
         .unwrap_or_else(|error| panic!("open: {error}"));
         for index in 0..200 {
@@ -560,7 +829,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("create test directory: {error}"));
         fs::write(dir.join("agent.log"), vec![b'a'; 4096])
             .unwrap_or_else(|error| panic!("write test log: {error}"));
-        let log = LogFile::open_with_limit(&dir, "agent", String::new(), 1024, None, None)
+        let log = LogFile::open_with_limit(&dir, "agent", String::new(), 1024, Sink::Plain)
             .unwrap_or_else(|error| panic!("open: {error}"));
         log.log(Level::Warn, "fresh");
         assert_eq!(

@@ -206,14 +206,16 @@ fn apply(dest: &Path, root: &Path, pending: &Path) -> io::Result<()> {
         ));
     }
     let data = dest.join(process::DATA_DIR);
-    let intent = process::lease(&data, process::INTENT)?;
+    let scope = process::register(&data)?;
+    let intent = scope.open_portable_gate(process::INTENT)?;
     wait_for_lock(&intent, Duration::from_secs(3)).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("acquire portable update startup gate: {error}"),
         )
     })?;
-    let running = process::lease(&data, process::RUNNING)?;
+    scope.verify_portable_gate(process::INTENT, &intent)?;
+    let running = scope.open_portable_gate(process::RUNNING)?;
     let record: PendingRecord = serde_json::from_slice(&fs::read(pending)?)?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(&SIGNAL)?;
@@ -222,7 +224,14 @@ fn apply(dest: &Path, root: &Path, pending: &Path) -> io::Result<()> {
     // EOF, including a crashed parent, is not authorization to touch the installation.
     let mode = CommitMode::read(&mut io::stdin().lock())?;
 
-    let relaunch = replace_and_record(pending, record, wait_for_exit(&running), || {
+    let drained = wait_for_exit(&running);
+    scope.verify_portable_gate(process::INTENT, &intent)?;
+    scope.verify_portable_gate(process::RUNNING, &running)?;
+    let relaunch = replace_and_record(pending, record, drained, || {
+        scope
+            .verify_portable_gate(process::INTENT, &intent)
+            .and_then(|()| scope.verify_portable_gate(process::RUNNING, &running))
+            .map_err(InstallError::storage("verify portable update gates"))?;
         install::replace_portable(root, dest, &[AGENT, DESKTOP, DAEMON])
     })?;
     drop(running);

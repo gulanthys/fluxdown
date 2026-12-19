@@ -66,8 +66,12 @@ impl Refresher {
         &self.origin_url
     }
 
-    /// 依次询问声明了 `refresh` 的插件；返回是否有凭据被改写。`url` / `spec`
-    /// 为当前请求身份的副本，改写结果写回其中。
+    /// 等待安装锁期间也可能被撤销，调用方须在安装前重新检查。
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// 只在整批完成且身份有净变化时更新副本。取消与无变化均不授予重发。
     pub(crate) async fn refresh(
         &self,
         url: &mut String,
@@ -75,18 +79,13 @@ impl Refresher {
         status: u16,
         refresh_count: u32,
     ) -> Result<bool, InterceptAbort> {
-        let mut target = RequestTarget {
+        let mut target = RequestTarget::for_refresh(
             url,
             spec,
-            file_name: None,
-            segment_count: None,
-            connection_cap: None,
-            hint_file_size: None,
-            range_verified: None,
-            is_resume: self.task.is_resume,
-            kind: self.kind,
-            has_audio_track: self.has_audio_track,
-        };
+            self.kind,
+            self.has_audio_track,
+            self.task.is_resume,
+        );
         super::drive::run_refresh(
             self.ic.as_ref(),
             &self.notes,

@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::{PluginManager, ResolveRequest, ResolveResult};
-use crate::intercept::RequestPatch;
+use crate::downloader::RequestSpec;
+use crate::intercept::{RequestPatch, RequestTarget, patch::apply_request_patch, protocol_kind};
 use crate::logger::{log_info, log_warn};
 
 /// 待解析的链接与浏览器 / 表单给出的取源上下文。
@@ -71,7 +72,16 @@ pub enum SourceResolveOutcome {
 /// HLS / DASH 分段清单地址（忽略查询串与片段）。
 #[must_use]
 pub fn is_segmented_url(url: &str) -> bool {
-    crate::hls_downloader::is_hls_url(url) || crate::dash_downloader::is_dash_url(url)
+    crate::source_kind::manifest(url).is_some()
+}
+
+// 丢弃普通 JoinHandle 会让解析继续跑。等待者撤销时一并撤销专用 runtime 上的工作。
+struct ResolverTask<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for ResolverTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// 在插件专用 runtime 上选插件并解析（同下载任务的 resolve worker；panic 由 `JoinError` 隔离）。
@@ -79,39 +89,41 @@ pub async fn resolve_source(
     plugins: Arc<PluginManager>,
     request: SourceResolveRequest,
 ) -> SourceResolveOutcome {
-    let manager = Arc::clone(&plugins);
     let host = host_of(&request.url);
-    let joined = plugins
-        .runtime_handle()
-        .spawn(async move {
-            let identity = manager.unattended_resolver(&request.url).await?;
-            let call = ResolveRequest {
-                task_id: String::new(),
-                url: request.url.clone(),
-                auth_ref: String::new(),
-                cookies: request.cookies.clone(),
-                referrer: request.referrer.clone(),
-                user_agent: request.user_agent.clone(),
-                extra_headers: request.extra_headers.clone(),
-                resolver_item: String::new(),
-            };
-            let outcome = manager.resolve(&identity, call).await;
-            Some((identity, request, outcome))
-        })
-        .await;
-    let (plugin_id, request, outcome) = match joined {
+    let mut task = ResolverTask(plugins.runtime_handle().spawn(async move {
+        let identity = plugins.unattended_resolver(&request.url).await?;
+        let mut request = request;
+        let call = ResolveRequest {
+            task_id: String::new(),
+            url: std::mem::take(&mut request.url),
+            auth_ref: String::new(),
+            cookies: request.cookies.clone(),
+            referrer: request.referrer.clone(),
+            user_agent: request.user_agent.clone(),
+            extra_headers: request.extra_headers.clone(),
+            resolver_item: String::new(),
+        };
+        let outcome = plugins.resolve(&identity, call).await;
+        Some((identity, request, outcome))
+    }));
+    let (plugin_id, request, outcome) = match (&mut task.0).await {
         Ok(Some(found)) => found,
         Ok(None) => return SourceResolveOutcome::Unmatched,
         Err(error) => {
-            log_warn!("[resolve-source] resolver task for {host} failed: {error}");
+            let reason = if error.is_cancelled() {
+                "resolver task cancelled"
+            } else {
+                "resolver task panicked"
+            };
+            log_warn!("[resolve-source] {reason} for {host}");
             return SourceResolveOutcome::Failed {
                 plugin_id: String::new(),
-                error: error.to_string(),
+                error: reason.to_owned(),
             };
         }
     };
     match outcome {
-        Ok(Some(result)) => match settle(&request, result) {
+        Ok(Some(result)) => match settle(request, result) {
             Ok(Some(source)) => {
                 log_info!(
                     "[resolve-source] plugin {plugin_id} resolved {host} -> {}{}",
@@ -134,141 +146,172 @@ pub async fn resolve_source(
         },
         Ok(None) => SourceResolveOutcome::Unmatched,
         Err(error) => {
-            log_warn!("[resolve-source] plugin {plugin_id} resolve for {host} failed: {error:#}");
+            let reason = match error {
+                super::PluginError::Timeout => "plugin resolve timed out",
+                super::PluginError::InvalidOutput(_) => "invalid plugin resolve result",
+                _ => "plugin resolve failed",
+            };
+            log_warn!("[resolve-source] plugin {plugin_id} for {host}: {reason}");
             SourceResolveOutcome::Failed {
                 plugin_id,
-                error: error.to_string(),
+                error: reason.to_owned(),
             }
         }
+    }
+}
+
+impl ResolveResult {
+    /// 所有无人值守入口和交互超时都回到同一个有效默认项。
+    pub(crate) fn default_variant(&self) -> usize {
+        usize::try_from(self.default_variant_index)
+            .ok()
+            .filter(|index| *index < self.variants.len())
+            .unwrap_or(0)
+    }
+
+    /// `Some("")` 清掉顶层音轨；缺字段才继承。选择后不得向下载器交出另一套候选。
+    pub(crate) fn apply_variant(&mut self, index: usize) {
+        if let Some(variant) = std::mem::take(&mut self.variants).into_iter().nth(index) {
+            self.url = variant.url;
+            if variant.audio_url.is_some() {
+                self.audio_url = variant.audio_url;
+            }
+            if variant.file_name.is_some() {
+                self.file_name = variant.file_name;
+            }
+            if variant.total_bytes.is_some() {
+                self.total_bytes = variant.total_bytes;
+            }
+        }
+    }
+
+    /// 可交给异地 GET 或另一个出口重新解析的结果；Range 担保不是重放许可。
+    pub(crate) fn check_repeatable_get(&self) -> Result<(), Unsupported> {
+        let patch = self.request.as_ref();
+        if self.ephemeral || patch.is_some_and(|p| p.ephemeral == Some(true)) {
+            return Err(Unsupported::Ephemeral);
+        }
+        if patch.is_some_and(|p| {
+            p.body.is_some()
+                || p.clear_body
+                || p.method
+                    .as_deref()
+                    .is_some_and(|method| !method.trim().eq_ignore_ascii_case("GET"))
+        }) {
+            return Err(Unsupported::Request);
+        }
+        Ok(())
     }
 }
 
 /// 把插件结果收敛成单个来源：变体静默取默认项，请求改写合并进取源上下文。
 /// `Ok(None)` = 插件没有给出地址（视同放行不改写）。
 fn settle(
-    request: &SourceResolveRequest,
+    request: SourceResolveRequest,
     mut result: ResolveResult,
 ) -> Result<Option<ResolvedSource>, Unsupported> {
     if result.manifest.is_some() {
         return Err(Unsupported::Manifest);
     }
-    if result.ephemeral {
-        return Err(Unsupported::Ephemeral);
-    }
-    collapse_variants(&mut result);
-    let patch = RequestPatch {
-        replace_headers: result.extra_headers.take(),
-        ..result.request.take().unwrap_or_default()
-    };
-    if patch.ephemeral == Some(true) {
-        return Err(Unsupported::Ephemeral);
-    }
-    let rewrites_method = patch
-        .method
-        .as_deref()
-        .is_some_and(|method| !method.trim().eq_ignore_ascii_case("GET"));
-    if rewrites_method || patch.body.is_some() || patch.clear_body {
-        return Err(Unsupported::Request);
-    }
-    let url = patch
-        .url
-        .clone()
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or(result.url)
-        .trim()
-        .to_owned();
+    result.check_repeatable_get()?;
+    result.apply_variant(result.default_variant());
+    let mut url = trimmed(result.url);
     if url.is_empty() {
         return Ok(None);
     }
     let audio_url = result
         .audio_url
-        .map(|audio| audio.trim().to_owned())
+        .map(trimmed)
         .filter(|audio| !audio.is_empty());
     if is_segmented_url(&url) || audio_url.as_deref().is_some_and(is_segmented_url) {
         return Err(Unsupported::Segmented);
     }
-    let file_name = patch
-        .file_name
-        .clone()
-        .or(result.file_name)
-        .filter(|name| !name.trim().is_empty());
-    let total_bytes = patch
-        .total_bytes
-        .or(result.total_bytes)
-        .filter(|bytes| *bytes > 0);
-    let headers = merged_headers(&request.extra_headers, &patch, &url);
+    let mut spec = RequestSpec {
+        cookies: request.cookies,
+        referrer: request.referrer,
+        extra_headers: request.extra_headers,
+        ..RequestSpec::empty_get()
+    };
+    if result.request.is_some() || result.extra_headers.is_some() {
+        let patch = RequestPatch {
+            replace_headers: result.extra_headers,
+            ..result.request.unwrap_or_default()
+        };
+        if patch.url.as_deref().is_some_and(is_segmented_url) {
+            return Err(Unsupported::Segmented);
+        }
+        if patch.max_range_bytes.is_some() {
+            return Err(Unsupported::Request);
+        }
+        let kind = protocol_kind(&url, audio_url.is_some());
+        let mut target = RequestTarget {
+            url: &mut url,
+            spec: &mut spec,
+            file_name: None,
+            segment_count: None,
+            connection_cap: None,
+            hint_file_size: None,
+            range_verified: None,
+            is_resume: false,
+            kind,
+            has_audio_track: audio_url.is_some(),
+        };
+        apply_request_patch(&mut target, &patch).map_err(|_| Unsupported::Request)?;
+        result.file_name = patch.file_name.or(result.file_name);
+        merge_delivery_headers(&mut spec, &url, audio_url.as_deref())?;
+    }
+    let user_agent = if spec.pins.user_agent {
+        ""
+    } else {
+        &request.user_agent
+    };
+    let user_agent = crate::http_request::snapshot_user_agent(&spec, &url, user_agent);
     Ok(Some(ResolvedSource {
         audio_url,
-        file_name,
-        total_bytes,
-        cookies: patch.cookies.unwrap_or_else(|| request.cookies.clone()),
-        referrer: patch.referrer.unwrap_or_else(|| request.referrer.clone()),
-        user_agent: patch
-            .user_agent
-            .unwrap_or_else(|| request.user_agent.clone()),
-        headers,
+        file_name: result.file_name.filter(|name| !name.trim().is_empty()),
+        total_bytes: result.total_bytes.filter(|bytes| *bytes > 0),
+        cookies: spec.cookies,
+        referrer: spec.referrer,
+        user_agent,
+        headers: spec.extra_headers.into_iter().collect(),
         url,
     }))
 }
 
-/// 变体静默收敛：取 `default_variant_index`（越界按 0），选中变体的非空字段覆盖顶层
-/// （同下载任务二段解析的静默收敛）。
-fn collapse_variants(result: &mut ResolveResult) {
-    let variants = std::mem::take(&mut result.variants);
-    let index = usize::try_from(result.default_variant_index)
-        .ok()
-        .filter(|index| *index < variants.len())
-        .unwrap_or(0);
-    if let Some(variant) = variants.into_iter().nth(index) {
-        result.url = variant.url;
-        if variant.audio_url.is_some() {
-            result.audio_url = variant.audio_url;
-        }
-        if variant.file_name.is_some() {
-            result.file_name = variant.file_name;
-        }
-        if variant.total_bytes.is_some() {
-            result.total_bytes = variant.total_bytes;
-        }
+fn trimmed(value: String) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() == value.len() {
+        value
+    } else {
+        trimmed.to_owned()
     }
 }
 
-/// 请求头合并顺序同下载任务应用补丁：整表替换 → 逐个设置 → 删除 → 该地址所属站点的附加头。
-/// 名字不分大小写，后写者覆盖。
-fn merged_headers(
-    base: &HashMap<String, String>,
-    patch: &RequestPatch,
+/// 离线协议只有一张头表。只限某一轨的凭据不能展平给另一轨。
+fn merge_delivery_headers(
+    spec: &mut RequestSpec,
     url: &str,
-) -> BTreeMap<String, String> {
-    let mut headers: Vec<(String, String)> = match &patch.replace_headers {
-        Some(replaced) => replaced
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        None => base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-    };
-    let mut set = |name: &str, value: &str| {
-        headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
-        headers.push((name.to_owned(), value.to_owned()));
-    };
-    if let Some(extra) = &patch.set_headers {
-        for (name, value) in extra {
-            set(name, value);
-        }
+    audio: Option<&str>,
+) -> Result<(), Unsupported> {
+    if spec.origin_headers.is_empty() {
+        return Ok(());
     }
-    if let Some(origins) = &patch.origin_headers
-        && let Some(site) = crate::auth::site_key(url)
-    {
-        for rule in origins.iter().filter(|rule| rule.origin == site) {
-            for (name, value) in &rule.headers {
-                set(name, value);
+    let primary = crate::auth::site_key(url);
+    let secondary = audio.and_then(crate::auth::site_key);
+    for rule in std::mem::take(&mut spec.origin_headers) {
+        let applies = primary.as_ref() == Some(&rule.origin);
+        if audio.is_some() && applies != (secondary.as_ref() == Some(&rule.origin)) {
+            return Err(Unsupported::Request);
+        }
+        if applies {
+            for (name, value) in rule.headers {
+                spec.extra_headers
+                    .retain(|key, _| !key.eq_ignore_ascii_case(&name));
+                spec.extra_headers.insert(name, value);
             }
         }
     }
-    if let Some(removed) = &patch.remove_headers {
-        headers.retain(|(name, _)| !removed.iter().any(|r| r.eq_ignore_ascii_case(name)));
-    }
-    headers.into_iter().collect()
+    Ok(())
 }
 
 /// 日志只记主机名：完整地址可能带签名参数。
@@ -339,7 +382,7 @@ mod tests {
             }),
             ..ResolveResult::default()
         };
-        let source = settle(&request(), result).unwrap().unwrap();
+        let source = settle(request(), result).unwrap().unwrap();
         assert_eq!(
             source,
             ResolvedSource {
@@ -367,7 +410,7 @@ mod tests {
             default_variant_index: 7,
             ..ResolveResult::default()
         };
-        let source = settle(&request(), result).unwrap().unwrap();
+        let source = settle(request(), result).unwrap().unwrap();
         assert_eq!(source.url, "https://cdn.example/only.mp4");
         assert_eq!(source.audio_url, None);
     }
@@ -379,11 +422,60 @@ mod tests {
             extra_headers: Some(HashMap::from([("Referer".to_owned(), "r".to_owned())])),
             ..ResolveResult::default()
         };
-        let source = settle(&request(), result).unwrap().unwrap();
+        let source = settle(request(), result).unwrap().unwrap();
         assert_eq!(
             source.headers.into_iter().collect::<Vec<_>>(),
             vec![("Referer".to_owned(), "r".to_owned())]
         );
+    }
+
+    #[test]
+    fn origin_headers_must_not_be_replayed_on_the_other_track() {
+        for origin in ["https://video.test", "https://audio.test"] {
+            let result = ResolveResult {
+                url: "https://video.test/v.mp4".to_owned(),
+                audio_url: Some("https://audio.test/a.m4a".to_owned()),
+                request: Some(RequestPatch {
+                    origin_headers: Some(vec![OriginHeaders {
+                        origin: origin.to_owned(),
+                        headers: HashMap::from([("X-Track".to_owned(), "signed".to_owned())]),
+                    }]),
+                    ..RequestPatch::default()
+                }),
+                ..ResolveResult::default()
+            };
+            assert_eq!(settle(request(), result), Err(Unsupported::Request));
+        }
+    }
+
+    #[test]
+    fn header_removals_and_overrides_follow_the_request_patch() {
+        let result = ResolveResult {
+            url: "https://video.test/v.mp4".to_owned(),
+            request: Some(RequestPatch {
+                remove_headers: Some(["Cookie", "USER-agent", "accept"].map(str::to_owned).into()),
+                set_headers: Some(HashMap::from([("Accept".to_owned(), "video/*".to_owned())])),
+                ..RequestPatch::default()
+            }),
+            ..ResolveResult::default()
+        };
+        let resolved = settle(request(), result).unwrap().unwrap();
+        assert!(resolved.cookies.is_empty());
+        assert!(resolved.user_agent.is_empty());
+        assert_eq!(resolved.headers["Accept"], "video/*");
+    }
+
+    #[test]
+    fn patch_cannot_move_the_selected_variant_to_another_host() {
+        let result = ResolveResult {
+            variants: vec![variant("https://cdn.test/track", None)],
+            request: Some(RequestPatch {
+                url: Some("https://other.test/track".to_owned()),
+                ..RequestPatch::default()
+            }),
+            ..ResolveResult::default()
+        };
+        assert_eq!(settle(request(), result), Err(Unsupported::Request));
     }
 
     #[test]
@@ -392,13 +484,13 @@ mod tests {
             manifest: Some(ResolveManifest::default()),
             ..ResolveResult::default()
         };
-        assert_eq!(settle(&request(), manifest), Err(Unsupported::Manifest));
+        assert_eq!(settle(request(), manifest), Err(Unsupported::Manifest));
         let ephemeral = ResolveResult {
             url: "https://cdn.example/once".to_owned(),
             ephemeral: true,
             ..ResolveResult::default()
         };
-        assert_eq!(settle(&request(), ephemeral), Err(Unsupported::Ephemeral));
+        assert_eq!(settle(request(), ephemeral), Err(Unsupported::Ephemeral));
         let post = ResolveResult {
             url: "https://cdn.example/f".to_owned(),
             request: Some(RequestPatch {
@@ -407,30 +499,30 @@ mod tests {
             }),
             ..ResolveResult::default()
         };
-        assert_eq!(settle(&request(), post), Err(Unsupported::Request));
+        assert_eq!(settle(request(), post), Err(Unsupported::Request));
         let hls = ResolveResult {
             url: "https://cdn.example/master.M3U8?token=1#t".to_owned(),
             ..ResolveResult::default()
         };
-        assert_eq!(settle(&request(), hls), Err(Unsupported::Segmented));
+        assert_eq!(settle(request(), hls), Err(Unsupported::Segmented));
         let dash_audio = ResolveResult {
             url: "https://cdn.example/v.mp4".to_owned(),
             audio_url: Some("https://cdn.example/a.mpd".to_owned()),
             ..ResolveResult::default()
         };
-        assert_eq!(settle(&request(), dash_audio), Err(Unsupported::Segmented));
+        assert_eq!(settle(request(), dash_audio), Err(Unsupported::Segmented));
     }
 
     #[test]
     fn empty_url_and_blank_audio_mean_pass_through_and_single_track() {
-        assert_eq!(settle(&request(), ResolveResult::default()), Ok(None));
+        assert_eq!(settle(request(), ResolveResult::default()), Ok(None));
         let result = ResolveResult {
             url: " https://cdn.example/f.zip ".to_owned(),
             audio_url: Some("  ".to_owned()),
             total_bytes: Some(0),
             ..ResolveResult::default()
         };
-        let source = settle(&request(), result).unwrap().unwrap();
+        let source = settle(request(), result).unwrap().unwrap();
         assert_eq!(source.url, "https://cdn.example/f.zip");
         assert_eq!(source.audio_url, None);
         assert_eq!(source.total_bytes, None);

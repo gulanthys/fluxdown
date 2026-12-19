@@ -91,6 +91,7 @@ pub enum FileHashError {
 #[derive(Debug)]
 pub struct FileHashOutcome {
     pub(crate) task_id: String,
+    pub(crate) revision: crate::db::HashRevision,
     /// 计算开始时任务的 `completed_at`（写回代际）。
     pub(crate) completed_at: String,
     pub(crate) save_dir: String,
@@ -125,7 +126,9 @@ impl FileHashOutcome {
             return Err(FileHashError::Stale);
         }
         // Keep the original file handle alive through the conditional update.
+        let work = token.clone();
         let _verified = tokio::task::spawn_blocking(move || {
+            let _registration = work;
             verified.recheck(&path)?;
             Ok::<_, FileHashError>(verified)
         })
@@ -140,6 +143,7 @@ impl FileHashOutcome {
                 &self.completed_at,
                 (&self.save_dir, &self.file_name),
                 spec,
+                &self.revision,
             )
             .await
             .map_err(|error| FileHashError::Failed(format!("{error:#}")))?;
@@ -201,7 +205,6 @@ pub(crate) fn hash_verified_file(
 }
 
 impl VerifiedFile {
-    #[cfg(feature = "bt")]
     pub(crate) fn handle(&self) -> &std::fs::File {
         &self.file
     }
@@ -240,6 +243,12 @@ impl VerifiedFile {
             file,
             version,
         })
+    }
+
+    pub(crate) async fn pin_stage(path: &Path) -> std::io::Result<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::capture(&path).map_err(std::io::Error::other))
+            .await?
     }
 
     pub(crate) fn capture(path: &Path) -> Result<Self, FileHashError> {
@@ -360,6 +369,13 @@ impl PersistentFileVersion {
             let _ = metadata;
             Err(std::io::ErrorKind::Unsupported.into())
         }
+    }
+
+    pub(crate) async fn after_publication(&self, path: &Path) -> std::io::Result<Self> {
+        Self::capture(path)
+            .await?
+            .filter(|current| self.same_after_rename(current))
+            .ok_or_else(|| std::io::Error::other("published object differs from stage"))
     }
 
     /// A rename can change ctime, but cannot change the file's identity or contents.
@@ -496,11 +512,9 @@ impl PersistentFileVersion {
     }
 }
 
-#[cfg(feature = "plugins")]
 pub(crate) type FileIdentity = (u64, u64);
 
 /// Identify regular files without relying on their pathname or mutable timestamps.
-#[cfg(feature = "plugins")]
 pub(crate) fn file_identity(
     path: &Path,
     metadata: &std::fs::Metadata,
@@ -559,7 +573,14 @@ fn windows_file_info(
     Ok(unsafe { info.assume_init() })
 }
 
-pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
+/// Compares open object identities, not path spellings or timestamps.
+///
+/// ```no_run
+/// let file = std::fs::File::open("input")?;
+/// assert!(fluxdown_engine::file_hash::same_file(&file, &file.try_clone()?)?);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
     #[cfg(any(unix, windows))]
     {
         Ok(handle_file_identity(a)? == handle_file_identity(b)?)
@@ -572,23 +593,7 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
 }
 
 #[cfg(any(unix, windows, feature = "bt"))]
-pub(crate) fn handle_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(windows)]
-    {
-        Ok(windows_storage_identity(&windows_file_info(file)?))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = file;
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-}
+pub(crate) use fluxdown_storage_guard::identity as handle_file_identity;
 
 fn hash_io_error(operation: &str, path: &Path, error: std::io::Error) -> FileHashError {
     FileHashError::Failed(format!("{operation} {}: {error}", path.display()))

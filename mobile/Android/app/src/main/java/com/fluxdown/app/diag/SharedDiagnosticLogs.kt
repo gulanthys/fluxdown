@@ -21,12 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /** Publishes bounded copies of the already-redacted local logs; never reads legacy raw logs. */
-internal class SharedDiagnosticLogs(
-    private val context: Context,
-    externalRoot: File?,
-    privateRoot: File,
-) {
-    private val nativeRoots = listOfNotNull(externalRoot, privateRoot)
+internal class SharedDiagnosticLogs(private val context: Context) {
     private val hostScheduled = AtomicBoolean()
     @Volatile private var hostDir: File? = null
     private val worker = HandlerThread("FluxDown shared logs").apply { start() }
@@ -93,13 +88,14 @@ internal class SharedDiagnosticLogs(
             removeLegacyDiagnosticLogs(context.noBackupFilesDir, context.filesDir) {
                 Log.w(TAG, "Cannot remove legacy diagnostic logs", it)
             }
-            for (root in nativeRoots) {
+            for (external in listOf(true, false)) {
                 for (engine in listOf(false, true)) {
-                    val dir = File(root, if (engine) "engine" else "agent")
+                    val source = if (engine) FluxBridge.DiagnosticSource.ENGINE else FluxBridge.DiagnosticSource.AGENT
                     try {
-                        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) continue
-                        observers += watchDirectory(dir, engine)
-                    } catch (error: SecurityException) {
+                        FluxBridge.withDiagnostics(context, source, external) { dir ->
+                            observers += watchDirectory(dir, engine)
+                        }
+                    } catch (error: IOException) {
                         Log.w(TAG, "Cannot watch diagnostic source", error)
                     }
                 }

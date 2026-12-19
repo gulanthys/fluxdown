@@ -52,7 +52,7 @@ nonisolated struct WebhookTestReport: Equatable {
     }
 }
 
-/// S12 页面状态：端点写入（读-改-写 + 冲突重放）、测试、模拟、清空投递日志。
+/// S12 页面状态：端点写入（读-改-写 + 冲突重放）、测试、模拟。
 @MainActor
 @Observable
 final class WebhookModel {
@@ -60,7 +60,6 @@ final class WebhookModel {
     private(set) var testReport: WebhookTestReport?
     private(set) var simulating = false
     private(set) var simulateText: String?
-    private(set) var clearing = false
 
     @ObservationIgnored private let container: AppContainer
     @ObservationIgnored private let writer: WebhookEndpointWriter
@@ -140,17 +139,6 @@ final class WebhookModel {
             simulateText = L("webhookTestFail", ["error": WebhookErrorText.detail(error)])
         }
         simulating = false
-    }
-
-    func clearDeliveries() async {
-        guard !clearing else { return }
-        clearing = true
-        do throws(HostError) {
-            try await session.callVoid(HostMethod.daemonWebhookClearDeliveries)
-        } catch {
-            toast(WebhookErrorText.write(error), .error)
-        }
-        clearing = false
     }
 
     /// 预设目录 + 模板变量清单（`daemon.webhook.get`；前端不复制模板内容）。

@@ -137,11 +137,47 @@ fn validate_url_rewrite(target: &RequestTarget<'_>, next: &str) -> Result<(), St
     Err("url 不能改变下载协议类别".to_string())
 }
 
+struct PreparedPatch {
+    url: String,
+    spec: RequestSpec,
+    file_name: Option<String>,
+    segments: Option<i32>,
+    cap: Option<i32>,
+    hint: Option<i64>,
+    verified: Option<bool>,
+    outcome: PatchOutcome,
+}
+
 /// 应用补丁。失败时返回固定文案，目标不变。
 pub fn apply_request_patch(
     target: &mut RequestTarget<'_>,
     patch: &RequestPatch,
 ) -> Result<PatchOutcome, String> {
+    let prepared = prepare_request_patch(target, patch)?;
+    *target.url = prepared.url;
+    *target.spec = prepared.spec;
+    if let (Some(slot), Some(v)) = (target.file_name.as_deref_mut(), prepared.file_name) {
+        *slot = v;
+    }
+    if let (Some(slot), Some(v)) = (target.segment_count.as_deref_mut(), prepared.segments) {
+        *slot = v;
+    }
+    if let (Some(slot), Some(v)) = (target.connection_cap.as_deref_mut(), prepared.cap) {
+        *slot = v;
+    }
+    if let (Some(slot), Some(v)) = (target.hint_file_size.as_deref_mut(), prepared.hint) {
+        *slot = v;
+    }
+    if let (Some(slot), Some(v)) = (target.range_verified.as_deref_mut(), prepared.verified) {
+        *slot = v;
+    }
+    Ok(prepared.outcome)
+}
+
+fn prepare_request_patch(
+    target: &RequestTarget<'_>,
+    patch: &RequestPatch,
+) -> Result<PreparedPatch, String> {
     let kind = target.kind;
     let is_ftp = kind == ProtocolKind::Ftp;
     let mut url = target.url.clone();
@@ -292,6 +328,9 @@ pub fn apply_request_patch(
         for rule in rules {
             let origin = crate::auth::normalize_site(&rule.origin)
                 .ok_or_else(|| format!("originHeaders.origin '{}' 非法", rule.origin))?;
+            if rule.headers.is_empty() {
+                continue;
+            }
             for (name, value) in &rule.headers {
                 validate_header(name, value)?;
             }
@@ -398,30 +437,112 @@ pub fn apply_request_patch(
         }
     }
 
-    // An explicit plugin UA replaces any automatic run-local fallback.
+    // 插件显式设置或移除只替换对应字段的自动来源。
     if spec.pins.user_agent {
+        spec.automatic.user_agent = false;
         spec.temporary_adapted_user_agent = false;
     }
+    if spec.pins.referrer {
+        spec.automatic.referrer = false;
+    }
 
-    // 全部通过：一次性提交。
-    *target.url = url;
-    *target.spec = spec;
-    if let (Some(slot), Some(v)) = (target.file_name.as_deref_mut(), file_name) {
-        *slot = v;
+    Ok(PreparedPatch {
+        url,
+        spec,
+        file_name,
+        segments,
+        cap,
+        hint,
+        verified,
+        outcome: out,
+    })
+}
+
+fn same_headers(
+    left: &HashMap<String, String>,
+    right: &HashMap<String, String>,
+    include: impl Fn(&str) -> bool,
+) -> bool {
+    if left == right {
+        return true;
     }
-    if let (Some(slot), Some(v)) = (target.segment_count.as_deref_mut(), segments) {
-        *slot = v;
+    let mut fields = left.iter().filter(|(name, _)| include(name));
+    fields.clone().count() == right.keys().filter(|name| include(name)).count()
+        && fields.all(|(name, value)| {
+            right.get(name).or_else(|| {
+                right
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value)
+            }) == Some(value)
+        })
+}
+
+// Cookie / Referer 的扩展捕获头优先于独立字段；仅改变存放位置不换发凭据。
+fn effective_header<'a>(spec: &'a RequestSpec, name: &str, fallback: &'a str) -> &'a str {
+    spec.extra_headers
+        .iter()
+        .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
+        .map_or(fallback, |(_, value)| value.as_str())
+        .trim()
+}
+
+impl<'a> RequestTarget<'a> {
+    pub(super) fn for_refresh(
+        url: &'a mut String,
+        spec: &'a mut RequestSpec,
+        kind: ProtocolKind,
+        has_audio_track: bool,
+        is_resume: bool,
+    ) -> Self {
+        Self {
+            url,
+            spec,
+            file_name: None,
+            segment_count: None,
+            connection_cap: None,
+            hint_file_size: None,
+            range_verified: None,
+            is_resume,
+            kind,
+            has_audio_track,
+        }
     }
-    if let (Some(slot), Some(v)) = (target.connection_cap.as_deref_mut(), cap) {
-        *slot = v;
+
+    /// 只比较 refresh 能改变的身份字段；同值的显式锁仍会改变后续自适应权限。
+    pub(super) fn refresh_changed(&self, url: &str, spec: &RequestSpec) -> bool {
+        let old = &*self.spec;
+        self.url.as_str() != url
+            || old.pins != spec.pins
+            || effective_header(old, "cookie", &old.cookies)
+                != effective_header(spec, "cookie", &spec.cookies)
+            || effective_header(old, "referer", &old.referrer)
+                != effective_header(spec, "referer", &spec.referrer)
+            || !same_headers(&old.extra_headers, &spec.extra_headers, |name| {
+                !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("referer")
+            })
+            || old.origin_headers.len() != spec.origin_headers.len()
+            || old
+                .origin_headers
+                .iter()
+                .zip(&spec.origin_headers)
+                .any(|(a, b)| {
+                    a.origin != b.origin || !same_headers(&a.headers, &b.headers, |_| true)
+                })
     }
-    if let (Some(slot), Some(v)) = (target.hint_file_size.as_deref_mut(), hint) {
-        *slot = v;
+
+    pub(super) fn prepare_refresh(
+        &self,
+        patch: &RequestPatch,
+    ) -> Result<Option<(String, RequestSpec, PatchOutcome)>, String> {
+        check_refresh_patch(patch, self.kind)?;
+        let next = prepare_request_patch(self, patch)?;
+        Ok(self.refresh_changed(&next.url, &next.spec).then_some((
+            next.url,
+            next.spec,
+            next.outcome,
+        )))
     }
-    if let (Some(slot), Some(v)) = (target.range_verified.as_deref_mut(), verified) {
-        *slot = v;
-    }
-    Ok(out)
 }
 
 /// `refresh` 阶段只允许换发凭据：拒绝请求方法、请求体、并发、文件名与探测类字段。
@@ -601,6 +722,72 @@ mod tests {
             check_refresh_patch(&segments, ProtocolKind::Http),
             Err("refresh 阶段不能改写 segments".to_string())
         );
+    }
+
+    #[test]
+    fn refresh_ignores_same_credentials_header_case_and_absent_removals() {
+        let mut f = Fixture::new("https://example.com/a.bin");
+        f.spec.extra_headers = HashMap::from([
+            ("Cookie".to_string(), "a=1".to_string()),
+            ("X-Token".to_string(), "original".to_string()),
+        ]);
+        f.spec.origin_headers.push(OriginHeaders {
+            origin: "https://example.com".to_string(),
+            headers: HashMap::from([("X-Site".to_string(), "same".to_string())]),
+        });
+        let patch = RequestPatch {
+            url: Some(f.url.clone()),
+            cookies: Some("a=1".to_string()),
+            remove_headers: Some(vec!["X-Missing".to_string()]),
+            set_headers: Some(HashMap::from([(
+                "x-token".to_string(),
+                "original".to_string(),
+            )])),
+            origin_headers: Some(vec![OriginHeaders {
+                origin: "https://example.com".to_string(),
+                headers: HashMap::from([("x-site".to_string(), "same".to_string())]),
+            }]),
+            ..Default::default()
+        };
+        let target =
+            RequestTarget::for_refresh(&mut f.url, &mut f.spec, ProtocolKind::Http, false, false);
+        assert!(target.prepare_refresh(&patch).expect("refresh").is_none());
+    }
+
+    #[test]
+    fn refresh_same_ua_and_absent_referer_removal_pin_only_once() {
+        let mut f = Fixture::new("https://example.com/a.bin");
+        f.spec.extra_headers.insert("user-agent".into(), "A".into());
+        f.spec.automatic.user_agent = true;
+        f.spec.temporary_adapted_user_agent = true;
+        let ua = RequestPatch {
+            user_agent: Some("A".to_string()),
+            ..Default::default()
+        };
+        let remove = RequestPatch {
+            remove_headers: Some(vec!["Referer".to_string()]),
+            ..Default::default()
+        };
+        let target =
+            RequestTarget::for_refresh(&mut f.url, &mut f.spec, ProtocolKind::Http, false, false);
+        let (_, pinned, _) = target
+            .prepare_refresh(&remove)
+            .expect("refresh")
+            .expect("new Referer pin");
+        assert!(pinned.pins.referrer && !pinned.pins.user_agent);
+        assert!(pinned.automatic.user_agent && pinned.temporary_adapted_user_agent);
+        *target.spec = pinned;
+        assert!(target.prepare_refresh(&remove).expect("repeat").is_none());
+
+        let (_, pinned, _) = target
+            .prepare_refresh(&ua)
+            .expect("refresh")
+            .expect("new UA pin");
+        assert!(pinned.pins.user_agent && pinned.pins.referrer);
+        assert!(!pinned.automatic.user_agent);
+        assert!(!pinned.temporary_adapted_user_agent);
+        *target.spec = pinned;
+        assert!(target.prepare_refresh(&ua).expect("repeat").is_none());
     }
 
     #[test]

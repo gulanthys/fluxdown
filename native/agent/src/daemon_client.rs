@@ -161,10 +161,15 @@ impl DaemonClientConfig {
                     source: TargetSource::Published,
                 },
                 None if own_child_alive => return Ok(Resolution::NotReady),
-                None if crate::lifecycle::daemon_lease_held(lease_file) => DaemonTarget {
-                    url: DEFAULT_DAEMON_RPC_URL.to_owned(),
-                    source: TargetSource::Default,
-                },
+                None if fluxdown_storage_guard::lock_held(lease_file).map_err(|error| {
+                    ConnectError::Transient(format!("could not probe daemon lease: {error}"))
+                })? =>
+                {
+                    DaemonTarget {
+                        url: DEFAULT_DAEMON_RPC_URL.to_owned(),
+                        source: TargetSource::Default,
+                    }
+                }
                 None => return Ok(Resolution::NotReady),
             },
         };
@@ -309,6 +314,7 @@ impl DaemonHttpAccess {
 #[derive(Clone, Default)]
 pub struct HttpSession {
     access: Arc<RwLock<Option<DaemonHttpAccess>>>,
+    history_socket: Arc<RwLock<Option<PathBuf>>>,
 }
 
 impl HttpSession {
@@ -327,6 +333,10 @@ impl HttpSession {
 
     fn clear(&self) {
         *self.access.write().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .history_socket
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -382,8 +392,9 @@ const STARTUP_CALL_WAIT: Duration = Duration::from_secs(30);
 /// 可克隆的 daemon 调用入口。
 #[derive(Clone)]
 pub struct DaemonClient {
+    history_socket: Arc<RwLock<Option<PathBuf>>>,
     commands: mpsc::Sender<ClientCommand>,
-    connected: Arc<AtomicBool>,
+    connected: watch::Sender<bool>,
     torrent_import: watch::Sender<bool>,
     /// 首次连接已有结论（连上过，或重连任务已终止）：此后断线期间的调用立即失败。
     settled: Arc<AtomicBool>,
@@ -420,11 +431,12 @@ impl DaemonClient {
         config.validate()?;
         let (commands, command_rx) = mpsc::channel(64);
         let (events, event_rx) = mpsc::channel(1024);
-        let connected = Arc::new(AtomicBool::new(false));
+        let connected = tokio::sync::watch::Sender::new(false);
         let torrent_import = watch::Sender::new(false);
         let settled = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(Notify::new());
         let http = config.http.clone();
+        let history_socket = http.history_socket.clone();
         let client = run_client(
             config,
             supervisor,
@@ -445,7 +457,7 @@ impl DaemonClient {
                 tokio::select! {
                     () = stop.cancelled() => {
                         torrent_import.send_if_modified(std::mem::take);
-                        connected.store(false, Ordering::Release);
+                        connected.send_replace(false);
                         http.clear();
                     }
                     () = client => {}
@@ -456,6 +468,7 @@ impl DaemonClient {
         }
         Ok((
             Self {
+                history_socket,
                 commands,
                 connected,
                 torrent_import,
@@ -467,10 +480,27 @@ impl DaemonClient {
         ))
     }
 
+    pub(crate) fn history_socket(&self) -> Option<PathBuf> {
+        self.history_socket
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// 当前是否已连上 daemon（不等待）。
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        *self.connected.borrow()
+    }
+
+    /// Pin a multi-call action to this connection, including time spent
+    /// waiting for a blocking executor. Reconnecting never revives a pin.
+    pub(crate) fn connection_check(&self) -> impl Fn() -> bool + Send + 'static {
+        let connection = self.connected.subscribe();
+        move || {
+            let current = connection.borrow();
+            *current && !current.has_changed()
+        }
     }
 
     /// Whether the active, authenticated daemon advertises completed torrent import.
@@ -575,7 +605,8 @@ impl DaemonClient {
                 }) => {}
             }
         }
-        if !self.is_connected() {
+        let connection = self.connected.subscribe();
+        if !*connection.borrow() {
             return Err(DaemonCallFailure::NotSent(unavailable_object()));
         }
         let params = match params {
@@ -602,7 +633,15 @@ impl DaemonClient {
         let guard = before_enqueue
             .await
             .ok_or_else(|| DaemonCallFailure::NotSent(unavailable_object()))?;
+        // Keep the connection generation stable through the synchronous send.
+        // Disconnect publishes false before draining, so a reserved slot cannot
+        // slip an old request into a freshly authenticated socket.
+        let current = connection.borrow();
+        if !*current || current.has_changed() {
+            return Err(DaemonCallFailure::NotSent(unavailable_object()));
+        }
         permit.send(command);
+        drop(current);
         drop(guard);
         Ok(response)
     }
@@ -678,8 +717,9 @@ impl DaemonClient {
         let (commands, receiver) = mpsc::channel(1);
         drop(receiver);
         Self {
+            history_socket: Default::default(),
             commands,
-            connected: Arc::new(AtomicBool::new(false)),
+            connected: tokio::sync::watch::Sender::new(false),
             torrent_import: watch::Sender::new(false),
             settled: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(Notify::new()),
@@ -699,8 +739,9 @@ impl DaemonClient {
         });
         (
             Self {
+                history_socket: Default::default(),
                 commands,
-                connected: Arc::new(AtomicBool::new(true)),
+                connected: tokio::sync::watch::Sender::new(true),
                 settled: Arc::new(AtomicBool::new(true)),
                 torrent_import: watch::Sender::new(false),
                 ready: Arc::new(Notify::new()),
@@ -720,7 +761,7 @@ impl DaemonClient {
                 sink.lock().await.push((command.method, command.params));
                 if command
                     .ack
-                    .send(Ok(Value::Object(serde_json::Map::new())))
+                    .send(Ok(serde_json::json!({"ok": true})))
                     .is_err()
                 {
                     tracing::trace!("recorded daemon caller dropped its response receiver");
@@ -728,8 +769,9 @@ impl DaemonClient {
             }
         });
         let client = Self {
+            history_socket: Default::default(),
             commands,
-            connected: Arc::new(AtomicBool::new(true)),
+            connected: tokio::sync::watch::Sender::new(true),
             torrent_import: watch::Sender::new(false),
             settled: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(Notify::new()),
@@ -756,8 +798,9 @@ impl DaemonClient {
             }
         });
         Self {
+            history_socket: Default::default(),
             commands,
-            connected: Arc::new(AtomicBool::new(true)),
+            connected: tokio::sync::watch::Sender::new(true),
             torrent_import: watch::Sender::new(false),
             settled: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(Notify::new()),
@@ -793,7 +836,7 @@ async fn run_client(
     supervisor: Arc<DaemonSupervisor>,
     mut commands: mpsc::Receiver<ClientCommand>,
     events: mpsc::Sender<DaemonClientEvent>,
-    connected: Arc<AtomicBool>,
+    connected: watch::Sender<bool>,
     torrent_import: watch::Sender<bool>,
     settle: SettleOnExit,
 ) {
@@ -829,7 +872,22 @@ async fn run_client(
                 supervisor.clear_crash_streak();
                 polled_child = None;
                 startup_polls = 0;
-                connected.store(true, Ordering::Release);
+                let history_socket = match &config.endpoint {
+                    DaemonEndpoint::Discovered { endpoint_file, .. } => endpoint_file
+                        .parent()
+                        .filter(|dir| dir.is_absolute())
+                        .and_then(|dir| {
+                            fluxdown_protocol::daemon::webhook_history_socket(&hello.instance_id)
+                                .map(|name| dir.join(name))
+                        }),
+                    DaemonEndpoint::Fixed(_) => None,
+                };
+                *config
+                    .http
+                    .history_socket
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = history_socket;
+                connected.send_replace(true);
                 let supported = hello
                     .capabilities
                     .iter()
@@ -845,7 +903,7 @@ async fn run_client(
                     .is_err()
                 {
                     torrent_import.send_if_modified(std::mem::take);
-                    connected.store(false, Ordering::Release);
+                    connected.send_replace(false);
                     config.http.clear();
                     return;
                 }
@@ -854,7 +912,7 @@ async fn run_client(
                         .await
                         .is_err();
                 torrent_import.send_if_modified(std::mem::take);
-                connected.store(false, Ordering::Release);
+                connected.send_replace(false);
                 config.http.clear();
                 fail_queued_commands(&mut commands);
                 if disconnected && events.send(DaemonClientEvent::Stale).await.is_err() {
@@ -963,7 +1021,7 @@ async fn run_client(
                                     "daemon event consumer closed before fatal protocol error"
                                 );
                             }
-                            connected.store(false, Ordering::Release);
+                            connected.send_replace(false);
                             return;
                         }
                     }
@@ -977,7 +1035,7 @@ async fn run_client(
                 {
                     tracing::debug!("daemon event consumer closed before fatal protocol error");
                 }
-                connected.store(false, Ordering::Release);
+                connected.send_replace(false);
                 return;
             }
             Some(ConnectError::LegacyPeer) => match next_legacy_step(legacy_attempts) {
@@ -1019,7 +1077,7 @@ async fn run_client(
                     {
                         tracing::debug!("daemon event consumer closed before legacy-peer failure");
                     }
-                    connected.store(false, Ordering::Release);
+                    connected.send_replace(false);
                     return;
                 }
             },
@@ -1027,14 +1085,14 @@ async fn run_client(
                 if events.send(DaemonClientEvent::Fatal(error)).await.is_err() {
                     tracing::debug!("daemon event consumer closed before fatal connection error");
                 }
-                connected.store(false, Ordering::Release);
+                connected.send_replace(false);
                 return;
             }
             Some(ConnectError::Transient(error)) => {
                 tracing::warn!(%error, endpoint = %config.endpoint_label(), "daemon connection failed");
             }
         }
-        connected.store(false, Ordering::Release);
+        connected.send_replace(false);
         let mut delay = backoff[attempt.min(backoff.len() - 1)];
         if supervisor.in_crash_loop() {
             delay = CRASH_LOOP_RETRY_SECS;
@@ -1475,9 +1533,7 @@ async fn drive_link(
                 }
                 let id = link.next_id;
                 link.next_id = link.next_id.saturating_add(1);
-                if method::is_cancellable_daemon_method(&command.method) {
-                    link.slow.insert(id);
-                }
+                let cancellable = method::is_cancellable_daemon_method(&command.method);
                 let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
                 let text = match serde_json::to_string(&request) {
                     Ok(text) => text,
@@ -1493,6 +1549,17 @@ async fn drive_link(
                         return Err(());
                     }
                 };
+                // Encoding can consume the remaining wait. timeout_at polls a ready
+                // write even when expired, so reject before handing it to the socket.
+                if command.deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+                    if command.ack.send(Err(DaemonCallFailure::NotSent(unavailable_object()))).is_err() {
+                        tracing::trace!("capture expired during encoding after caller left");
+                    }
+                    continue;
+                }
+                if cancellable {
+                    link.slow.insert(id);
+                }
                 link.pending.insert(id, command.ack);
                 let send = socket.send(Message::Text(text.into()));
                 let result = if let Some(deadline) = command.deadline {
@@ -2009,9 +2076,7 @@ mod tests {
     async fn capture_classifies_closed_enqueue_differently_from_a_lost_reply() {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(24);
         let disconnected = DaemonClient::disconnected();
-        disconnected
-            .connected
-            .store(true, std::sync::atomic::Ordering::Release);
+        disconnected.connected.send_replace(true);
         let before = disconnected.capture_call::<_, Value>("daemon.task.create", (), deadline);
         assert!(matches!(
             before.await,
@@ -2059,8 +2124,9 @@ mod tests {
         let settled = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(tokio::sync::Notify::new());
         let client = DaemonClient {
+            history_socket: Default::default(),
             commands,
-            connected: Arc::new(AtomicBool::new(false)),
+            connected: tokio::sync::watch::Sender::new(false),
             torrent_import: tokio::sync::watch::Sender::new(false),
             settled: settled.clone(),
             ready: ready.clone(),
@@ -2069,12 +2135,49 @@ mod tests {
         (client, receiver, super::SettleOnExit { settled, ready })
     }
 
+    #[test]
+    fn platform_action_cannot_outlive_the_original_daemon() {
+        let (client, _commands, _settle) = pending_client();
+        let disconnected = client.connection_check();
+        client.connected.send_replace(true);
+        assert!(!disconnected());
+        let first = client.connection_check();
+        assert!(first());
+        client.connected.send_replace(false);
+        assert!(!first());
+        client.connected.send_replace(true);
+        assert!(!first());
+        assert!(client.connection_check()());
+    }
+
+    #[tokio::test]
+    async fn reconnect_while_authorizing_never_submits_to_the_next_daemon() {
+        let (client, mut commands, settle) = pending_client();
+        client.connected.send_replace(true);
+        settle.settle();
+        let result = client.call_classified_before_enqueue::<(), Value, _>(
+            method::DAEMON_TASK_CREATE,
+            None,
+            async {
+                client.connected.send_replace(false);
+                super::fail_queued_commands(&mut commands);
+                client.connected.send_replace(true);
+                Some(())
+            },
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), result)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Err(super::DaemonCallFailure::NotSent(_))));
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
     #[tokio::test]
     async fn queued_command_drained_before_socket_send_is_not_submitted() {
         let (client, mut commands, settle) = pending_client();
-        client
-            .connected
-            .store(true, std::sync::atomic::Ordering::Release);
+        client.connected.send_replace(true);
         settle.settle();
         let error = {
             let call = client
@@ -2098,9 +2201,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_marker_survives_cancellation_only_after_enqueue() {
         let (client, mut commands, settle) = pending_client();
-        client
-            .connected
-            .store(true, std::sync::atomic::Ordering::Release);
+        client.connected.send_replace(true);
         settle.settle();
 
         let mut enqueued = false;
@@ -2158,9 +2259,7 @@ mod tests {
             !call.is_finished(),
             "call must wait for the first connection"
         );
-        client
-            .connected
-            .store(true, std::sync::atomic::Ordering::Release);
+        client.connected.send_replace(true);
         settle.settle();
         let command = commands.recv().await.expect("command delivered");
         assert_eq!(command.method, "task.create");
@@ -2902,6 +3001,21 @@ mod tests {
                 )
                 .await
             });
+            // The peer must see the measurement first, never this expired creation.
+            let (expired, rejected) = tokio::sync::oneshot::channel();
+            command_tx
+                .send(super::ClientCommand {
+                    method: "daemon.task.create".to_owned(),
+                    params: None,
+                    ack: expired,
+                    deadline: Some(tokio::time::Instant::now()),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                rejected.await.unwrap(),
+                Err(super::DaemonCallFailure::NotSent(_))
+            ));
             let (ack, response) = tokio::sync::oneshot::channel();
             command_tx
                 .send(super::ClientCommand {
@@ -3422,6 +3536,13 @@ mod tests {
             ))
         );
         drop(lease);
+        let alias = dir.join("unrelated");
+        std::fs::hard_link(dir.join("daemon.lock"), &alias).expect("create alias");
+        assert!(matches!(
+            config.resolve(false).await,
+            Err(super::ConnectError::Transient(_))
+        ));
+        std::fs::remove_file(alias).expect("remove alias");
 
         publish(&dir, "ws://127.0.0.1:45678/rpc");
         assert_eq!(

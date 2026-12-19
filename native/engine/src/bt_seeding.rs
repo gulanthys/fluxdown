@@ -13,6 +13,11 @@
 //! [`seed_times_persist_due`]。
 
 #[cfg(feature = "bt")]
+#[path = "download_manager/seed_balance.rs"]
+pub(crate) mod seed_balance;
+#[cfg(feature = "bt")]
+use seed_balance::{SeedBalances, SeedCut, SeedError, UploadBatch};
+#[cfg(feature = "bt")]
 use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "bt")]
 use std::sync::Arc;
@@ -309,11 +314,7 @@ pub struct SeedingEntry {
     /// Total uploaded bytes when the download completed and seeding started.
     /// Used to compute the post-completion ratio.
     pub uploaded_at_completion: i64,
-    /// Session-local counter baseline used to accumulate uploads across
-    /// librqbit counter resets (pause/resume or session rebuild).
-    pub last_session_uploaded: i64,
-    /// 已采样、尚未落库的上传字节。求值 tick 合并写库后扣减。
-    pub unpersisted_upload: i64,
+    last_sample: Option<Instant>,
     /// 界面显示的上传速率，按 librqbit 会话计数器折算（见 [`crate::speed_meter`]）。
     pub(crate) upload_rate: CounterRate,
     pub stop_reason: SeedingStopReason,
@@ -336,8 +337,7 @@ impl std::fmt::Debug for SeedingEntry {
             .field("last_upload_instant", &self.last_upload_instant)
             .field("last_uploaded_bytes", &self.last_uploaded_bytes)
             .field("uploaded_at_completion", &self.uploaded_at_completion)
-            .field("last_session_uploaded", &self.last_session_uploaded)
-            .field("unpersisted_upload", &self.unpersisted_upload)
+            .field("last_sample", &self.last_sample)
             .field("stop_reason", &self.stop_reason)
             .finish_non_exhaustive()
     }
@@ -395,15 +395,80 @@ pub struct SeedingUploadSnapshot {
 #[cfg(feature = "bt")]
 /// Internal collections guarded by one lock: the active map plus the FIFO
 /// wait queue. A task id lives in at most one of the two.
-#[derive(Default)]
 struct SeedingState {
+    // Survives demotion and unregister until the session's final flush.
+    uploads: SeedBalances<String>,
+    deferred: HashMap<String, i64>,
+    retired: bool,
     active: HashMap<String, SeedingEntry>,
     queued: VecDeque<(String, QueuedSeed)>,
 }
 
 #[cfg(feature = "bt")]
+impl SeedingState {
+    /// Registration and promotion transfer the handle only after the ledger
+    /// accepts the new counter. Otherwise the caller retains its FIFO position.
+    fn activate(
+        &mut self,
+        task_id: String,
+        seed: QueuedSeed,
+        baseline: i64,
+    ) -> Result<(), (String, QueuedSeed)> {
+        if let Err(error) = self.uploads.activate(task_id.clone(), baseline) {
+            log_info!(
+                "[bt-seeding] task={} cannot activate upload counter: {:?}",
+                short_id(&task_id),
+                error
+            );
+            return Err((task_id, seed));
+        }
+        let now = Instant::now();
+        log_info!(
+            "[bt-seeding] task={} activated for seeding",
+            short_id(&task_id)
+        );
+        self.active.insert(
+            task_id,
+            SeedingEntry {
+                handle: seed.handle,
+                seed_time_base_secs: seed.seed_time_base_secs,
+                stint_started: now,
+                last_upload_instant: now,
+                last_uploaded_bytes: seed.uploaded_at_completion,
+                uploaded_at_completion: seed.uploaded_at_completion,
+                last_sample: None,
+                upload_rate: CounterRate::default(),
+                stop_reason: SeedingStopReason::None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Keep the handle, its stint and the counter together on a failed detach.
+    fn take_active(&mut self, task_id: &str) -> Option<SeedingEntry> {
+        let (id, entry) = self.active.remove_entry(task_id)?;
+        if let Err(error) = self.uploads.deactivate(&id) {
+            self.active.insert(id, entry);
+            log_info!(
+                "[bt-seeding] task={} cannot detach upload counter: {:?}",
+                short_id(task_id),
+                error
+            );
+            return None;
+        }
+        let seconds = entry.effective_seed_time_secs(Instant::now());
+        if seconds > 0 {
+            let due = self.deferred.entry(id).or_default();
+            *due = (*due).max(seconds);
+        }
+        Some(entry)
+    }
+}
+
+#[cfg(feature = "bt")]
 /// Manages the lifecycle of seeding BT torrents.
 pub struct SeedingManager {
+    pub(crate) session: String,
     state: Mutex<SeedingState>,
     /// Max simultaneously active seeders. `0` = unlimited.
     cap: AtomicUsize,
@@ -418,8 +483,16 @@ fn short_id(task_id: &str) -> &str {
 impl SeedingManager {
     /// Create an empty seeding manager with no active-seeder cap.
     pub fn new() -> Self {
+        let session = uuid::Uuid::new_v4();
         Self {
-            state: Mutex::new(SeedingState::default()),
+            session: session.to_string(),
+            state: Mutex::new(SeedingState {
+                uploads: SeedBalances::new(session.as_u128()),
+                deferred: HashMap::new(),
+                retired: false,
+                active: HashMap::new(),
+                queued: VecDeque::new(),
+            }),
             cap: AtomicUsize::new(0),
         }
     }
@@ -454,48 +527,33 @@ impl SeedingManager {
         seed_time_base_secs: i64,
     ) -> SeedingRegistration {
         let mut guard = self.state.lock().await;
-        if guard.active.contains_key(&task_id) || guard.queued.iter().any(|(id, _)| id == &task_id)
+        if guard.retired
+            || guard.active.contains_key(&task_id)
+            || guard.queued.iter().any(|(id, _)| id == &task_id)
         {
             return SeedingRegistration::AlreadyPresent;
         }
-        if self.has_free_slot(guard.active.len()) {
-            log_info!(
-                "[bt-seeding] task={} registered for seeding (active)",
-                short_id(&task_id)
-            );
-            let now = Instant::now();
-            guard.active.insert(
-                task_id,
-                SeedingEntry {
-                    handle,
-                    seed_time_base_secs,
-                    stint_started: now,
-                    last_upload_instant: now,
-                    last_uploaded_bytes: uploaded_at_completion,
-                    uploaded_at_completion,
-                    last_session_uploaded,
-                    unpersisted_upload: 0,
-                    upload_rate: CounterRate::default(),
-                    stop_reason: SeedingStopReason::None,
-                },
-            );
-            SeedingRegistration::Activated
+        let seed = QueuedSeed {
+            handle,
+            uploaded_at_completion,
+            seed_time_base_secs: seed_time_base_secs
+                .max(guard.deferred.get(&task_id).copied().unwrap_or_default()),
+        };
+        let waiting = if self.has_free_slot(guard.active.len()) {
+            match guard.activate(task_id, seed, last_session_uploaded) {
+                Ok(()) => return SeedingRegistration::Activated,
+                Err(waiting) => waiting,
+            }
         } else {
             log_info!(
                 "[bt-seeding] task={} queued for seeding (cap {} reached)",
                 short_id(&task_id),
                 self.cap()
             );
-            guard.queued.push_back((
-                task_id,
-                QueuedSeed {
-                    handle,
-                    uploaded_at_completion,
-                    seed_time_base_secs,
-                },
-            ));
-            SeedingRegistration::Queued
-        }
+            (task_id, seed)
+        };
+        guard.queued.push_back(waiting);
+        SeedingRegistration::Queued
     }
 
     /// Rebalance active seeders against the cap.
@@ -516,28 +574,11 @@ impl SeedingManager {
             let Some((task_id, queued)) = guard.queued.pop_front() else {
                 break;
             };
-            let now = Instant::now();
-            guard.active.insert(
-                task_id.clone(),
-                SeedingEntry {
-                    handle: queued.handle,
-                    seed_time_base_secs: queued.seed_time_base_secs,
-                    stint_started: now,
-                    last_upload_instant: now,
-                    last_uploaded_bytes: queued.uploaded_at_completion,
-                    uploaded_at_completion: queued.uploaded_at_completion,
-                    // Paused-then-unpaused torrents restart librqbit's upload
-                    // counter from zero — so does the delta baseline.
-                    last_session_uploaded: 0,
-                    unpersisted_upload: 0,
-                    upload_rate: CounterRate::default(),
-                    stop_reason: SeedingStopReason::None,
-                },
-            );
-            log_info!(
-                "[bt-seeding] task={} promoted from seeding queue",
-                short_id(&task_id)
-            );
+            // Unpausing librqbit starts a new counter, not a new DB session.
+            if let Err(waiting) = guard.activate(task_id.clone(), queued, 0) {
+                guard.queued.push_front(waiting);
+                break;
+            }
             activated.push(task_id);
         }
 
@@ -554,7 +595,7 @@ impl SeedingManager {
                 else {
                     break;
                 };
-                let Some(entry) = guard.active.remove(&task_id) else {
+                let Some(entry) = guard.take_active(&task_id) else {
                     break;
                 };
                 let folded = entry.effective_seed_time_secs(now);
@@ -580,7 +621,7 @@ impl SeedingManager {
 
     /// Apply a fresh live-upload snapshot. Returns the delta it adds to the
     /// task's upload total and the display upload rate (B/s). The delta is also
-    /// added to the entry's [`SeedingEntry::unpersisted_upload`] until
+    /// added to the session ledger until
     /// [`Self::mark_uploads_persisted`].
     ///
     /// Returns `None` when `snapshot_uploaded` is negative (should not happen)
@@ -597,15 +638,22 @@ impl SeedingManager {
     ) -> Option<(i64, i64)> {
         let counter = u64::try_from(snapshot_uploaded).ok()?;
         let mut guard = self.state.lock().await;
-        let entry = guard.active.get_mut(task_id)?;
-
-        // Counter reset (pause/resume or new session): start a new baseline.
-        if snapshot_uploaded < entry.last_session_uploaded {
-            entry.last_session_uploaded = 0;
+        let SeedingState {
+            active, uploads, ..
+        } = &mut *guard;
+        let entry = active.get_mut(task_id)?;
+        if now < entry.stint_started || entry.last_sample.is_some_and(|last| now < last) {
+            return None;
         }
-        let delta = snapshot_uploaded - entry.last_session_uploaded;
-        entry.last_session_uploaded = snapshot_uploaded;
-        entry.unpersisted_upload = entry.unpersisted_upload.saturating_add(delta);
+        let delta = match uploads.observe(task_id, counter) {
+            Ok(delta) => delta,
+            Err(SeedError::StaleSource) => return None,
+            Err(error) => {
+                log_info!("[bt-seeding] upload sample failed: {:?}", error);
+                return None;
+            }
+        };
+        entry.last_sample = Some(now);
         let upload_bps = entry.upload_rate.observe(counter, now);
 
         // `last_uploaded_bytes` 只保存 DB 累计尺度，由 `evaluate_limits`
@@ -618,33 +666,160 @@ impl SeedingManager {
         Some((delta, upload_bps))
     }
 
-    /// 活动做种者已采样、尚未落库的上传字节（只含非零项）。
-    pub async fn unpersisted_uploads(&self) -> Vec<(String, i64)> {
+    // Called under the store's projection gate. Move the account namespace,
+    // never handles or queued registrations, to the next physical session.
+    pub(crate) async fn successor(&self) -> Result<Self, crate::db::DbError> {
+        let mut old = self.state.lock().await;
+        if old.retired || !old.active.is_empty() || !old.queued.is_empty() {
+            return Err(crate::db::DbError::InvalidConfig(
+                "seed session still in use".into(),
+            ));
+        }
+        let mut next = Self::new();
+        old.retired = true;
+        let fresh = next.state.get_mut();
+        std::mem::swap(&mut old.uploads, &mut fresh.uploads);
+        fresh.deferred = std::mem::take(&mut old.deferred);
+        next.session.clone_from(&self.session);
+        Ok(next)
+    }
+
+    pub(crate) async fn project_rows(
+        &self,
+        rows: &mut [crate::model::TaskInfo],
+    ) -> Result<(), crate::db::DbError> {
+        let mut state = self.state.lock().await;
+        let now = Instant::now();
+        for row in rows {
+            let id = row.task_id.as_str();
+            if state.uploads.row_base(id, row.uploaded_bytes).is_some()
+                && let Some(total) = state.uploads.uploaded(id).map_err(seed_error)?
+            {
+                row.uploaded_bytes = total;
+            }
+            if let Some(seconds) = state.deferred.get(id) {
+                row.seeding_time_secs = row.seeding_time_secs.max(*seconds);
+            }
+            if let Some(entry) = state.active.get(id) {
+                row.seeding_time_secs = row
+                    .seeding_time_secs
+                    .max(entry.effective_seed_time_secs(now));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_upload(
+        &self,
+        db: &crate::db::Db,
+        id: &str,
+    ) -> Result<(), crate::db::DbError> {
+        let Some(handle) = self.get_handle(id).await else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if let Some(live) = handle.stats().live {
+            let value = i64::try_from(live.snapshot.uploaded_bytes)
+                .map_err(|_| seed_error(SeedError::Overflow))?;
+            self.apply_upload_snapshot(id, value, now)
+                .await
+                .ok_or_else(|| seed_error(SeedError::StaleSample))?;
+        }
+        let row = db
+            .load_task_by_id(id)
+            .await?
+            .ok_or_else(|| seed_error(SeedError::RowMismatch))?;
+        let (batch, seconds) = {
+            let mut state = self.state.lock().await;
+            let seconds = state
+                .active
+                .get(id)
+                .ok_or_else(|| seed_error(SeedError::StaleSource))?
+                .effective_seed_time_secs(now);
+            state.uploads.row_base(id, row.uploaded_bytes);
+            (state.uploads.pending_for(id).map_err(seed_error)?, seconds)
+        };
+        let times = [(id.to_owned(), seconds)];
+        let result = db
+            .apply_seeding_tick(&self.session, batch.marks(), &times)
+            .await;
+        let current = self
+            .mark_uploads_persisted(&batch, result.as_deref().ok())
+            .await
+            .map_err(seed_error)?;
+        result?;
+        if !current {
+            return Err(seed_error(SeedError::StaleCut));
+        }
+        self.ack_times(&times).await;
+        Ok(())
+    }
+
+    pub(crate) async fn upload_read_cut(&self) -> (Vec<String>, SeedCut) {
         let guard = self.state.lock().await;
-        guard
+        (guard.active.keys().cloned().collect(), guard.uploads.cut())
+    }
+
+    pub(crate) async fn accept_upload_rows<T>(
+        &self,
+        cut: SeedCut,
+        rows: &mut Vec<T>,
+        fields: impl Fn(&mut T) -> (&str, &mut i64),
+    ) -> bool {
+        let mut guard = self.state.lock().await;
+        if guard.uploads.validate(cut).is_err() {
+            return false;
+        }
+        rows.retain_mut(|row| {
+            let (id, raw) = fields(row);
+            let Some(base) = guard.uploads.row_base(id, *raw) else {
+                return false;
+            };
+            *raw = base;
+            true
+        });
+        true
+    }
+
+    pub(crate) async fn settlement_ids(&self) -> Vec<String> {
+        let state = self.state.lock().await;
+        state
             .active
-            .iter()
-            .filter(|(_, entry)| entry.unpersisted_upload != 0)
-            .map(|(id, entry)| (id.clone(), entry.unpersisted_upload))
+            .keys()
+            .chain(state.uploads.detached_without_base())
+            .cloned()
             .collect()
     }
 
-    /// 登记 [`Self::unpersisted_uploads`] 取走的字节已落库：逐项扣减，期间
-    /// 新采样的增量保留到下一次落库。
-    pub async fn mark_uploads_persisted(&self, persisted: &[(String, i64)]) {
-        let mut guard = self.state.lock().await;
-        for (task_id, bytes) in persisted {
-            if let Some(entry) = guard.active.get_mut(task_id) {
-                entry.unpersisted_upload = entry.unpersisted_upload.saturating_sub(*bytes);
+    pub(crate) async fn pending_uploads(&self) -> Result<UploadBatch, SeedError> {
+        self.state.lock().await.uploads.pending_uploads()
+    }
+
+    pub(crate) async fn upload_progress(&self) -> Result<HashMap<String, (i64, i64)>, SeedError> {
+        let guard = self.state.lock().await;
+        let now = Instant::now();
+        let mut rows = HashMap::with_capacity(guard.active.len());
+        for (id, entry) in &guard.active {
+            if let Some(uploaded) = guard.uploads.uploaded(id)? {
+                rows.insert(id.clone(), (uploaded, entry.effective_seed_time_secs(now)));
             }
         }
+        Ok(rows)
+    }
+
+    pub(crate) async fn mark_uploads_persisted(
+        &self,
+        batch: &UploadBatch,
+        totals: Option<&[(String, i64)]>,
+    ) -> Result<bool, SeedError> {
+        self.state.lock().await.uploads.finish(batch, totals)
     }
 
     /// Remove a seeding entry (active or queued) and report its final
     /// cumulative seeding time for persistence.
     pub async fn unregister(&self, task_id: &str) -> Option<UnregisteredSeed> {
         let mut guard = self.state.lock().await;
-        if let Some(entry) = guard.active.remove(task_id) {
+        if let Some(entry) = guard.take_active(task_id) {
             return Some(UnregisteredSeed {
                 was_active: true,
                 seed_time_secs: entry.effective_seed_time_secs(Instant::now()),
@@ -696,17 +871,44 @@ impl SeedingManager {
             .collect()
     }
 
-    /// Effective cumulative seeding seconds per active seeder, for periodic
-    /// persistence. Queued entries are excluded (their base is already
-    /// persisted and does not advance).
+    /// Active clocks and detached clocks that have not yet been confirmed.
     pub async fn seed_time_snapshot(&self) -> Vec<(String, i64)> {
-        let now = Instant::now();
         let guard = self.state.lock().await;
-        guard
-            .active
+        let now = Instant::now();
+        let mut times = guard.deferred.clone();
+        for (id, entry) in &guard.active {
+            let seconds = times.entry(id.clone()).or_default();
+            *seconds = (*seconds).max(entry.effective_seed_time_secs(now));
+        }
+        times.into_iter().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn detached_sample(&self, id: &str, bytes: u64, seconds: i64) {
+        let mut state = self.state.lock().await;
+        state.uploads.activate(id.to_owned(), 0).unwrap();
+        state.uploads.observe(id, bytes).unwrap();
+        state.uploads.deactivate(id).unwrap();
+        state.deferred.insert(id.to_owned(), seconds);
+    }
+
+    pub(crate) async fn deferred_times(&self) -> Vec<(String, i64)> {
+        self.state
+            .lock()
+            .await
+            .deferred
             .iter()
-            .map(|(id, e)| (id.clone(), e.effective_seed_time_secs(now)))
+            .map(|(id, secs)| (id.clone(), *secs))
             .collect()
+    }
+
+    pub(crate) async fn ack_times(&self, times: &[(String, i64)]) {
+        let mut state = self.state.lock().await;
+        for (id, seconds) in times {
+            if state.deferred.get(id).is_some_and(|value| value <= seconds) {
+                state.deferred.remove(id);
+            }
+        }
     }
 
     /// Evaluate active seeders against their effective limits. `resolve`
@@ -750,6 +952,11 @@ impl SeedingManager {
         }
         stops
     }
+}
+
+#[cfg(feature = "bt")]
+fn seed_error(error: SeedError) -> crate::db::DbError {
+    crate::db::DbError::InvalidConfig(format!("seeding settlement: {error:?}"))
 }
 
 #[cfg(feature = "bt")]
@@ -1005,6 +1212,198 @@ mod tests {
             &config,
         );
         assert_eq!(reason, SeedingStopReason::None);
+    }
+
+    #[tokio::test]
+    async fn seed_projection_survives_refusal_handoff_and_lost_reply() -> anyhow::Result<()> {
+        projection_boundary(crate::db::Db::connect("sqlite::memory:").await?, false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated empty PG_TEST_URL"]
+    async fn seed_projection_postgres() -> anyhow::Result<()> {
+        projection_boundary(
+            crate::db::Db::postgres_fixture(&std::env::var("PG_TEST_URL")?).await?,
+            true,
+        )
+        .await
+    }
+
+    async fn projection_boundary(db: crate::db::Db, postgres: bool) -> anyhow::Result<()> {
+        let id = "handoff";
+        db.insert_task(
+            id,
+            "https://example.org/a",
+            "a",
+            "/out",
+            1,
+            100,
+            "",
+            "",
+            "",
+            3,
+        )
+        .await?;
+        db.add_task_uploaded_bytes(id, 100).await?;
+        db.set_task_seeding_time(id, 40).await?;
+        let old = Arc::new(SeedingManager::new());
+        *db.seed_projection.lock().await = Some(old.clone());
+        {
+            let mut state = old.state.lock().await;
+            state.uploads.activate(id.into(), 0).unwrap();
+            state.uploads.observe(id, 29).unwrap();
+            state.deferred.insert(id.into(), 46);
+        }
+        let read = async || {
+            let row = db.load_tasks_snapshot().await.unwrap().remove(0);
+            let point = db.load_task_snapshot(id).await.unwrap().unwrap();
+            assert_eq!(
+                (row.uploaded_bytes, row.seeding_time_secs),
+                (point.uploaded_bytes, point.seeding_time_secs)
+            );
+            (row.uploaded_bytes, row.seeding_time_secs)
+        };
+        assert_eq!(read().await, (129, 46));
+        let first = old.pending_uploads().await.unwrap();
+        if postgres {
+            sqlx::query("ALTER TABLE tasks ADD CONSTRAINT refuse CHECK (uploaded_bytes <= 100)")
+                .execute(db.pool())
+                .await?;
+        } else {
+            sqlx::query("CREATE TRIGGER refuse BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT,'refused'); END").execute(db.pool()).await?;
+        }
+        assert!(
+            db.apply_seeding_tick(&old.session, first.marks(), &[])
+                .await
+                .is_err()
+        );
+        old.mark_uploads_persisted(&first, None).await.unwrap();
+        old.state.lock().await.uploads.deactivate(id).unwrap();
+        assert_eq!(read().await, (129, 46));
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().uploaded_bytes, 100);
+        if postgres {
+            sqlx::query("ALTER TABLE tasks DROP CONSTRAINT refuse")
+                .execute(db.pool())
+                .await?;
+        } else {
+            sqlx::query("DROP TRIGGER refuse")
+                .execute(db.pool())
+                .await?;
+        }
+        let next = Arc::new(old.successor().await?);
+        *db.seed_projection.lock().await = Some(next.clone());
+        assert!(old.pending_uploads().await.unwrap().marks().is_empty());
+        db.apply_seeding_tick(&next.session, first.marks(), &[])
+            .await?;
+        {
+            let mut state = next.state.lock().await;
+            state.uploads.activate(id.into(), 0).unwrap();
+            state.uploads.observe(id, 7).unwrap();
+            state.deferred.insert(id.into(), 49);
+        }
+        assert_eq!(read().await, (136, 49));
+        let retry = next.pending_uploads().await.unwrap();
+        let clocks = next.seed_time_snapshot().await;
+        let totals = db
+            .apply_seeding_tick(&next.session, retry.marks(), &clocks)
+            .await?;
+        next.mark_uploads_persisted(&retry, Some(&totals))
+            .await
+            .unwrap();
+        next.ack_times(&clocks).await;
+        assert_eq!(read().await, (136, 49));
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().uploaded_bytes, 136);
+        assert!(next.pending_uploads().await.unwrap().marks().is_empty());
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manager_retries_sqlite_watermarks_after_lost_reply_and_counter_reset() {
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        let task = "clip".to_owned();
+        db.insert_task(
+            &task,
+            "https://example.com/clip.mp4",
+            "clip.mp4",
+            "/downloads",
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await
+        .unwrap();
+        let manager = SeedingManager::new();
+        {
+            let mut state = manager.state.lock().await;
+            state.uploads.activate(task.clone(), 400).unwrap();
+            assert_eq!(state.uploads.observe(&task, 420), Ok(20));
+        }
+        let first = manager.pending_uploads().await.unwrap();
+        let committed = db
+            .apply_seeding_tick(&manager.session, first.marks(), &[])
+            .await
+            .unwrap();
+        assert_eq!(committed, [(task.clone(), 20)]);
+        // SQLite committed, but the actor never received the answer.
+        assert_eq!(manager.mark_uploads_persisted(&first, None).await, Ok(true));
+        {
+            let mut state = manager.state.lock().await;
+            assert_eq!(state.uploads.observe(&task, 431), Ok(11));
+        }
+        let retry = manager.pending_uploads().await.unwrap();
+        assert_eq!(retry.marks(), &[(task.clone(), 31)]);
+        let totals = db
+            .apply_seeding_tick(&manager.session, retry.marks(), &[])
+            .await
+            .unwrap();
+        assert_eq!(totals, [(task.clone(), 31)]);
+        // The new counter starts at zero while the retry is in flight.
+        {
+            let mut state = manager.state.lock().await;
+            assert_eq!(state.uploads.observe(&task, 4), Ok(4));
+        }
+        assert_eq!(
+            manager.mark_uploads_persisted(&retry, Some(&totals)).await,
+            Ok(false)
+        );
+        let tail = manager.pending_uploads().await.unwrap();
+        assert_eq!(tail.marks(), &[(task.clone(), 35)]);
+        let settled = db
+            .apply_seeding_tick(&manager.session, tail.marks(), &[])
+            .await
+            .unwrap();
+        assert_eq!(settled, [(task.clone(), 35)]);
+        assert_eq!(
+            manager.mark_uploads_persisted(&tail, Some(&settled)).await,
+            Ok(true)
+        );
+
+        // Neither an older watermark nor a duplicate can recharge the DB
+        // or regress the manager's confirmed total.
+        for replay in [&first, &tail] {
+            let totals = db
+                .apply_seeding_tick(&manager.session, replay.marks(), &[])
+                .await
+                .unwrap();
+            assert_eq!(totals, settled);
+            assert_eq!(
+                manager.mark_uploads_persisted(replay, Some(&totals)).await,
+                Ok(false)
+            );
+        }
+        assert!(manager.pending_uploads().await.unwrap().marks().is_empty());
+        assert_eq!(
+            manager.state.lock().await.uploads.uploaded(&task),
+            Ok(Some(35))
+        );
+        let rows = db.load_tasks_by_ids(&[task]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uploaded_bytes, 35);
+        db.close().await;
     }
 
     #[tokio::test]

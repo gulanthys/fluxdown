@@ -26,16 +26,16 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::download_manager::task_target_path;
+use crate::download_manager::protected_reference;
 use crate::intercept::FileScope;
 use crate::logger::{log_error, log_info, log_warn};
 use crate::multi_nic::is_fake_ip;
@@ -84,8 +84,7 @@ const MAX_YTDLP_ARGS: usize = 512;
 /// yt-dlp 单参数字节上限。
 const MAX_YTDLP_ARG_LEN: usize = 8 * 1024;
 /// yt-dlp stdout 回传默认上限（`-J` 播放列表 JSON 可较大；超限截断）。
-/// 截断发生在 `wait_with_output` 完成后，只限制插件返回/JSON 解析大小，不限制
-/// 子进程输出采集期间的内存占用。
+/// 采集只保留有界前缀，超限仍排空管道，避免子进程阻塞。
 /// 4 MiB 对 YouTube 单视频不够：其 `-J` 常超 4 MiB（`automatic_captions` 单字段
 /// 即可 ~4 MiB），截断导致插件 JSON 解析失败（"Unexpected end of JSON input"）。
 /// 本上限本身即可解除已发布插件的该故障；插件另用 `--parse-metadata` 剔除重字段
@@ -440,6 +439,23 @@ async fn resolve_global(global: &ProxyConfig) -> Result<ProxyConfig, PluginError
 
 type GuardedClientKey = (String, bool, bool, Option<Vec<String>>);
 
+/// 卸载先撤销本代调用，再等占用工作区的工具真正退出。排队中的旧调用
+/// 仍指向已撤销的一代，不能在清理后重新创建目录。
+#[derive(Default)]
+struct PluginTools {
+    revoked: CancellationToken,
+    workspace: Arc<RwLock<()>>,
+}
+
+impl PluginTools {
+    fn check_active(&self) -> Result<(), PluginError> {
+        if self.revoked.is_cancelled() {
+            return Err(PluginError::Runtime("插件工具调用已撤销".into()));
+        }
+        Ok(())
+    }
+}
+
 /// 引擎侧 `PluginBridge` 实现。
 pub struct EngineBridge {
     net: std::sync::RwLock<Arc<BridgeNet>>,
@@ -454,6 +470,7 @@ pub struct EngineBridge {
     ffmpeg_sema: Arc<Semaphore>,
     /// 全局并发 yt-dlp 进程限流。
     ytdlp_sema: Arc<Semaphore>,
+    tools: std::sync::Mutex<HashMap<String, Weak<PluginTools>>>,
 }
 
 impl EngineBridge {
@@ -475,6 +492,7 @@ impl EngineBridge {
             data_dir,
             ffmpeg_sema: Arc::new(Semaphore::new(MAX_CONCURRENT_FFMPEG)),
             ytdlp_sema: Arc::new(Semaphore::new(MAX_CONCURRENT_YTDLP)),
+            tools: std::sync::Mutex::default(),
         };
         bridge.guarded_client(&proxy.resolve(), false, false)?;
         Ok(bridge)
@@ -498,6 +516,20 @@ impl EngineBridge {
     #[must_use]
     pub fn proxy_config(&self) -> ProxyConfig {
         self.net().global.clone()
+    }
+
+    fn plugin_tools(&self, plugin_id: &str) -> Arc<PluginTools> {
+        let mut tools = self
+            .tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = tools.get(plugin_id).and_then(Weak::upgrade) {
+            return active;
+        }
+        tools.retain(|_, entry| entry.strong_count() != 0);
+        let active = Arc::new(PluginTools::default());
+        tools.insert(plugin_id.to_owned(), Arc::downgrade(&active));
+        active
     }
 
     fn net(&self) -> Arc<BridgeNet> {
@@ -1252,6 +1284,9 @@ impl PluginBridge for EngineBridge {
                 "flux.fs 文件超过 {MAX_FS_FILE_BYTES} 字节上限"
             )));
         }
+        let tools = self.plugin_tools(plugin_id);
+        let _exclusive = tools.workspace.write().await;
+        tools.check_active()?;
         let ws = plugin_workspace(&self.data_dir, plugin_id);
         tokio::fs::create_dir_all(&ws)
             .await
@@ -1336,6 +1371,9 @@ impl PluginBridge for EngineBridge {
                 "flux.fs 文件名 '{name}' 非法: {r}"
             )));
         }
+        let tools = self.plugin_tools(plugin_id);
+        let _exclusive = tools.workspace.write().await;
+        tools.check_active()?;
         let path = plugin_workspace(&self.data_dir, plugin_id).join(name);
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(()),
@@ -1376,12 +1414,19 @@ impl PluginBridge for EngineBridge {
     }
 
     fn request_retry(&self, _plugin_id: &str, task_id: &str, delay_ms: u64) {
+        let Ok(generation) = super::runtime::RETRY_GENERATION.try_with(|&generation| generation)
+        else {
+            tracing::warn!("plugin retry rejected outside onError");
+            return;
+        };
         // fire-and-forget；限流在 actor 侧（max_auto_retries）。
         if self
             .plugin_retry_tx
             .send(crate::download_manager::PluginRetryEvent::Retry {
                 task_id: task_id.to_string(),
                 delay_ms,
+                generation,
+                interceptor: false,
             })
             .is_err()
         {
@@ -1458,10 +1503,11 @@ impl PluginBridge for EngineBridge {
 
     async fn run_ffmpeg(
         &self,
-        _plugin_id: &str,
+        plugin_id: &str,
         jail_root: FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
+        let tools = self.plugin_tools(plugin_id);
         // 生效 ffmpeg（manual→managed→system；不触网）。`-nostdin` 前置。
         let bin = crate::components::resolve_ffmpeg(&self.db, &self.data_dir)
             .await
@@ -1474,16 +1520,18 @@ impl PluginBridge for EngineBridge {
             spec,
             &["-nostdin"],
             Some(&self.db),
+            tools,
         )
         .await
     }
 
     async fn run_ffprobe(
         &self,
-        _plugin_id: &str,
+        plugin_id: &str,
         jail_root: FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
+        let tools = self.plugin_tools(plugin_id);
         // 生效 ffprobe（手动 ffmpeg 同目录 / 托管 / 系统 PATH；随 ffmpeg 组件一并安装）。
         // ffprobe 不识别 `-nostdin`，故无前置（stdin 仍置 null）。与 ffmpeg 同权限门、
         // 同牢笼、同封网/封越牢校验（`crate::ffmpeg_args::validate`）。
@@ -1505,6 +1553,7 @@ impl PluginBridge for EngineBridge {
             spec,
             &[],
             writes.then_some(&self.db),
+            tools,
         )
         .await
     }
@@ -1519,6 +1568,9 @@ impl PluginBridge for EngineBridge {
     }
 
     async fn remove_plugin_workspace(&self, plugin_id: &str) {
+        let tools = self.plugin_tools(plugin_id);
+        tools.revoked.cancel();
+        let _exclusive = tools.workspace.write().await;
         let dir = plugin_workspace(&self.data_dir, plugin_id);
         if let Err(e) = tokio::fs::remove_dir_all(&dir).await
             && e.kind() != std::io::ErrorKind::NotFound
@@ -1544,6 +1596,7 @@ impl PluginBridge for EngineBridge {
             )));
         }
         validate_ytdlp_args(&spec.args)?;
+        let tools = self.plugin_tools(plugin_id);
 
         // 2) 生效 yt-dlp 二进制（manual→managed→system；不触网）。
         let bin = crate::components::resolve_ytdlp(&self.db, &self.data_dir)
@@ -1556,6 +1609,22 @@ impl PluginBridge for EngineBridge {
         // 自带的 `--ffmpeg-location` 不在参数白名单内而被拒（防指向任意二进制），宿主注入的
         // 可信路径是唯一来源——两组件由此协同，且不放大攻击面。
         let ffmpeg = crate::components::resolve_ffmpeg(&self.db, &self.data_dir).await;
+
+        // 排队尚未占用工作区；卸载不能等一个无关插件释放并发槽。
+        let permit = {
+            let _pause = spec.wall_pause.as_ref().map(|p| p.wait());
+            tokio::select! {
+                biased;
+                () = tools.revoked.cancelled() => {
+                    return Err(PluginError::Runtime("yt-dlp 调用已撤销".into()));
+                }
+                permit = self.ytdlp_sema.clone().acquire_owned() => {
+                    permit.map_err(|_| PluginError::Runtime("yt-dlp semaphore closed".into()))?
+                }
+            }
+        };
+        let workspace = tools.workspace.clone().read_owned().await;
+        tools.check_active()?;
 
         // 3) 牢笼根：bridge 自持的每插件工作区（与 flux.fs 同根，懒创建 +
         //    canonicalize）+ 可选安全 subdir，禁逃逸。插件经 flux.fs 物化的输入
@@ -1575,6 +1644,7 @@ impl PluginBridge for EngineBridge {
                     )));
                 }
                 let cand = jail.join(sub);
+                tools.check_active()?;
                 tokio::fs::create_dir_all(&cand)
                     .await
                     .map_err(|e| PluginError::Runtime(format!("创建 yt-dlp subdir 失败: {e}")))?;
@@ -1598,22 +1668,12 @@ impl PluginBridge for EngineBridge {
             .unwrap_or(YTDLP_DEFAULT_TIMEOUT)
             .min(YTDLP_MAX_TIMEOUT);
 
-        // 5) 并发限流。排队等待不计入脚本墙钟（见 `WallPause`），否则批量解析时
-        //    后排任务会把排队误判为插件超时并计入熔断。
-        let _permit = {
-            let _pause = spec.wall_pause.as_ref().map(|p| p.wait());
-            self.ytdlp_sema
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| PluginError::Runtime("yt-dlp semaphore closed".to_string()))?
-        };
-
-        // 每次调用在启动子进程前快照配置，避免执行期间的配置变更改变返回语义。
+        // 5) 工作目录外的缓存也在牢笼根；整棵树均须受保护。
+        let write_lease = reserve_tool_writes(&self.db, "yt-dlp", &jail).await?;
         let stdout_cap = ytdlp_stdout_cap(&self.db, plugin_id).await;
 
         // 6) 启动。`--ignore-config` 前置注入（挡 ambient 配置里的 --exec 等）；
-        //    stdin=null；kill_on_drop 保超时/取消时清进程。
+        //    stdin=null；监督任务持有许可直到确认退出。
         let mut cmd = Command::new(&bin);
         {
             // 首次调用要等登录 shell 给出 PATH：属宿主开销，同排队一样不计入脚本墙钟。
@@ -1633,17 +1693,7 @@ impl PluginBridge for EngineBridge {
             .net()
             .ytdlp_proxy(spec.egress.as_deref(), &spec.args)
             .await?;
-        log_info!(
-            "[ytdlp-exec] plugin={} 执行: {} --ignore-config --cache-dir <jail> {}{}",
-            plugin_id,
-            bin.display(),
-            spec.args.join(" "),
-            match ytdlp_proxy_url.as_deref() {
-                Some("") => " --proxy \"\"",
-                Some(_) => " --proxy <redacted>",
-                None => "",
-            },
-        );
+        log_info!("[ytdlp-exec] plugin={plugin_id} 执行 yt-dlp");
         cmd.args(&spec.args);
         // 宿主注入代理（#401）：放在 spec.args 之后——yt-dlp 同名开关后者生效，
         // 用户在 App 里配置的代理对子进程权威；未配置代理（全局 None / Auto 直连路径）
@@ -1656,69 +1706,61 @@ impl PluginBridge for EngineBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd
-            .spawn()
-            .map_err(|e| PluginError::Runtime(format!("启动 yt-dlp 失败: {e}")))?;
-        // 观测：yt-dlp 自身的网络失败只在 stderr；未完成（墙钟超时丢弃）同样记入。
-        let op = spec
-            .egress
-            .as_ref()
-            .map(|egress| NetObserver::begin(egress, via_fallback));
-        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                if let Some(op) = op {
-                    op.finish(false);
-                }
-                return Err(PluginError::Runtime(format!("yt-dlp 执行失败: {e}")));
-            }
-            Err(_) => {
-                // 超时：future 被 drop → kill_on_drop 杀子进程。
-                if let Some(op) = op {
-                    op.finish(true);
-                }
-                return Ok(YtdlpOutcome {
-                    code: -1,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    timed_out: true,
-                    truncated_stdout: false,
-                    truncated_stderr: false,
-                });
-            }
+        let job = ToolJob {
+            tool: "yt-dlp",
+            timeout,
+            caps: (stdout_cap, YTDLP_STDERR_CAP),
+            tools,
+            _permit: permit,
+            _write_lease: Some(write_lease),
+            workspace: ToolWorkspace::Plugin { _guard: workspace },
         };
-        let (stdout, truncated_stdout) = truncate_utf8(&output.stdout, stdout_cap);
-        let (stderr, truncated_stderr) = truncate_utf8(&output.stderr, YTDLP_STDERR_CAP);
+        let Some(output) = job.run(cmd).await? else {
+            return Ok(YtdlpOutcome {
+                code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: true,
+                truncated_stdout: false,
+                truncated_stderr: false,
+            });
+        };
+        let stdout = output.stdout;
+        let stderr = output.stderr;
         let code = output.status.code().unwrap_or(-1);
-        let trunc_mark = if truncated_stdout { " [TRUNCATED]" } else { "" };
+        let trunc_mark = if stdout.truncated { " [TRUNCATED]" } else { "" };
         if code == 0 {
             log_info!(
                 "[ytdlp-exec] 结果: code=0, stdout={} 字节{}",
-                stdout.len(),
+                stdout.text.len(),
                 trunc_mark
             );
         } else {
-            let stderr_tail: String = {
-                let n = stderr.chars().count();
-                stderr.chars().skip(n.saturating_sub(600)).collect()
-            };
             log_error!(
-                "[ytdlp-exec] 结果: code={code}, cwd={}, stdout={} 字节{}, stderr={stderr_tail}",
-                work.display(),
-                stdout.len(),
-                trunc_mark
+                "[ytdlp-exec] 结果: code={code}, stdout={} 字节{}, stderr={} 字节",
+                stdout.text.len(),
+                trunc_mark,
+                stderr.text.len()
             );
         }
-        if let Some(op) = op {
-            op.finish(code != 0 && super::call_egress::ytdlp_transport_failure(&stderr));
+        // 只把已确认的传输故障交给 Auto。墙钟丢弃、拒停、信号退出和
+        // 不完整的错误输出都不能证明网络失败，不能据此重放工具。
+        if let Some(egress) = &spec.egress
+            && output.status.code().is_some()
+            && code != 0
+            && !stderr.truncated
+            && !stderr.lossy
+            && super::call_egress::ytdlp_transport_failure(&stderr.text)
+        {
+            NetObserver::begin(egress, via_fallback).finish(true);
         }
         Ok(YtdlpOutcome {
-            code: output.status.code().unwrap_or(-1),
-            stdout,
-            stderr,
+            code,
+            stdout: stdout.text,
+            stderr: stderr.text,
             timed_out: false,
-            truncated_stdout,
-            truncated_stderr,
+            truncated_stdout: stdout.truncated,
+            truncated_stderr: stderr.truncated,
         })
     }
 }
@@ -1762,9 +1804,9 @@ async fn reserve_tool_writes(
             }
         }
         for (_, dir, name) in links {
-            if let Some(path) = task_target_path(&dir, &name)
-                && area.contains(&path).await.map_err(|err| error(&err))?
-            {
+            let path = protected_reference(&dir, &name)
+                .ok_or_else(|| PluginError::Runtime("unbound protected file".to_owned()))?;
+            if area.contains(&path).await.map_err(|err| error(&err))? {
                 return Err(PluginError::Runtime(format!(
                     "{tool} cannot write in a directory containing a file used by another download"
                 )));
@@ -1787,7 +1829,9 @@ async fn run_jailed_tool(
     spec: FfmpegSpec,
     prefix: &[&str],
     publication_db: Option<&Db>,
+    tools: Arc<PluginTools>,
 ) -> Result<FfmpegOutcome, PluginError> {
+    tools.check_active()?;
     // 1) 参数校验（封网 + 封越牢路径；近乎全量 CLI）。
     if spec.args.is_empty() {
         return Err(PluginError::InvalidOutput(format!("{tool} args 不可为空")));
@@ -1816,6 +1860,7 @@ async fn run_jailed_tool(
                 )));
             }
             let cand = jail.join(sub);
+            tools.check_active()?;
             tokio::fs::create_dir_all(&cand)
                 .await
                 .map_err(|e| PluginError::Runtime(format!("创建 {tool} subdir 失败: {e}")))?;
@@ -1840,11 +1885,15 @@ async fn run_jailed_tool(
         .min(FFMPEG_MAX_TIMEOUT);
 
     // 4) 并发限流。
-    let permit = sema
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| PluginError::Runtime(format!("{tool} semaphore closed")))?;
+    let permit = tokio::select! {
+        biased;
+        () = tools.revoked.cancelled() => {
+            return Err(PluginError::Runtime(format!("{tool} 调用已撤销")));
+        }
+        permit = sema.clone().acquire_owned() => {
+            permit.map_err(|_| PluginError::Runtime(format!("{tool} semaphore closed")))?
+        }
+    };
 
     let write_lease = if let Some(db) = publication_db
         && matches!(&file_scope, FileScope::Directory(_))
@@ -1867,97 +1916,231 @@ async fn run_jailed_tool(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let cancel = CancellationToken::new();
-    let _cancel_on_drop = cancel.clone().drop_guard();
-    tokio::spawn(async move {
-        let _permit = permit;
-        let _write_lease = write_lease;
-        // The child and its lazy inputs may outlive the JS future that started it.
-        let scope = file_scope;
-        if cancel.is_cancelled() {
-            return Err(PluginError::Runtime(format!("{tool} cancelled")));
-        }
-        if let FileScope::Remux(workspace) = &scope {
-            tokio::select! {
-                () = cancel.cancelled() => return Err(PluginError::Runtime(format!("{tool} cancelled"))),
-                prepared = workspace.prepare() => prepared.map_err(|error| {
-                    PluginError::Runtime(format!("{tool} could not stage remux inputs: {error}"))
-                })?,
+    let job = ToolJob {
+        tool,
+        timeout,
+        caps: (FFMPEG_STDOUT_CAP, FFMPEG_STDERR_CAP),
+        tools,
+        _permit: permit,
+        _write_lease: write_lease,
+        workspace: ToolWorkspace::Jailed(file_scope),
+    };
+    let Some(output) = job.run(cmd).await? else {
+        return Ok(FfmpegOutcome {
+            code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            truncated_stdout: false,
+            truncated_stderr: false,
+        });
+    };
+    Ok(FfmpegOutcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: output.stdout.text,
+        stderr: output.stderr.text,
+        timed_out: false,
+        truncated_stdout: output.stdout.truncated,
+        truncated_stderr: output.stderr.truncated,
+    })
+}
+
+enum ToolWorkspace {
+    Jailed(FileScope),
+    Plugin { _guard: OwnedRwLockReadGuard<()> },
+}
+
+struct ToolJob {
+    tool: &'static str,
+    timeout: Duration,
+    caps: (usize, usize),
+    tools: Arc<PluginTools>,
+    _permit: OwnedSemaphorePermit,
+    _write_lease: Option<ToolWriteLease>,
+    workspace: ToolWorkspace,
+}
+
+struct ToolOutput {
+    status: std::process::ExitStatus,
+    stdout: ToolText,
+    stderr: ToolText,
+}
+
+#[derive(Debug)]
+struct ToolText {
+    text: String,
+    truncated: bool,
+    lossy: bool,
+}
+
+impl ToolJob {
+    async fn run(self, mut command: Command) -> Result<Option<ToolOutput>, PluginError> {
+        let tool = self.tool;
+        let cancel = self.tools.revoked.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        // 只提前通知等待者停止原因。不可将占用交给等待者，也不另起排水或回收作业。
+        let (stopping, stopped) = oneshot::channel();
+        let mut supervisor = tokio::spawn(async move {
+            let job = self;
+            if let ToolWorkspace::Jailed(FileScope::Remux(workspace)) = &job.workspace {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(PluginError::Runtime(format!("{tool} cancelled"))),
+                    prepared = workspace.prepare() => prepared.map_err(|error| {
+                        PluginError::Runtime(format!("{tool} could not stage remux inputs: {error}"))
+                    })?,
+                }
             }
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| PluginError::Runtime(format!("启动 {tool} 失败: {e}")))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let output = tokio::select! {
-            result = tokio::time::timeout(timeout, async {
-                tokio::try_join!(child.wait(), read_tool_output(stdout), read_tool_output(stderr))
-            }) => result,
-            () = cancel.cancelled() => {
-                child.kill().await.map_err(|e| {
-                    PluginError::Runtime(format!("{tool} 停止失败: {e}"))
-                })?;
+            if cancel.is_cancelled() {
                 return Err(PluginError::Runtime(format!("{tool} cancelled")));
             }
-        };
-        let (status, stdout, stderr) = match output {
-            Ok(Ok(output)) => output,
-            Ok(Err(error)) => {
-                if let Err(kill_error) = child.kill().await {
-                    tracing::debug!(%kill_error, tool, "Failed to stop jailed tool after process I/O error");
-                }
-                return Err(PluginError::Runtime(format!("{tool} 执行失败: {error}")));
-            }
-            Err(_) => {
-                child
-                    .kill()
-                    .await
-                    .map_err(|e| PluginError::Runtime(format!("{tool} 停止失败: {e}")))?;
-                return Ok(FfmpegOutcome {
-                    code: -1,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    timed_out: true,
-                    truncated_stdout: false,
-                    truncated_stderr: false,
-                });
+            let mut child = command
+                .spawn()
+                .map_err(|error| PluginError::Runtime(format!("启动 {tool} 失败: {error}")))?;
+            supervise_tool(&mut child, &job, cancel, stopping).await
+        });
+        let joined = tokio::select! {
+            result = &mut supervisor => result,
+            early = stopped => match early {
+                Ok(reason) => return reason.map(|()| None),
+                Err(_) => supervisor.await,
             }
         };
-        let (stdout, truncated_stdout) = truncate_utf8(&stdout, FFMPEG_STDOUT_CAP);
-        let (stderr, truncated_stderr) = truncate_utf8(&stderr, FFMPEG_STDERR_CAP);
-        Ok(FfmpegOutcome {
-            code: status.code().unwrap_or(-1),
-            stdout,
-            stderr,
-            timed_out: false,
-            truncated_stdout,
-            truncated_stderr,
-        })
-    })
-    .await
-    .map_err(|error| PluginError::Runtime(format!("{tool} supervisor failed: {error}")))?
+        joined.map_err(|error| {
+            PluginError::Runtime(format!(
+                "{tool} supervisor failed; outcome unknown: {error}"
+            ))
+        })?
+    }
 }
 
-async fn read_tool_output(mut pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+async fn supervise_tool(
+    child: &mut tokio::process::Child,
+    job: &ToolJob,
+    cancel: CancellationToken,
+    stopping: oneshot::Sender<Result<(), PluginError>>,
+) -> Result<Option<ToolOutput>, PluginError> {
+    // Keep each reader outside the cancellable capture. A failed read is not EOF;
+    // a writer may still be using the workspace after the leader has exited.
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let tool = job.tool;
+    let reason = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(PluginError::Runtime(format!("{tool} cancelled; outcome unknown"))),
+        () = tokio::time::sleep(job.timeout) => Ok(()),
+        result = async {
+            tokio::try_join!(
+                child.wait(),
+                read_tool_output(&mut stdout, job.caps.0),
+                read_tool_output(&mut stderr, job.caps.1),
+            )
+        } => match result {
+            Ok((status, stdout, stderr)) => return Ok(Some(ToolOutput { status, stdout, stderr })),
+            Err(error) => Err(PluginError::Runtime(format!("{tool} outcome unknown: {error}"))),
+        }
+    };
+
+    // Wait for the direct child and all observable writers. A descendant that
+    // detached both streams is not observable through these handles.
+    let signal = if child.id().is_some() {
+        child.start_kill()
+    } else {
+        Ok(())
+    };
+    let (result, (), ()) = tokio::join!(
+        reap_tool(child, tool, signal, reason, stopping),
+        drain_tool_pipe(tool, "stdout", stdout),
+        drain_tool_pipe(tool, "stderr", stderr)
+    );
+    result.map(|()| None)
+}
+
+// Losing an exit acknowledgement is not permission to release the job. Retry
+// only the wait (never the command), without spinning on a persistent OS error.
+async fn reap_tool(
+    child: &mut tokio::process::Child,
+    tool: &str,
+    signal: std::io::Result<()>,
+    mut reason: Result<(), PluginError>,
+    stopping: oneshot::Sender<Result<(), PluginError>>,
+) -> Result<(), PluginError> {
+    if let Err(error) = signal {
+        tracing::warn!(tool, %error, "Failed to signal plugin tool; waiting for exit");
+        if reason.is_ok() {
+            reason = Err(PluginError::Runtime(format!(
+                "{tool} stop refused; outcome unknown: {error}"
+            )));
+        }
+    }
+    if let Err(undelivered) = stopping.send(reason.clone()) {
+        tracing::debug!(
+            tool,
+            ?undelivered,
+            "Plugin tool waiter left before stop acknowledgement"
+        );
+    }
+    if let Err(error) = child.wait().await {
+        tracing::error!(%error, "Plugin tool exit unknown; keeping workspace reserved");
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match child.wait().await {
+                Ok(_) => break,
+                Err(error) => tracing::debug!(%error, "Plugin tool exit still unknown"),
+            }
+        }
+    }
+    reason
+}
+
+async fn drain_tool_pipe(tool: &str, stream: &str, pipe: Option<impl AsyncRead + Unpin>) {
+    let Some(mut pipe) = pipe else { return };
+    let mut warned = false;
+    while let Err(error) = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await {
+        if !warned {
+            tracing::error!(
+                tool, stream, %error, "Tool pipe EOF unknown; keeping workspace reserved"
+            );
+            warned = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn read_tool_output(
+    pipe: &mut Option<impl AsyncRead + Unpin>,
+    cap: usize,
+) -> std::io::Result<ToolText> {
+    let reader = pipe.as_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing tool output pipe")
+    })?;
     let mut bytes = Vec::new();
-    if let Some(pipe) = &mut pipe {
-        pipe.read_to_end(&mut bytes).await?;
+    // A UTF-8 character starting before the boundary may need three more
+    // bytes. Do not replace its partial prefix with a spurious U+FFFD.
+    let mut prefix = (&mut *reader).take(cap.saturating_add(3) as u64);
+    prefix.read_to_end(&mut bytes).await?;
+    if prefix.limit() == 0 {
+        tokio::io::copy(reader, &mut tokio::io::sink()).await?;
     }
-    Ok(bytes)
+    *pipe = None; // Only EOF retires this reader, never an I/O error or cancellation.
+    Ok(truncate_utf8(bytes, cap))
 }
 
-/// UTF-8 有损转换 + 按字符边界截断到 `cap` 字节。返回 `(文本, 是否截断)`。
-fn truncate_utf8(bytes: &[u8], cap: usize) -> (String, bool) {
-    let s = String::from_utf8_lossy(bytes);
-    if s.len() <= cap {
-        return (s.into_owned(), false);
+/// 插件仍收到有损 UTF-8；丢失原字节的诊断不能作为换路重跑的证据。
+fn truncate_utf8(bytes: Vec<u8>, cap: usize) -> ToolText {
+    let (mut text, lossy) = match String::from_utf8(bytes) {
+        Ok(text) => (text, false),
+        Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
+    };
+    let truncated = text.len() > cap;
+    if truncated {
+        text.truncate(text.floor_char_boundary(cap));
     }
-    let mut end = cap;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
+    ToolText {
+        text,
+        truncated,
+        lossy,
     }
-    (s[..end].to_string(), true)
 }
 
 /// 解析生效的 yt-dlp stdout 回传上限（字节）。
@@ -2407,6 +2590,348 @@ mod tests {
     };
     use std::net::{IpAddr, SocketAddr};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refused_tool_stop_waits_for_actual_exit() -> std::io::Result<()> {
+        let mut command = tokio::process::Command::new("/bin/cat");
+        crate::proc::no_console_window(&mut command);
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let input = child.stdin.take().unwrap();
+        {
+            let (stopping, mut stopped) = tokio::sync::oneshot::channel();
+            let wait = super::reap_tool(
+                &mut child,
+                "ffmpeg",
+                Err(std::io::ErrorKind::PermissionDenied.into()),
+                Ok(()),
+                stopping,
+            );
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            let reason = stopped.try_recv().unwrap().unwrap_err();
+            assert!(reason.to_string().contains("outcome unknown"));
+            drop(input);
+            assert_eq!(wait.await.unwrap_err().to_string(), reason.to_string());
+        }
+        assert!(child.try_wait()?.unwrap().success());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_cancellation_and_missing_output_stop_and_reap_a_live_child()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir()?;
+        let sema = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        for missing_output in [false, true] {
+            let job = super::ToolJob {
+                tool: "ffmpeg",
+                timeout: Duration::from_secs(10),
+                caps: (4, 4),
+                tools: Default::default(),
+                _permit: sema.clone().acquire_owned().await?,
+                _write_lease: None,
+                workspace: super::ToolWorkspace::Jailed(root.path().to_owned().into()),
+            };
+            let mut command = tokio::process::Command::new("/bin/cat");
+            crate::proc::no_console_window(&mut command);
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(if missing_output {
+                    Stdio::null()
+                } else {
+                    Stdio::piped()
+                })
+                .kill_on_drop(true)
+                .spawn()?;
+            // Holding stdin open rules out a natural exit from Child::wait closing it.
+            let _input = child.stdin.take().unwrap();
+            let cancel = job.tools.revoked.child_token();
+            let (stopping, stopped) = tokio::sync::oneshot::channel();
+            {
+                let supervise = super::supervise_tool(&mut child, &job, cancel, stopping);
+                tokio::pin!(supervise);
+                if !missing_output {
+                    assert!(futures_util::poll!(&mut supervise).is_pending());
+                    job.tools.revoked.cancel();
+                }
+                let result = tokio::time::timeout(Duration::from_secs(3), supervise).await?;
+                let Err(reason) = result else {
+                    panic!("unconfirmed tool result reported as completion");
+                };
+                let reason = reason.to_string();
+                assert!(reason.contains("outcome unknown"));
+                assert!(reason.contains(if missing_output {
+                    "missing tool output pipe"
+                } else {
+                    "cancelled"
+                }));
+                assert_eq!(stopped.await?.unwrap_err().to_string(), reason);
+            }
+            assert!(child.id().is_none(), "supervisor returned before reaping");
+            assert!(!child.try_wait()?.unwrap().success());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_pipe_read_error_does_not_retire_a_live_writer() -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (reader, mut writer) = tokio::io::duplex(3);
+        let fault =
+            tokio_util::io::StreamReader::new(futures_util::stream::iter([
+                Err::<bytes::Bytes, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            ]));
+        let mut pipe = Some(fault.chain(reader));
+        let error = super::read_tool_output(&mut pipe, 4).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        let drain = super::drain_tool_pipe("ffmpeg", "stdout", pipe);
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        let write = async {
+            writer.write_all(b"still writing").await?;
+            writer.shutdown().await
+        };
+        let ((), sent) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(drain, write)
+        })
+        .await?;
+        sent
+    }
+
+    #[tokio::test]
+    async fn tool_output_drains_past_cap_without_splitting_utf8() -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (pipe, mut writer) = tokio::io::duplex(3);
+        let write = async {
+            writer.write_all("a\u{10000}tail".as_bytes()).await?;
+            writer.write_all(&[b'x'; 8192]).await?;
+            writer.shutdown().await
+        };
+        let mut pipe = Some(pipe);
+        let (output, ()) = tokio::try_join!(super::read_tool_output(&mut pipe, 4), write)?;
+        assert_eq!(output.text, "a");
+        assert!(output.truncated && !output.lossy);
+        let exact = super::read_tool_output(&mut Some(&b"abcd"[..]), 4).await?;
+        assert_eq!(exact.text, "abcd");
+        assert!(!exact.truncated && !exact.lossy);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_tool_waiter_before_dispatch_does_not_start_the_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let root = tempfile::tempdir()?;
+        let sema = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let job = super::ToolJob {
+            tool: "ffmpeg",
+            timeout: Duration::from_secs(10),
+            caps: (4, 4),
+            tools: Default::default(),
+            _permit: sema.clone().acquire_owned().await?,
+            _write_lease: None,
+            workspace: super::ToolWorkspace::Jailed(root.path().to_owned().into()),
+        };
+        let mut command = tokio::process::Command::new("/bin/sh");
+        crate::proc::no_console_window(&mut command);
+        command
+            .current_dir(root.path())
+            .args(["-c", "printf started > effect"])
+            .kill_on_drop(true);
+        // On the current-thread runtime the supervisor cannot run until we yield.
+        let mut call = Box::pin(job.run(command));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        drop(call);
+        let _returned = tokio::time::timeout(Duration::from_secs(3), sema.acquire()).await??;
+        assert!(!root.path().join("effect").try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ffmpeg_drains_both_pipes_and_preserves_exit_status_after_truncation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("ffmpeg");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n/bin/cat data >&2\n/bin/cat data\nexit 12\n",
+        )?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::write(
+            root.path().join("data"),
+            vec![b'X'; super::FFMPEG_STDOUT_CAP + 1],
+        )?;
+        let sema = Arc::new(tokio::sync::Semaphore::new(1));
+        let result = super::run_jailed_tool(
+            &sema,
+            "ffmpeg",
+            &bin,
+            root.path().to_owned().into(),
+            super::FfmpegSpec {
+                args: vec!["data".into()],
+                timeout_ms: Some(3000),
+                ..Default::default()
+            },
+            &["-nostdin"],
+            None,
+            Default::default(),
+        )
+        .await?;
+        assert_eq!(result.code, 12);
+        assert!(!result.timed_out);
+        assert!(result.truncated_stdout && result.truncated_stderr);
+        assert_eq!(result.stdout.len(), super::FFMPEG_STDOUT_CAP);
+        assert_eq!(result.stderr.len(), super::FFMPEG_STDERR_CAP);
+        assert_eq!(sema.available_permits(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_tool_keeps_workspace_and_permit_until_inherited_pipe_closes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{PluginBridge, ToolJob, ToolWorkspace};
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir()?;
+        let mut bridge = test_bridge().await?;
+        bridge.data_dir = root.path().to_owned();
+        let plugin = "test@pipe";
+        bridge.fs_write(plugin, "input", "keep".into()).await?;
+        let dir = plugin_workspace(root.path(), plugin);
+        let tools = bridge.plugin_tools(plugin);
+        let cancel = tools.revoked.child_token();
+        let guard = tools.workspace.clone().read_owned().await;
+        let job = ToolJob {
+            tool: "yt-dlp",
+            timeout: Duration::from_secs(10),
+            caps: (4, 4),
+            tools,
+            _permit: bridge.ytdlp_sema.clone().acquire_owned().await?,
+            _write_lease: Some(super::reserve_tool_writes(&bridge.db, "yt-dlp", &dir).await?),
+            workspace: ToolWorkspace::Plugin { _guard: guard },
+        };
+
+        // Keep both processes directly waitable. The leader has already exited,
+        // but the same pipe as an inherited stdout is still held by a writer.
+        let mut command = tokio::process::Command::new("/bin/cat");
+        crate::proc::no_console_window(&mut command);
+        let mut writer = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let input = writer.stdin.take().unwrap();
+        let mut leader = command.stdin(Stdio::null()).spawn()?;
+        assert!(leader.wait().await?.success());
+        leader.stdout = writer.stdout.take();
+        leader.stderr = writer.stderr.take();
+        let (stopping, mut stopped) = tokio::sync::oneshot::channel();
+        let supervise =
+            async move { super::supervise_tool(&mut leader, &job, cancel, stopping).await };
+        tokio::pin!(supervise);
+        assert!(futures_util::poll!(&mut supervise).is_pending());
+
+        let cleanup = bridge.remove_plugin_workspace(plugin);
+        tokio::pin!(cleanup);
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+        assert!(futures_util::poll!(&mut supervise).is_pending());
+        assert!(stopped.try_recv()?.is_err());
+        assert!(bridge.db.completion_hook_outputs.contains(&dir).await);
+        assert_eq!(
+            bridge.ytdlp_sema.available_permits(),
+            super::MAX_CONCURRENT_YTDLP - 1
+        );
+        assert_eq!(std::fs::read(dir.join("input"))?, b"keep");
+
+        drop(input);
+        let (result, (), status) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(supervise, cleanup, writer.wait())
+        })
+        .await?;
+        assert!(result.is_err());
+        assert!(status?.success());
+        assert_eq!(
+            bridge.ytdlp_sema.available_permits(),
+            super::MAX_CONCURRENT_YTDLP
+        );
+        assert!(!bridge.db.completion_hook_outputs.contains(&dir).await);
+        assert!(!dir.try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_timeout_is_not_transport_evidence_but_confirmed_failure_is()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{CallEgress, PluginBridge, PluginError, YtdlpSpec};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir()?;
+        let mut bridge = test_bridge().await?;
+        bridge.data_dir = root.path().to_owned();
+        let bin = root.path().join("yt-dlp");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncase \"$*\" in *slow*) exec /bin/sleep 10;; \
+             *lossy*) printf '\\377\\n' >&2;; esac\n\
+             printf 'ERROR: Connection reset by peer\\n' >&2\nexit 1\n",
+        )?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        bridge
+            .db
+            .set_config("component.ytdlp.path", &bin.to_string_lossy())
+            .await?;
+        let egress = Arc::new(CallEgress::new(Default::default(), false, None));
+        let mut spec = YtdlpSpec {
+            args: vec!["https://example.com/slow".into()],
+            timeout_ms: Some(1),
+            egress: Some(egress.clone()),
+            ..Default::default()
+        };
+        let plugin = "test@timeout";
+        let timed_out = bridge.run_ytdlp(plugin, spec.clone()).await?;
+        assert!(timed_out.timed_out);
+        assert!(
+            !egress
+                .observer()
+                .transport_suspect(&PluginError::Timeout, true)
+        );
+        let error = PluginError::Runtime("resolver failed".into());
+        assert!(!egress.observer().transport_suspect(&error, true));
+        spec.timeout_ms = None;
+        spec.args[0] = "https://example.com/lossy".into();
+        let lossy = bridge.run_ytdlp(plugin, spec.clone()).await?;
+        assert_eq!(lossy.code, 1);
+        assert!(lossy.stderr.contains('\u{fffd}') && !lossy.truncated_stderr);
+        assert!(!egress.observer().transport_suspect(&error, true));
+        spec.args[0] = "https://example.com/failed".into();
+        let failed = bridge.run_ytdlp(plugin, spec).await?;
+        assert_eq!(failed.code, 1);
+        assert!(egress.observer().transport_suspect(&error, true));
+        bridge.remove_plugin_workspace(plugin).await;
+        Ok(())
+    }
+
     fn sa(ip: &str) -> SocketAddr {
         SocketAddr::new(ip.parse::<IpAddr>().unwrap(), 0)
     }
@@ -2762,7 +3287,10 @@ mod tests {
         assert_eq!(tokio::fs::read(&path).await?, b"data");
         assert_eq!(tokio::fs::read(&video).await?, b"video");
         drop(workspace);
-        assert!(!tokio::fs::try_exists(work_path).await?);
+        assert_eq!(
+            tokio::fs::read(work_path.join("original.bin")).await?,
+            b"scratch"
+        );
         tokio::fs::remove_dir_all(root).await?;
         Ok(())
     }
@@ -3110,13 +3638,13 @@ mod tests {
 
     #[test]
     fn truncate_utf8_respects_char_boundary() {
-        let (s, t) = truncate_utf8("hello".as_bytes(), 100);
-        assert_eq!(s, "hello");
-        assert!(!t);
+        let plain = truncate_utf8(b"hello".to_vec(), 100);
+        assert_eq!(plain.text, "hello");
+        assert!(!plain.truncated);
         // 3 字节字符边界：cap=4 落在第二个 '啊'(3 字节) 中间 → 回退到 3。
-        let (s, t) = truncate_utf8("啊啊".as_bytes(), 4);
-        assert_eq!(s, "啊");
-        assert!(t);
+        let split = truncate_utf8("啊啊".as_bytes().to_vec(), 4);
+        assert_eq!(split.text, "啊");
+        assert!(split.truncated);
     }
 
     #[test]

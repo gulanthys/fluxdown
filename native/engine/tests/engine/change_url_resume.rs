@@ -333,18 +333,14 @@ async fn serve(
         }
         return;
     }
-    // The playlist parser must see EOF on the first request before falling back.
-    let reading_playlist = mode == Mode::HlsFallback && zero_attempt == Some(0);
+    if mode == Mode::HlsFallback && !replacing && zero_attempt.is_some() {
+        assert_eq!(zero_attempt, Some(0), "HLS fallback replayed the root");
+    }
     for (index, piece) in chunk.chunks(16 * 1024).enumerate() {
         if stream.write_all(piece).await.is_err() {
             return;
         }
-        if hold_original
-            && !replacing
-            && !reading_playlist
-            && index == 23
-            && chunk.len() > 384 * 1024
-        {
+        if hold_original && !replacing && index == 23 && chunk.len() > 384 * 1024 {
             // Hold the body before EOF until pause closes this request; polling
             // durable progress must never race a completed fixture download.
             if let Err(error) = stream.read(&mut [0u8; 1]).await {

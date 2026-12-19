@@ -665,7 +665,7 @@ impl TaskLive {
 fn peer_row(slot: &PeerSlot, in_flight: &HashMap<u64, i64>) -> PeerRow {
     let (addr, low_id) = match slot.source {
         Source::HighId(peer) => (peer.to_string(), 0),
-        Source::LowId(id) => (String::new(), id),
+        Source::LowId(source) => (String::new(), source.id()),
     };
     let mut row = PeerRow {
         addr,
@@ -853,7 +853,11 @@ mod tests {
         live.begin(0, true);
         registration.live().publish_peers(vec![
             slot(high(1), PeerCoarse::Cooldown(42), Some(Arc::clone(&live))),
-            slot(Source::LowId(77), PeerCoarse::Banned, None),
+            slot(
+                Source::LowId(crate::ed2k::client::LowId::fixture(77)),
+                PeerCoarse::Banned,
+                None,
+            ),
         ]);
 
         let view = task_view("status-idle", "").expect("registered");

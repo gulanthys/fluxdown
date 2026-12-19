@@ -27,17 +27,29 @@ const FIRST_PARTY_TARGETS: [&str; 7] = [
     "fluxdown_mobile",
 ];
 
-/// 初始化桌面模式日志；初始化失败时向现有订阅者与 stderr 报告，不替换已有订阅者。
-pub fn init_desktop() {
-    let agent_data_dir = match crate::runtime::resolve_agent_data_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            tracing::error!(error = %error, "could not resolve agent log directory");
-            eprintln!("could not resolve agent log directory: {error}");
-            return;
+/// 只允许取得状态锁的常驻实例初始化桌面日志；沿用本次启动解析的目录。
+pub(crate) fn init_desktop(
+    store: &std::sync::Arc<crate::state::StateStore>,
+    engine_data_dir: &Path,
+) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let dir = crate::log_export::agent_log_dir(store.data_dir());
+        let log = store.desktop_log_guard().and_then(|verify| {
+            fluxdown_logfile::init_guarded(
+                &dir,
+                "agent",
+                build_header(store.data_dir(), engine_data_dir),
+                verify,
+            )
+        });
+        match log {
+            Ok(log) => install_subscriber(log, engine_data_dir, None),
+            Err(error) => eprintln!("agent file diagnostics unavailable: {error}"),
         }
-    };
-    init_at(&agent_data_dir, &crate::runtime::resolve_engine_data_dir());
+    }
+    #[cfg(target_os = "android")]
+    init_at(store.data_dir(), engine_data_dir);
 }
 
 /// Returns true if the engine sink is initialized and accepted the formatted event.
@@ -152,38 +164,15 @@ fn configured_level(data_dir: &Path) -> Option<Level> {
 fn init_at(agent_data_dir: &Path, engine_data_dir: &Path) {
     let dir = crate::log_export::agent_log_dir(agent_data_dir);
     let header = build_header(agent_data_dir, engine_data_dir);
-    let log = match fluxdown_logfile::init_global(&dir, "agent", header.clone()) {
+    let log = match fluxdown_logfile::init_global(&dir, "agent", header) {
         Ok(log) => log,
         Err(error) => {
-            // 数据目录本身读写不了（Windows 上目录 ACL 属于旧账户 SID 等）：改写确定性的回退目录，
-            // 启动失败仍有迹可查（桌面同样回退，见 `local_service::local_fallback_dir`）。
-            let fallback = fluxdown_protocol::local_service::local_fallback_dir(agent_data_dir)
-                .map(|fallback| fallback.join("logs"));
-            let fallback_result = fallback
-                .as_deref()
-                .map(|fallback| fluxdown_logfile::init_global(fallback, "agent", header));
-            let Some(Ok(log)) = fallback_result else {
-                let fallback_error = match fallback_result {
-                    Some(Err(fallback_error)) => {
-                        format!("; fallback also failed: {fallback_error}")
-                    }
-                    _ => String::new(),
-                };
-                tracing::error!(path = %dir.display(), error = %error, fallback = %fallback_error, "could not initialize agent log file");
-                eprintln!(
-                    "could not initialize agent log file at {}: {error}{fallback_error}",
-                    dir.display()
-                );
-                return;
-            };
-            log.log_unthrottled(
-                Level::Warn,
-                &format!(
-                    "agent log directory {} is not writable ({error}); logging to the fallback directory instead",
-                    dir.display()
-                ),
+            // The fallback directory is outside this writer's registered scope.
+            eprintln!(
+                "could not initialize agent log at {}: {error}",
+                dir.display()
             );
-            log
+            return;
         }
     };
     install_subscriber(log, engine_data_dir, None);
@@ -222,7 +211,7 @@ fn install_subscriber(
 
 /// 进程结束前调用：失败时把完整错误链写入日志，并输出被限流吞掉的重复条目摘要。
 /// 日志未初始化时不做任何事。
-pub fn finish(result: &AgentResult) {
+pub(crate) fn finish(result: &AgentResult) {
     let Some(log) = fluxdown_logfile::global() else {
         return;
     };

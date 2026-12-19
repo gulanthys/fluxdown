@@ -76,7 +76,32 @@ const REFILL_INTERVAL_MS: u64 = 50;
 /// 4–5 ticks of jitter without losing any tokens.
 const CAP_DURATION_MS: u64 = 250;
 
+// A retired queue may still serve transfers. Keep the control plane from
+// extending the lifetime of either the bucket or its refill worker.
+pub(crate) struct Binding(Weak<Inner>);
+
+impl Binding {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    pub(crate) fn refresh(&self, limit: u64) -> bool {
+        let Some(inner) = self.0.upgrade() else {
+            return false;
+        };
+        SpeedLimiter {
+            inner,
+            task_override: None,
+        }
+        .set_limit(limit);
+        true
+    }
+}
+
 impl SpeedLimiter {
+    pub(crate) fn binding(&self) -> Binding {
+        Binding(Arc::downgrade(&self.inner))
+    }
     /// Create a new limiter with the given initial limit (bytes/sec).
     /// Pass `0` for unlimited.
     pub fn new(limit_bps: u64) -> Self {

@@ -223,6 +223,7 @@ class TaskActions(
         "taskFilesInUse" -> s(R.string.errReasonTaskFilesInUse)
         "taskFilesNotDeleted" -> s(R.string.errReasonTaskFilesNotDeleted)
         "taskFileClearPending" -> s(R.string.errReasonTaskFileClearPending)
+        "productAuthorityRequired" -> s(R.string.errReasonProductAuthorityRequired)
         "changeUrlCredentialOrigin" -> s(R.string.errReasonChangeUrlCredentialOrigin)
         "changeUrlCheckpoint" -> s(R.string.errReasonChangeUrlCheckpoint)
         "browserRequestRequired" -> s(R.string.taskErrorPostOnlyResume)

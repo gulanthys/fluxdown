@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::Mutex;
@@ -28,10 +29,12 @@ impl BlobKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct BlobEntry {
+    owner: String,
     kind: BlobKind,
-    path: PathBuf,
+    path: Arc<PathBuf>,
+    identity: (u64, u64),
     expires_at: SystemTime,
 }
 
@@ -54,6 +57,16 @@ pub struct BlobStore {
     entries: Mutex<HashMap<String, BlobEntry>>,
 }
 
+// Static bearer clients share one principal, not the connection ID used
+// for selection subscriptions. Handshake sessions never share this scope.
+fn blob_owner(connection: &str) -> &str {
+    if connection.starts_with("legacy:") {
+        "legacy:"
+    } else {
+        connection
+    }
+}
+
 impl BlobStore {
     /// 创建存储并清理上次异常退出遗留的所有过期文件。
     pub async fn open(root: PathBuf) -> Result<Self, BlobError> {
@@ -68,57 +81,121 @@ impl BlobStore {
     }
 
     /// 保存新 blob 并返回带类型前缀的 ID。
-    pub async fn put(&self, kind: BlobKind, bytes: &[u8]) -> Result<String, BlobError> {
+    pub(crate) async fn put(
+        &self,
+        owner: &str,
+        kind: BlobKind,
+        bytes: &[u8],
+    ) -> Result<String, BlobError> {
         let id = format!("{}:{}", kind.prefix(), Uuid::new_v4());
         let path = self.path_for_id(&id);
-        tokio::fs::write(&path, bytes).await?;
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create_new(&path).await?;
         set_private_file_permissions(&path).await?;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        let identity = fluxdown_storage_guard::single_identity(&file.into_std().await)?;
         self.entries.lock().await.insert(
             id.clone(),
             BlobEntry {
+                owner: blob_owner(owner).to_owned(),
                 kind,
-                path,
+                path: Arc::new(path),
+                identity,
                 expires_at: SystemTime::now() + BLOB_TTL,
             },
         );
         Ok(id)
     }
 
-    /// 读取 blob；调用方完成业务提交后再调用 [`Self::consume`]。
-    pub async fn read(&self, id: &str, expected_kind: BlobKind) -> Result<Vec<u8>, BlobError> {
-        let entry = self.entry(id, expected_kind).await?;
-        Ok(tokio::fs::read(entry.path).await?)
-    }
-
-    /// 业务提交成功后删除 blob，使其只能成功消费一次。
-    pub async fn consume(&self, id: &str, expected_kind: BlobKind) -> Result<(), BlobError> {
-        let entry = self.entry(id, expected_kind).await?;
-        self.entries.lock().await.remove(id);
-        match tokio::fs::remove_file(entry.path).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(BlobError::Io(error)),
+    /// Claim before reading. A cancelled caller cannot leave a second usable
+    /// copy after handing the bytes to an installer, actor or response stream.
+    pub(crate) async fn take(
+        &self,
+        owner: &str,
+        id: &str,
+        kind: BlobKind,
+    ) -> Result<Vec<u8>, BlobError> {
+        // The index owns one reference. A reader owns the only other one
+        // until it commits consumption, fails before delivery or is cancelled.
+        let (path, identity, expired) = {
+            let entries = self.entries.lock().await;
+            let entry = entries.get(id).ok_or(BlobError::NotFound)?;
+            if entry.owner != blob_owner(owner) {
+                return Err(BlobError::NotFound);
+            }
+            if entry.kind != kind {
+                return Err(BlobError::WrongKind);
+            }
+            if Arc::strong_count(&entry.path) != 1 {
+                return Err(BlobError::NotFound);
+            }
+            (
+                entry.path.clone(),
+                entry.identity,
+                entry.expires_at <= SystemTime::now(),
+            )
+        };
+        let result = if expired {
+            Err(BlobError::Expired)
+        } else {
+            let input = path.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut file = fluxdown_storage_guard::open_regular(input.as_path())?;
+                if fluxdown_storage_guard::single_identity(&file)? != identity {
+                    return Err(BlobError::NotFound);
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            Ok(bytes)
+        };
+        // Disconnect or expiry may have revoked the claim during I/O.
+        self.entries
+            .lock()
+            .await
+            .remove(id)
+            .ok_or(BlobError::NotFound)?;
+        if let Err(error) = tokio::fs::remove_file(path.as_path()).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "claimed daemon blob cleanup failed");
         }
+        result
     }
 
     /// 删除内存索引中已过期的 blob。
     pub async fn sweep(&self) -> Result<(), BlobError> {
         let now = SystemTime::now();
+        self.remove_matching(|entry| entry.expires_at <= now).await
+    }
+
+    pub(crate) async fn release_session(&self, owner: &str) -> Result<(), BlobError> {
+        if blob_owner(owner) == "legacy:" {
+            return Ok(());
+        }
+        self.remove_matching(|entry| entry.owner == owner).await
+    }
+
+    async fn remove_matching(&self, matches: impl Fn(&BlobEntry) -> bool) -> Result<(), BlobError> {
         let expired = {
-            let entries = self.entries.lock().await;
-            entries
-                .iter()
-                .filter(|(_, entry)| entry.expires_at <= now)
-                .map(|(id, entry)| (id.clone(), entry.path.clone()))
+            self.entries
+                .lock()
+                .await
+                .extract_if(|_, entry| matches(entry))
+                .map(|(_, entry)| Arc::unwrap_or_clone(entry.path))
                 .collect::<Vec<_>>()
         };
         let mut first_error = None;
-        for (id, path) in expired {
-            self.entries.lock().await.remove(&id);
+        for path in expired {
             if let Err(error) = tokio::fs::remove_file(&path).await
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                tracing::warn!(%error, path = %path.display(), "expired daemon blob cleanup failed");
+                tracing::warn!(%error, path = %path.display(), "unclaimed daemon blob cleanup failed");
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -133,7 +210,7 @@ impl BlobStore {
             let mut entries = self.entries.lock().await;
             entries
                 .drain()
-                .map(|(_, entry)| entry.path)
+                .map(|(_, entry)| Arc::unwrap_or_clone(entry.path))
                 .collect::<Vec<_>>()
         };
         let mut first_error = None;
@@ -196,26 +273,6 @@ impl BlobStore {
         first_error.map_or(Ok(()), |error| Err(BlobError::Io(error)))
     }
 
-    async fn entry(&self, id: &str, expected_kind: BlobKind) -> Result<BlobEntry, BlobError> {
-        let Some(entry) = self.entries.lock().await.get(id).cloned() else {
-            return Err(BlobError::NotFound);
-        };
-        if entry.kind != expected_kind || !id.starts_with(expected_kind.prefix()) {
-            return Err(BlobError::WrongKind);
-        }
-        if entry.expires_at <= SystemTime::now() {
-            self.entries.lock().await.remove(id);
-            if let Err(error) = tokio::fs::remove_file(&entry.path).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                // 保留 Expired 业务终局，额外记录 best-effort 文件清理失败。
-                tracing::warn!(%error, path = %entry.path.display(), "expired daemon blob removal failed");
-            }
-            return Err(BlobError::Expired);
-        }
-        Ok(entry)
-    }
-
     async fn sweep_filesystem(&self) -> Result<(), BlobError> {
         let mut entries = tokio::fs::read_dir(&self.root).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -263,6 +320,29 @@ mod tests {
     use super::{BlobError, BlobKind, BlobStore};
 
     #[tokio::test]
+    async fn disconnect_reclaims_only_unclaimed_session_blobs() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = BlobStore::open(root.clone()).await.unwrap();
+        let kind = BlobKind::Torrent;
+        let abandoned = store.put("a", kind, b"a").await.unwrap();
+        let live = store.put("b", kind, b"b").await.unwrap();
+        let shared = store.put("legacy:1", kind, b"shared").await.unwrap();
+        store.release_session("a").await.unwrap();
+        store.release_session("legacy:1").await.unwrap();
+        assert!(!store.path_for_id(&abandoned).exists());
+        assert!(matches!(
+            store.take("a", &abandoned, kind).await,
+            Err(BlobError::NotFound)
+        ));
+        assert_eq!(store.take("b", &live, kind).await.unwrap(), b"b");
+        assert_eq!(
+            store.take("legacy:2", &shared, kind).await.unwrap(),
+            b"shared"
+        );
+        tokio::fs::remove_dir(root).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn blob_kind_and_single_use_are_enforced() {
         let root = std::env::temp_dir().join(format!(
             "fluxdown_blob_test_{}_{}",
@@ -271,28 +351,74 @@ mod tests {
         ));
         let store = BlobStore::open(root.clone()).await.expect("open store");
         let id = store
-            .put(BlobKind::Torrent, b"torrent-bytes")
+            .put("a", BlobKind::Torrent, b"torrent-bytes")
             .await
             .expect("put");
         assert!(matches!(
-            store.read(&id, BlobKind::Plugin).await,
+            store.take("a", &id, BlobKind::Plugin).await,
             Err(BlobError::WrongKind)
         ));
-        assert_eq!(
-            store.read(&id, BlobKind::Torrent).await.expect("read"),
-            b"torrent-bytes"
-        );
+        for kind in [BlobKind::Torrent, BlobKind::Plugin, BlobKind::Logs] {
+            let token = if kind == BlobKind::Torrent {
+                id.clone()
+            } else {
+                store.put("a", kind, b"torrent-bytes").await.unwrap()
+            };
+            assert!(matches!(
+                store.take("b", &token, kind).await,
+                Err(BlobError::NotFound)
+            ));
+            let (a, b) = tokio::join!(store.take("a", &token, kind), store.take("a", &token, kind));
+            match (a, b) {
+                (Ok(bytes), Err(BlobError::NotFound)) | (Err(BlobError::NotFound), Ok(bytes)) => {
+                    assert_eq!(bytes, b"torrent-bytes");
+                }
+                other => panic!("expected one claim winner: {other:?}"),
+            }
+            assert!(!store.path_for_id(&token).exists());
+        }
+        let expired = store.put("a", BlobKind::Logs, b"old").await.unwrap();
         store
-            .consume(&id, BlobKind::Torrent)
+            .entries
+            .lock()
             .await
-            .expect("consume");
+            .get_mut(&expired)
+            .unwrap()
+            .expires_at = std::time::UNIX_EPOCH;
         assert!(matches!(
-            store.read(&id, BlobKind::Torrent).await,
-            Err(BlobError::NotFound)
+            store.take("a", &expired, BlobKind::Logs).await,
+            Err(BlobError::Expired)
         ));
+        assert!(!store.path_for_id(&expired).exists());
         if let Err(error) = std::fs::remove_dir_all(root) {
             eprintln!("blob test directory removal failed: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_read_returns_only_the_original_unused_input() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = BlobStore::open(root.clone()).await.unwrap();
+        let id = store.put("a", BlobKind::Plugin, b"original").await.unwrap();
+        let path = store.path_for_id(&id);
+        let held = root.join("held");
+        std::fs::rename(&path, &held).unwrap();
+        assert!(matches!(
+            store.take("a", &id, BlobKind::Plugin).await,
+            Err(BlobError::Io(_))
+        ));
+        std::fs::write(&path, b"other").unwrap();
+        assert!(matches!(
+            store.take("a", &id, BlobKind::Plugin).await,
+            Err(BlobError::NotFound)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(held, &path).unwrap();
+        assert_eq!(
+            store.take("a", &id, BlobKind::Plugin).await.unwrap(),
+            b"original"
+        );
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[tokio::test]
@@ -300,7 +426,10 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("fluxdown_blob_cleanup_{}", uuid::Uuid::new_v4()));
         let store = BlobStore::open(root.clone()).await.expect("open store");
-        let id = store.put(BlobKind::Torrent, b"payload").await.expect("put");
+        let id = store
+            .put("a", BlobKind::Torrent, b"payload")
+            .await
+            .expect("put");
         let blocked = store.path_for_id(&id);
         std::fs::remove_file(&blocked).expect("remove managed blob");
         std::fs::create_dir(&blocked).expect("replace managed blob with directory");
@@ -320,7 +449,7 @@ mod tests {
             "leftover exports must be cleaned despite the earlier error"
         );
         assert!(matches!(
-            store.read(&id, BlobKind::Torrent).await,
+            store.take("a", &id, BlobKind::Torrent).await,
             Err(BlobError::NotFound)
         ));
         if let Err(error) = std::fs::remove_dir_all(root) {

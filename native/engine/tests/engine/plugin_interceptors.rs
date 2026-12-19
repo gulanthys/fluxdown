@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
-use fluxdown_engine::download_manager::NewTaskSpec;
+use fluxdown_engine::download_manager::{NewTaskSpec, PluginRetryEvent};
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::task_activity::TaskActivityQuery;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
@@ -78,6 +78,67 @@ async fn install_plugin(engine: &Engine, dir: &Path, identity: &str, stages: &st
         .await
         .expect("grant consent");
     pm.set_enabled(&id, true).await.expect("enable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_source_resolution_closes_the_plugins_pending_fetch() {
+    use fluxdown_engine::plugin::resolve_source::{SourceResolveRequest, resolve_source};
+    use tokio::io::AsyncReadExt;
+
+    let work = tempfile::tempdir().unwrap();
+    let engine = make_engine(work.path()).await;
+    let dir = work.path().join("resolver");
+    tokio::fs::create_dir(&dir).await.unwrap();
+    tokio::fs::write(
+        dir.join("manifest.json"),
+        r#"{
+            "identity":"tester@cancel-source",
+            "name":"Cancel Source",
+            "version":"1.0.0",
+            "resolvers":[{"match":{"urls":["http://127.0.0.1*"]},"entry":"resolve.js","timeoutMs":10000}]
+        }"#,
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        dir.join("resolve.js"),
+        r#"globalThis.resolve = async ({url}) => ({url: (await flux.fetch({url})).body});"#,
+    )
+    .await
+    .unwrap();
+    let plugins = engine.manager.plugin_manager().unwrap();
+    let id = plugins.install_dev(&dir).await.unwrap();
+    plugins.set_enabled(&id, true).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = SourceResolveRequest {
+        url: format!("http://{}/resolve", listener.local_addr().unwrap()),
+        ..Default::default()
+    };
+    let mut resolution = Box::pin(resolve_source(plugins, request));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let fetch = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"GET /resolve "));
+            stream
+        };
+        let mut stream = tokio::select! {
+            stream = fetch => stream,
+            result = &mut resolution => panic!("unexpected resolver result: {result:?}"),
+        };
+        drop(resolution);
+        match stream.read(&mut [0]).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("plugin fetch remained open: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    engine.shutdown().await.unwrap();
 }
 
 const ARCHIVE_ANIME: &str =
@@ -320,6 +381,21 @@ fn spawn_static_server(routes: HashMap<String, Vec<u8>>) -> (u16, Arc<Mutex<Vec<
     (port, seen)
 }
 
+fn assert_failed_retry(event: &PluginRetryEvent, id: &str, failed_generation: u64) {
+    let PluginRetryEvent::Retry {
+        task_id,
+        delay_ms,
+        generation,
+        interceptor: true,
+    } = event
+    else {
+        panic!("expected a failed interceptor retry before completion");
+    };
+    assert_eq!(task_id, id);
+    assert_eq!(*delay_ms, 5);
+    assert_eq!(*generation, failed_generation);
+}
+
 // ---------------------------------------------------------------------------
 // A：请求身份、并发，以及改写在重试中持续生效
 // ---------------------------------------------------------------------------
@@ -388,14 +464,7 @@ async fn prepare_patch_survives_adaptation_and_retry_without_persisting() {
         .await
         .expect("failed stage requests retry")
         .expect("retry channel open");
-    let fluxdown_engine::download_manager::PluginRetryEvent::Retry {
-        task_id: retry_id,
-        delay_ms: delay,
-    } = event
-    else {
-        panic!("expected a retry before completion");
-    };
-    assert_eq!((retry_id.as_str(), delay), (id.as_str(), 5));
+    assert_failed_retry(&event, &id, done.generation);
 
     armed.store(false, Ordering::SeqCst);
     engine.manager.resume_task(&id).await;
@@ -521,17 +590,17 @@ async fn run_to_done(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prepare_renews_hinted_hls_signature_for_this_run_only() {
-    let work = std::env::temp_dir().join(format!("fluxdown-intercept-hls-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir work");
+    let deployment = super::managed_store::Work::new();
+    let output = deployment.0.join("output");
     let manifest = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nclip.ts\n#EXT-X-ENDLIST\n";
     let (port, seen) = spawn_static_server(HashMap::from([
         ("/encfile?sign=a%2Fb".into(), manifest.to_vec()),
         ("/clip.ts".into(), b"video".to_vec()),
     ]));
-    let mut engine = make_engine(&work).await;
+    let mut engine = deployment.engine(["output"], 4).await;
     install_plugin(
         &engine,
-        &work.join("plugin_src"),
+        &deployment.0.join("plugin_src"),
         "tester@sign",
         r#"["prepare"]"#,
         r#"globalThis.intercept = ({ task, request }) => {
@@ -547,7 +616,7 @@ async fn prepare_renews_hinted_hls_signature_for_this_run_only() {
         &mut done_rx,
         NewTaskSpec {
             url: original.clone(),
-            save_dir: work.to_string_lossy().into_owned(),
+            save_dir: output.to_string_lossy().into_owned(),
             hls_hint: true,
             ..Default::default()
         },
@@ -561,15 +630,15 @@ async fn prepare_renews_hinted_hls_signature_for_this_run_only() {
     assert_eq!(task.status, 3, "{}", task.error_message);
     assert_eq!(task.url, original);
     assert!(task.hls_hint);
-    let bytes = tokio::fs::read(work.join(&task.file_name)).await.unwrap();
+    let bytes = tokio::fs::read(output.join(&task.file_name)).await.unwrap();
     assert_eq!(bytes, b"video");
-    cleanup(&work).await;
+    deployment.finish(engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hls_segment_filter_and_finalize_fail() {
-    let work = std::env::temp_dir().join(format!("fluxdown-intercept-b-{}", uniq()));
-    tokio::fs::create_dir_all(&work).await.expect("mkdir work");
+    let deployment = super::managed_store::Work::new();
+    let work = &deployment.0;
     let mut routes = HashMap::new();
     for prefix in ["", "/blocked"] {
         routes.insert(format!("{prefix}/v.m3u8"), playlist_b().into_bytes());
@@ -579,7 +648,7 @@ async fn hls_segment_filter_and_finalize_fail() {
     }
     let (port, seen) = spawn_static_server(routes);
 
-    let mut engine = make_engine(&work).await;
+    let mut engine = deployment.engine(["ok", "blocked"], 4).await;
     install_plugin(
         &engine,
         &work.join("plugin_src"),
@@ -591,7 +660,6 @@ async fn hls_segment_filter_and_finalize_fail() {
     let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
 
     let ok_dir = work.join("ok");
-    tokio::fs::create_dir_all(&ok_dir).await.expect("mkdir ok");
     let task = run_to_done(
         &mut engine,
         &mut done_rx,
@@ -621,9 +689,6 @@ async fn hls_segment_filter_and_finalize_fail() {
     );
 
     let blocked_dir = work.join("blocked");
-    tokio::fs::create_dir_all(&blocked_dir)
-        .await
-        .expect("mkdir blocked");
     let task = run_to_done(
         &mut engine,
         &mut done_rx,
@@ -641,7 +706,7 @@ async fn hls_segment_filter_and_finalize_fail() {
         task.error_message
     );
 
-    cleanup(&work).await;
+    deployment.finish(engine).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -878,30 +943,17 @@ async fn failed_stage_retry_works_with_auto_retry_disabled() {
         .await
         .expect("failed stage requests retry")
         .expect("retry channel open");
-    let fluxdown_engine::download_manager::PluginRetryEvent::Retry {
-        task_id: retry_id,
-        delay_ms: delay,
-    } = event
-    else {
-        panic!("expected a retry before completion");
-    };
-    assert_eq!((retry_id.as_str(), delay), (id.as_str(), 5));
+    assert_failed_retry(&event, &id, done.generation);
 
     armed.store(false, Ordering::SeqCst);
-    engine
-        .manager
-        .handle_plugin_retry_event(fluxdown_engine::download_manager::PluginRetryEvent::Retry {
-            task_id: retry_id,
-            delay_ms: delay,
-        })
-        .await;
+    engine.manager.handle_plugin_retry_event(event).await;
     let settled = tokio::time::timeout(Duration::from_secs(10), plugin_retry_rx.recv())
         .await
         .ok()
         .flatten();
     assert!(matches!(
         settled,
-        Some(fluxdown_engine::download_manager::PluginRetryEvent::FailureSettled { generation, .. })
+        Some(PluginRetryEvent::FailureSettled { generation, .. })
             if generation == done.generation
     ));
     if let Some(settled) = settled {
@@ -911,8 +963,8 @@ async fn failed_stage_retry_works_with_auto_retry_disabled() {
         .await
         .expect("retry must be scheduled despite max_auto_retries == 0")
         .expect("retry channel open");
-    assert_eq!(scheduled, id);
-    engine.manager.resume_task_auto(&scheduled).await;
+    assert_eq!(&*scheduled, id);
+    engine.manager.resume_task_auto(scheduled).await;
 
     let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
         .await

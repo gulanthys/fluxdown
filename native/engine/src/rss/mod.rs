@@ -155,6 +155,10 @@ pub struct RssTorrentOutcome {
 /// 所以判定结果以指令形式交回 `DownloadManager` 执行。
 #[derive(Debug, Clone, Default)]
 pub struct RssDownloadPlan {
+    /// Opaque claim; consumed only by the matching item transaction.
+    pub download_claim: String,
+    /// Manual dispatch can replace an outstanding automatic attempt.
+    pub manual: bool,
     /// 来源订阅。
     pub source_id: String,
     /// 条目 guid（建完任务后据此回写 `Downloaded` + `task_id`）。
@@ -223,7 +227,7 @@ impl RssDownloadPlan {
     /// ```
     #[must_use]
     pub fn is_torrent_file(&self) -> bool {
-        if crate::bt_config::is_magnet_url(&self.url) {
+        if !self.resolver_item.is_empty() || crate::bt_config::is_magnet_url(&self.url) {
             return false;
         }
         self.enclosure_type == TORRENT_MIME || url_looks_like_torrent(&self.url)
@@ -287,8 +291,24 @@ struct ActiveFetch {
     discard_result: bool,
 }
 
+// The wire job retains its own identity even after read-all revokes
+// the automatic consumer. A replacement gets bytes, never its predecessor's plan.
+struct TorrentJob {
+    original: String,
+    reusable: bool,
+    successor: Option<Box<RssDownloadPlan>>,
+    // Retain the wire result, not a snapshot of its replaceable consumer.
+    recheck: Option<(Instant, Box<RssTorrentOutcome>)>,
+    recheck_attempt: u8,
+}
+
 /// 订阅调度与条目状态机。
 pub struct RssManager {
+    download_session: String,
+    // A stopped dispatcher cannot authenticate another dispatcher's plans.
+    // Only the opaque, signed claim enters storage, never the signing key.
+    claim_key: [u8; 32],
+    torrent_jobs: HashMap<(String, String), TorrentJob>,
     db: Db,
     sink: Arc<dyn EventSink>,
     /// 内存镜像（顺序即 `position`）。到期扫描不读库。
@@ -314,6 +334,9 @@ impl RssManager {
         Self {
             db,
             sink,
+            download_session: uuid::Uuid::new_v4().to_string(),
+            claim_key: rand::random(),
+            torrent_jobs: HashMap::new(),
             sources: Vec::new(),
             in_flight: HashMap::new(),
             site_slots: HashMap::new(),
@@ -461,6 +484,7 @@ impl RssManager {
             log_error!("[rss] update source failed: {}", e);
             return false;
         }
+        self.invalidate_torrent_jobs(Some(&source.source_id));
         if let Some(seeded) = runtime_reset_on_update(&old, &source) {
             if let Some(active) = self.in_flight.get_mut(&source.source_id) {
                 active.discard_result = true;
@@ -519,6 +543,7 @@ impl RssManager {
             log_error!("[rss] delete source failed: {}", e);
             return false;
         }
+        self.invalidate_torrent_jobs(Some(source_id));
         // 旧请求仍占用站点名额，直到实际结束。相同 ID 重建时也不能接收旧结果。
         if let Some(active) = self.in_flight.get_mut(source_id) {
             active.discard_result = true;
@@ -567,7 +592,114 @@ impl RssManager {
     ) -> Option<Box<RssDownloadPlan>> {
         let source = self.source(source_id)?;
         let item = self.db.rss_item(source_id, guid).await.ok().flatten()?;
-        Some(Box::new(plan_for(source, &item)))
+        let mut plan = plan_for(source, &item);
+        plan.manual = true;
+        plan.notify = false;
+        Some(Box::new(plan))
+    }
+
+    pub(crate) async fn claim_download(&self, plan: &mut RssDownloadPlan) -> bool {
+        use hmac::Mac;
+        let nonce = uuid::Uuid::new_v4();
+        let Some(mac) = self.claim_mac(plan, nonce.as_bytes()) else {
+            log_error!("[rss] cannot bind download intent");
+            return false;
+        };
+        let operation = format!("v1:{nonce}:{}", hex::encode(mac.finalize().into_bytes()));
+        match self
+            .db
+            .claim_rss_download(
+                &plan.source_id,
+                &plan.guid,
+                &self.download_session,
+                plan.manual,
+                &operation,
+            )
+            .await
+        {
+            Ok(Some(claim)) => {
+                plan.download_claim = claim;
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                log_error!("[rss] claim download failed: {error:#}");
+                false
+            }
+        }
+    }
+
+    fn claim_mac(&self, plan: &RssDownloadPlan, nonce: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.claim_key).ok()?;
+        mac.update(b"fluxdown/rss/create/v1");
+        mac.update(nonce);
+        for field in [
+            &self.download_session,
+            &plan.source_id,
+            &plan.guid,
+            &plan.url,
+            &plan.resolver_item,
+            &plan.save_dir,
+            &plan.queue_id,
+            &plan.cookies,
+            &plan.user_agent,
+            &plan.proxy_url,
+            &plan.referrer,
+            &plan.enclosure_type,
+            &plan.title,
+        ] {
+            mac.update(&u64::try_from(field.len()).ok()?.to_be_bytes());
+            mac.update(field.as_bytes());
+        }
+        mac.update(&plan.size_hint.to_be_bytes());
+        mac.update(&[
+            u8::from(plan.manual),
+            u8::from(plan.start_paused),
+            u8::from(plan.notify),
+        ]);
+        Some(mac)
+    }
+
+    pub(crate) fn owns_download(&self, plan: &RssDownloadPlan) -> bool {
+        use hmac::Mac;
+        let mut parts = plan.download_claim.split(':');
+        let kind = if plan.manual { "manual" } else { "auto" };
+        if parts.next() != Some(kind)
+            || parts.next() != Some(self.download_session.as_str())
+            || parts.next() != Some("v1")
+        {
+            return false;
+        }
+        let Some(nonce) = parts
+            .next()
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        else {
+            return false;
+        };
+        let Some(signature) = parts.next() else {
+            return false;
+        };
+        let mut bytes = [0u8; 32];
+        parts.next().is_none()
+            && hex::decode_to_slice(signature, &mut bytes).is_ok()
+            && self
+                .claim_mac(plan, nonce.as_bytes())
+                .is_some_and(|mac| mac.verify_slice(&bytes).is_ok())
+    }
+
+    pub(crate) async fn release_download(&self, plan: &RssDownloadPlan) -> bool {
+        match self
+            .db
+            .release_rss_download(&plan.source_id, &plan.guid, &plan.download_claim)
+            .await
+        {
+            Ok(released) => released,
+            Err(error) => {
+                log_error!("[rss] release download failed: {error:#}");
+                false
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -576,8 +708,8 @@ impl RssManager {
 
     /// 先服务主动刷新，再按到期时间派发各站可抓取的订阅。
     pub fn tick(&mut self, now: i64, proxy: &ProxyConfig, global_ua: &str) {
-        self.next_dispatch = None;
         let instant = Instant::now();
+        self.dispatch_torrent_rechecks(instant);
         self.site_slots
             .retain(|_, slot| !matches!(slot, SiteSlot::CoolingDown(until) if *until <= instant));
 
@@ -601,7 +733,24 @@ impl RssManager {
         }
     }
 
-    /// 待派发订阅遇到站点冷却时，宿主的一次性唤醒时间。
+    fn dispatch_torrent_rechecks(&mut self, now: Instant) {
+        self.next_dispatch = None;
+        for job in self.torrent_jobs.values_mut() {
+            let Some((due, _)) = &job.recheck else {
+                continue;
+            };
+            if *due > now {
+                self.next_dispatch = Some(self.next_dispatch.map_or(*due, |next| next.min(*due)));
+            } else if let Some((_, result)) = job.recheck.take()
+                && self.tx.send(RssEvent::TorrentReady(result)).is_err()
+            {
+                tracing::debug!("RSS owner stopped before torrent claim recheck");
+                return;
+            }
+        }
+    }
+
+    /// 站点冷却或种子声明复核所需的最早一次性唤醒时间。
     pub fn next_dispatch(&self) -> Option<Instant> {
         self.next_dispatch
     }
@@ -921,6 +1070,103 @@ impl RssManager {
                 tracing::debug!("RSS validation owner stopped before result delivery");
             }
         });
+    }
+
+    pub(crate) fn invalidate_torrent_jobs(&mut self, source: Option<&str>) {
+        for ((id, _), job) in &mut self.torrent_jobs {
+            if source.is_none_or(|source| source == id) {
+                job.reusable = false;
+            }
+        }
+    }
+
+    pub(crate) fn queue_torrent(
+        &mut self,
+        plan: Box<RssDownloadPlan>,
+        proxy: &ProxyConfig,
+        ua: &str,
+    ) {
+        let key = (plan.source_id.clone(), plan.guid.clone());
+        if let Some(job) = self.torrent_jobs.get_mut(&key) {
+            job.successor = Some(plan);
+            return;
+        }
+        self.torrent_jobs.insert(
+            key,
+            TorrentJob {
+                original: plan.download_claim.clone(),
+                reusable: true,
+                successor: None,
+                recheck: None,
+                recheck_attempt: 0,
+            },
+        );
+        self.spawn_torrent_fetch(plan, proxy, ua);
+    }
+
+    pub(crate) async fn consume_torrent(
+        &mut self,
+        mut outcome: RssTorrentOutcome,
+        proxy: &ProxyConfig,
+        ua: &str,
+    ) -> Option<RssTorrentOutcome> {
+        let old = &outcome.plan;
+        let key = (old.source_id.clone(), old.guid.clone());
+        let job = self.torrent_jobs.get(&key)?;
+        if job.original != old.download_claim || job.recheck.is_some() || !self.owns_download(old) {
+            return None;
+        }
+        let consumer = job.successor.as_deref().unwrap_or(old);
+        if job.successor.is_some() && !self.owns_download(consumer) {
+            return None;
+        }
+        let current = match self
+            .db
+            .rss_claim_current(
+                &consumer.source_id,
+                &consumer.guid,
+                &consumer.download_claim,
+            )
+            .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                let job = self.torrent_jobs.get_mut(&key)?;
+                if job.recheck_attempt == 0 {
+                    log_error!("[rss] recheck pending torrent claim: {error:#}");
+                }
+                let due = Instant::now() + Duration::from_secs(1 << job.recheck_attempt);
+                job.recheck_attempt = (job.recheck_attempt + 1).min(5);
+                job.recheck = Some((due, Box::new(outcome)));
+                self.next_dispatch = Some(self.next_dispatch.map_or(due, |next| next.min(due)));
+                return None;
+            }
+        };
+        let job = self.torrent_jobs.remove(&key)?;
+        if !current {
+            return None;
+        }
+        let Some(next) = job.successor else {
+            if !job.reusable {
+                self.release_download(old).await;
+                return None;
+            }
+            return Some(outcome);
+        };
+        if job.reusable
+            && old.url == next.url
+            && old.cookies == next.cookies
+            && old.referrer == next.referrer
+            && old.user_agent == next.user_agent
+            && old.proxy_url == next.proxy_url
+            && old.queue_id == next.queue_id
+            && old.save_dir == next.save_dir
+        {
+            outcome.plan = next;
+            return Some(outcome);
+        }
+        self.queue_torrent(next, proxy, ua);
+        None
     }
 
     /// 为一个 BT 条目 off-actor 抓取 `.torrent` 字节，结果经回流通道回到
@@ -1252,17 +1498,23 @@ impl RssManager {
     /// 种子抓取失败：条目保持 New 并带失败码，指数退避到期后才再参与自动派发
     /// （手动下载不受退避限制）。
     pub async fn record_torrent_failure(&self, source_id: &str, guid: &str) {
+        self.fail_claim(source_id, guid, "").await;
+    }
+
+    pub(crate) async fn fail_claim(&self, source_id: &str, guid: &str, claim: &str) {
         match self
             .db
-            .record_rss_fetch_failure(
+            .record_claim_failure(
                 source_id,
                 guid,
+                claim,
                 REASON_TORRENT_FETCH_FAILED,
                 unix_now(),
                 torrent_retry_delay_secs,
             )
             .await
         {
+            Ok(0) => tracing::debug!("RSS torrent result superseded"),
             Ok(failures) => tracing::debug!(
                 %source_id,
                 failures,
@@ -1493,6 +1745,8 @@ fn item_from_parsed(source_id: &str, parsed: &parser::ParsedItem, fetched_at: i6
 
 fn plan_for(source: &RssSourceInfo, item: &RssItemInfo) -> RssDownloadPlan {
     RssDownloadPlan {
+        download_claim: String::new(),
+        manual: false,
         source_id: source.source_id.clone(),
         guid: item.guid.clone(),
         title: item.title.clone(),
@@ -1714,16 +1968,20 @@ async fn fetch_torrent(req: &FetchRequest, referrer: &str) -> Result<Vec<u8>, St
     {
         return Err("torrent file too large".to_string());
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_TORRENT_BYTES {
-        return Err(format!("torrent file too large ({} bytes)", bytes.len()));
+    let mut resp = resp;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > MAX_TORRENT_BYTES - bytes.len() {
+            return Err("torrent file too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     // 站点没登录时常常返回一个 200 的 HTML 登录页——不校验就会把网页存成
     // 种子再让 librqbit 报一句看不懂的解析错。bencode 字典必以 `d` 起头。
     if bytes.first() != Some(&b'd') {
         return Err("response is not a torrent file (login required?)".to_string());
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1736,6 +1994,322 @@ mod tests {
     };
     use crate::proxy_config::{ProxyConfig, ProxyMode};
     use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
+
+    #[tokio::test]
+    async fn only_exclusive_reopen_reclaims_recognized_rss_downloads() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path()).await?;
+        sqlx::query("INSERT INTO rss_sources (id,url) VALUES ('s','https://example.test')")
+            .execute(db.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO rss_items (source_id,guid,download_claim) VALUES
+             ('s','auto',''), ('s','manual',''), ('s','unknown','auto:future:v2')",
+        )
+        .execute(db.pool())
+        .await?;
+        let mut rss = RssManager::new(db.clone(), Arc::new(crate::NoopSink));
+        rss.load().await;
+        let mut auto = rss.manual_download("s", "auto").await.unwrap();
+        auto.manual = false;
+        let mut manual = rss.manual_download("s", "manual").await.unwrap();
+        assert!(rss.claim_download(&mut auto).await);
+        rss.mark_downloaded("s", "manual", "previous").await;
+        assert!(rss.claim_download(&mut manual).await);
+        sqlx::query("UPDATE rss_items SET download_receipt='receipt' WHERE guid='manual'")
+            .execute(db.pool())
+            .await?;
+        sqlx::query("UPDATE rss_items SET fetch_failures=3, retry_after=100 WHERE guid='auto'")
+            .execute(db.pool())
+            .await?;
+        rss.load().await;
+        rss.broadcast_sources().await;
+        for plan in [&auto, &manual] {
+            assert!(
+                db.rss_claim_current("s", &plan.guid, &plan.download_claim)
+                    .await?
+            );
+        }
+        drop(rss);
+        db.close().await;
+        drop(db);
+
+        let (db, _guard) = Db::open_exclusive(dir.path()).await?;
+        db.recover_rss_claims().await?;
+        let mut rss = RssManager::new(db.clone(), Arc::new(crate::NoopSink));
+        rss.load().await;
+        assert!(!rss.owns_download(&auto));
+        assert!(!rss.owns_download(&manual));
+        assert!(
+            db.rss_claim_current("s", "unknown", "auto:future:v2")
+                .await?
+        );
+        let saved: (String, String, String) = sqlx::query_as(
+            "SELECT download_claim,download_receipt,task_id FROM rss_items WHERE guid='manual'",
+        )
+        .fetch_one(db.pool())
+        .await?;
+        assert_eq!(saved, (String::new(), "receipt".into(), "previous".into()));
+        let failures: i64 =
+            sqlx::query_scalar("SELECT fetch_failures FROM rss_items WHERE guid='auto'")
+                .fetch_one(db.pool())
+                .await?;
+        assert_eq!(failures, 3);
+        assert!(db.rss_dispatchable_items("s", 10, 99).await?.is_empty());
+        let ready = db.rss_dispatchable_items("s", 10, 100).await?;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].guid, "auto");
+        let mut fresh = plan_for(rss.source("s").unwrap(), &ready[0]);
+        assert!(rss.claim_download(&mut fresh).await);
+        assert!(!rss.release_download(&auto).await);
+        assert!(
+            db.rss_claim_current("s", "auto", &fresh.download_claim)
+                .await?
+        );
+        drop(rss);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn torrent_recheck_retains_bytes_and_follows_the_latest_claim() -> anyhow::Result<()> {
+        use super::{RssDownloadPlan, RssEvent, RssTorrentOutcome, TorrentJob};
+
+        let mut rss = manager().await;
+        let mut events = rss.take_event_rx().unwrap();
+        let proxy = ProxyConfig::default();
+        let db = rss.db.clone();
+        sqlx::query("INSERT INTO rss_sources (id,url) VALUES ('s','https://example.test')")
+            .execute(db.pool())
+            .await?;
+        sqlx::query("INSERT INTO rss_items (source_id,guid) VALUES ('s','g')")
+            .execute(db.pool())
+            .await?;
+        let mut plan = RssDownloadPlan {
+            source_id: "s".into(),
+            guid: "g".into(),
+            url: "https://example.test/file.torrent".into(),
+            notify: true,
+            ..Default::default()
+        };
+        assert!(rss.claim_download(&mut plan).await);
+        let original = plan.download_claim.clone();
+        rss.torrent_jobs.insert(
+            ("s".into(), "g".into()),
+            TorrentJob {
+                original: original.clone(),
+                reusable: true,
+                successor: None,
+                recheck: None,
+                recheck_attempt: 0,
+            },
+        );
+        let mut result = RssTorrentOutcome {
+            plan: Box::new(plan.clone()),
+            bytes: b"d1:vi1ee".to_vec(),
+            error: String::new(),
+        };
+        for manual in [true, false, true] {
+            sqlx::query("ALTER TABLE rss_items RENAME TO unavailable")
+                .execute(db.pool())
+                .await?;
+            let before = super::Instant::now();
+            assert!(rss.consume_torrent(result, &proxy, "").await.is_none());
+            let due = rss.next_dispatch().unwrap();
+            assert!(due > before);
+            assert!(events.try_recv().is_err());
+            sqlx::query("ALTER TABLE unavailable RENAME TO rss_items")
+                .execute(db.pool())
+                .await?;
+            assert!(db.rss_claim_current("s", "g", &plan.download_claim).await?);
+            if !manual {
+                assert!(rss.release_download(&plan).await);
+            }
+            plan.manual = manual;
+            plan.notify = !manual;
+            assert!(rss.claim_download(&mut plan).await);
+            rss.queue_torrent(Box::new(plan.clone()), &proxy, "");
+            rss.dispatch_torrent_rechecks(before);
+            assert_eq!(rss.next_dispatch(), Some(due));
+            assert!(events.try_recv().is_err());
+            rss.dispatch_torrent_rechecks(due);
+            let RssEvent::TorrentReady(retry) = events.try_recv()? else {
+                anyhow::bail!("missing retained torrent result");
+            };
+            assert_eq!(retry.plan.download_claim, original);
+            result = *retry;
+        }
+        let delivered = rss.consume_torrent(result, &proxy, "").await.unwrap();
+        assert_eq!(delivered.plan.download_claim, plan.download_claim);
+        assert!(delivered.plan.manual && !delivered.plan.notify);
+        assert_eq!(delivered.bytes, b"d1:vi1ee");
+        assert!(rss.consume_torrent(delivered, &proxy, "").await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_claim_consumes_the_inflight_torrent_once_after_read_all() -> anyhow::Result<()>
+    {
+        use super::{RssDownloadPlan, RssEvent, RssManager, RssTorrentOutcome};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::time::{Duration, timeout};
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        sqlx::query("INSERT INTO rss_sources (id,url) VALUES ('s','https://example.test')")
+            .execute(db.pool())
+            .await?;
+        sqlx::query("INSERT INTO rss_items (source_id,guid) VALUES ('s','g')")
+            .execute(db.pool())
+            .await?;
+        let mut rss = RssManager::new(db.clone(), std::sync::Arc::new(crate::NoopSink));
+        let mut events = rss.take_event_rx().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut plan = RssDownloadPlan {
+            source_id: "s".into(),
+            guid: "g".into(),
+            notify: true,
+            url: format!("http://{}/test.torrent", listener.local_addr()?),
+            ..Default::default()
+        };
+        let proxy = ProxyConfig::default();
+        assert!(rss.claim_download(&mut plan).await);
+        rss.queue_torrent(Box::new(plan.clone()), &proxy, "");
+        let (mut socket, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+        socket.read_exact(&mut [0; 4]).await?;
+        db.mark_all_rss_items_read("s").await?;
+        plan.manual = true;
+        plan.notify = false;
+        assert!(rss.claim_download(&mut plan).await);
+        rss.queue_torrent(Box::new(plan.clone()), &proxy, "");
+        assert!(!rss.claim_download(&mut plan).await);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nde")
+            .await?;
+        let result = timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                incoming = listener.accept() => anyhow::bail!("second request: {incoming:?}"),
+                event = events.recv() => Ok(event),
+            }
+        })
+        .await??;
+        let Some(RssEvent::TorrentReady(result)) = result else {
+            anyhow::bail!("missing torrent result")
+        };
+        let mut changed = result.plan.clone();
+        changed.cookies.push_str("different");
+        assert!(
+            rss.consume_torrent(
+                RssTorrentOutcome {
+                    plan: changed,
+                    bytes: b"de".to_vec(),
+                    error: String::new(),
+                },
+                &proxy,
+                ""
+            )
+            .await
+            .is_none()
+        );
+        let other = RssManager::new(db.clone(), std::sync::Arc::new(crate::NoopSink));
+        assert!(!other.owns_download(&plan));
+        let delivered = rss.consume_torrent(*result, &proxy, "").await.unwrap();
+        assert_eq!(delivered.bytes, b"de");
+        assert_eq!(delivered.plan.download_claim, plan.download_claim);
+        assert!(delivered.plan.manual && !delivered.plan.notify);
+        assert!(rss.consume_torrent(delivered, &proxy, "").await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recreated_source_rejects_late_and_retargeted_torrent_results() -> anyhow::Result<()> {
+        use super::{RssDownloadPlan, RssEvent, RssTorrentOutcome};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc::UnboundedReceiver;
+        use tokio::time::{Duration, timeout};
+
+        async fn claim(rss: &mut RssManager, url: &str) -> Box<RssDownloadPlan> {
+            let id = subscribe(rss, source("s", 30, 0)).await;
+            let mut item = parsed("g", "Episode", 100, 10);
+            item.enclosure_url = url.into();
+            assert!(fetched(rss, &id, vec![item]).await.is_empty());
+            let mut plan = rss.manual_download(&id, "g").await.unwrap();
+            assert!(rss.claim_download(&mut plan).await);
+            plan
+        }
+
+        async fn respond(
+            listener: &TcpListener,
+            events: &mut UnboundedReceiver<RssEvent>,
+            body: &[u8],
+        ) -> anyhow::Result<RssTorrentOutcome> {
+            timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await?;
+                socket.read_exact(&mut [0; 4]).await?;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await?;
+                socket.write_all(body).await?;
+                let Some(RssEvent::TorrentReady(result)) = events.recv().await else {
+                    anyhow::bail!("missing torrent result")
+                };
+                assert_eq!(result.bytes, body, "{}", result.error);
+                Ok(*result)
+            })
+            .await?
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/episode.torrent", listener.local_addr()?);
+        let proxy = ProxyConfig::default();
+        let mut rss = manager().await;
+        let mut events = rss.take_event_rx().unwrap();
+        let old = claim(&mut rss, &url).await;
+        let old_claim = old.download_claim.clone();
+        rss.queue_torrent(old, &proxy, "");
+
+        // 同源 ID、GUID 和下载地址重建，旧请求的字节也不能交给新主体。
+        assert!(rss.delete_source("s").await);
+        assert!(rss.db.rss_item("s", "g").await?.is_none());
+        let next = claim(&mut rss, &url).await;
+        let current = next.download_claim.clone();
+        let before = rss.db.rss_item("s", "g").await?.unwrap();
+        rss.queue_torrent(next, &proxy, "");
+        let late = respond(&listener, &mut events, b"d1:vi1ee").await?;
+        assert_eq!(late.plan.download_claim, old_claim);
+        let late_failure = RssTorrentOutcome {
+            plan: late.plan.clone(),
+            bytes: Vec::new(),
+            error: "late failure".into(),
+        };
+        assert!(rss.consume_torrent(late, &proxy, "").await.is_none());
+        let valid = respond(&listener, &mut events, b"d1:vi2ee").await?;
+        assert_eq!(valid.plan.download_claim, current);
+
+        let mut changed = valid.plan.clone();
+        changed.start_paused = !changed.start_paused;
+        let retargeted = RssTorrentOutcome {
+            plan: changed,
+            bytes: valid.bytes.clone(),
+            error: String::new(),
+        };
+        for rejected in [late_failure, retargeted] {
+            assert!(rss.consume_torrent(rejected, &proxy, "").await.is_none());
+        }
+        rss.fail_claim("s", "g", &old_claim).await;
+        assert!(!rss.db.rss_claim_current("s", "g", &old_claim).await?);
+        assert!(rss.db.rss_claim_current("s", "g", &current).await?);
+        let item = rss.db.rss_item("s", "g").await?.unwrap();
+        assert_eq!(item.status, before.status);
+        assert_eq!(item.reason, before.reason);
+        assert_eq!(item.task_id, before.task_id);
+
+        let delivered = rss.consume_torrent(valid, &proxy, "").await.unwrap();
+        assert_eq!(delivered.plan.download_claim, current);
+        assert_eq!(delivered.bytes, b"d1:vi2ee");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn fetch_rejects_oversized_chunked_feed_before_the_body_finishes() -> anyhow::Result<()> {
@@ -2605,7 +3179,7 @@ mod tests {
         assert!(!plan_for(&s, &untyped).is_torrent_file());
 
         let resolver = RssItemInfo {
-            link: "https://site.example/page/7".to_string(),
+            link: "https://site.example/page/7.torrent".to_string(),
             resolver_item: "ep:7".to_string(),
             ..item
         };

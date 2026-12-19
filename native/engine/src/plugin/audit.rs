@@ -315,6 +315,10 @@ impl PluginBridge for AuditingBridge {
     }
 
     fn request_retry(&self, plugin_id: &str, task_id: &str, delay_ms: u64) {
+        if super::runtime::RETRY_GENERATION.try_with(|_| ()).is_err() {
+            tracing::warn!("plugin retry rejected outside onError");
+            return;
+        }
         self.inner.request_retry(plugin_id, task_id, delay_ms);
         self.note(
             plugin_id,

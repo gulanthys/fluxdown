@@ -105,6 +105,25 @@ Grab the latest build from [**GitHub Releases**](https://github.com/zerx-lab/Flu
 | **Android** (arm64-v8a / armeabi-v7a / x86_64) | per-ABI `.apk` · universal `.apk` |
 | **NAS / Server** (headless, x64 / ARM64) | [Docker](https://ghcr.io/zerx-lab/fluxdown-server) · Synology DSM 6/7 `.spk` · QNAP `.qpkg` · OpenWrt `.apk` (25.12+) / `.ipk` · Unraid CA template · CasaOS / ZimaOS app store |
 
+### Before starting a desktop or server installation
+
+Installers, portable ZIPs, drag-and-drop apps, AppImage, deb, tar archives and NAS packages all require explicit storage registration. Installation and the Web wizard do not establish trust. Use a verified `fluxdownd` from an administrator-controlled location, never elevate a binary from a user-writable or untrusted package. For Docker use the procedure below instead.
+
+1. Stop all clients and writers, exclude older versions and other hosts, back up the data, checkpoint SQLite and close it. Resolve any remaining WAL, SHM or journal offline; do not just delete them. All writers must see the same files and locks. Use existing canonical absolute directories: `DATA` for the engine, `AGENT` for agent state, `PRODUCT` for downloads and a separate, empty, administrator-protected `CONTROL` outside all three. `AGENT` is `FLUXDOWN_AGENT_DATA_DIR` if set, otherwise `FLUXDOWN_DATA_DIR/agent` if set, otherwise the application data directory (`ProjectDirs("dev", "zerx", "FluxDown")`) plus `agent`, **not necessarily** the engine directory plus `agent`.
+2. For Windows portable mode keep the regular `portable` marker beside the executable, use `portable_data` and its `agent` child, and append `--portable` to **both** commands. First reconcile old root-level files, pending migrations and previous agent state offline. Never hide them with an empty database.
+3. Only for a confirmed new, empty installation, exclusively create a zero-byte `DATA/flux_down.db` before populating `DATA`. Never truncate an existing file. Use `fresh` for this file or a verified pre-identity FluxDown database; otherwise use the existing library UUID from trusted records. Exclusively create `CONTROL/libraries` containing exactly `FluxDown-Libraries:1` followed by one LF (no BOM). Substitute actual paths and one identity below. `--isolated` attests to the safeguards above; it does not enforce them.
+
+```text
+fluxdownd --provision-storage CONTROL DATA AGENT PRODUCT fresh|UUID --isolated [--portable]
+```
+
+4. Provisioning only stages files. Protect the control directory, index and lock names from replacement; allow the runtime account to traverse and read them, lock the fences and read/write `libraries`. As administrator, publish `CONTROL/storage.json` **without overwriting anything**. On Unix create a regular, single-link copy at `/etc/fluxdown/storage.json` (macOS: `/private/etc/fluxdown/storage.json`); the file and every parent must be root-owned, without symlinks or group/other write access. On Windows create `StorageDeployment` as `REG_SZ` under the administrator-protected **64-bit** `HKLM\SOFTWARE\FluxDown` key, using the JSON text, not its path.
+5. Verify as the service user before starting and on every upgrade. Stop on missing, damaged or changed identities, including ancestor directories; investigate offline rather than registering again or replacing the pin.
+
+```text
+fluxdownd --verify-storage DATA AGENT PRODUCT [--portable]
+```
+
 ### Browser Extension
 
 Install the extension so FluxDown takes over browser downloads automatically:
@@ -119,11 +138,25 @@ The extension connects to the desktop agent through Native Messaging. A [Tamperm
 
 The current headless service is **`fluxdown-agent --server` + `fluxdownd`**, with an embedded Web UI. The Docker image retains the name `ghcr.io/zerx-lab/fluxdown-server`.
 
-From a checkout, use the supplied [Compose configuration](docker/docker-compose.yml):
+**Docker, new installation only:** verify the image and [Compose configuration](docker/docker-compose.yml), ensure the names are unused and exclude all other writers. The administrator delivers a one-use request to the stopped **final** container. Do not use `compose run` or a helper container: the complete directory identities must match at runtime.
 
 ```shell
-docker compose -f docker/docker-compose.yml up -d
+cd docker
+mkdir downloads
+docker volume create fluxdown-data
+docker volume create fluxdown-control
+docker volume create fluxdown-pin
+docker compose create
+request=$(mktemp)
+printf 'new\n' > "$request"
+docker cp "$request" fluxdown-server:/app/provision-storage.once
+rm "$request"
+docker compose start
 ```
+
+For the **first** registration of an existing installation, follow the offline precautions above. Instead of creating data or downloads, select the original volume with `FLUXDOWN_DATA_VOLUME` (including any old Compose project prefix), keep the original download mount and prepare `/data/agent`. Grant UID/GID `65532:65532` write access to the data and downloads offline. Send the independently verified UUID instead of `new`, or `legacy` only for a verified nonempty pre-identity database. Do not use this procedure to repair a registered installation.
+
+Restarts and upgrades (`docker compose up -d`) only verify. Preserve the mounts and their identities; even recreating the container can change an ancestor. If verification fails, keep the service stopped and investigate offline. Never resend the request to bypass a failure.
 
 Open `http://<server>:17800/` and complete the first-run wizard: it asks for a one-time setup code, then lets you set an access key. For Docker, read the code from `docker logs <container>` or from `agent/setup-bootstrap` in the data volume; the Synology, fnOS and QNAP packages put `FluxDown-setup-code.txt` in the download (Public) shared folder, and OpenWrt shows it in LuCI. The key must contain 8–128 visible ASCII characters, including both a letter and a digit. Set it up on a trusted network before exposing the service; use an HTTPS reverse proxy for remote access.
 
@@ -133,7 +166,7 @@ Open `http://<server>:17800/` and complete the first-run wizard: it asks for a o
 
 - Server mode listens on `[::]:17800` (IPv4 + IPv6, falling back to `0.0.0.0` without IPv6) by default; override it with `FLUXDOWN_BIND`.
 - For unattended setup, supply `FLUXDOWN_TOKEN` through your deployment environment or secret manager, not a committed file. It initializes the key only if one has not already been set.
-- Persist `/data` for the database, logs and access key, and `/root/Downloads` for downloads. The supplied Compose file uses a named data volume and `docker/downloads/` on the host.
+- Persist `/data` (database, logs, key), `/root/Downloads` (`docker/downloads/` on the host), and two separate protected volumes: `/control` and `/etc/fluxdown` (machine pin `storage.json`). Never share them with other writers.
 - Prefer SSD/cache storage for `/data` if download disks need to sleep.
 - Native deployments must keep `fluxdown-agent` and `fluxdownd` in the same directory.
 

@@ -50,9 +50,34 @@ async fn fixture() -> (Db, DownloadManager, Arc<ImportSink>) {
     (db, manager, sink)
 }
 
+#[tokio::test]
+async fn relative_directory_rejection_is_replayed_without_reinterpreting_the_request() {
+    let (db, mut manager, _) = fixture().await;
+    let mut item = spec(0);
+    item.save_dir = "out/new".into();
+    let result = manager
+        .create_tasks_batch("relative", vec![item])
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.as_slice(),
+        [BatchItemOutcome::Rejected(
+            CreateRejection::InvalidDirectory(_)
+        )]
+    ));
+    assert_eq!(
+        manager
+            .create_tasks_batch("relative", vec![spec(0)])
+            .await
+            .unwrap(),
+        result
+    );
+    assert!(db.task_results().await.unwrap().is_empty());
+}
+
 fn occupy_five_slots(manager: &mut DownloadManager) {
     for slot in 0..5 {
-        manager.active_tasks.insert(
+        manager.runs.fixture_active().insert(
             format!("occupied-{slot}"),
             ActiveTaskEntry {
                 hls_discard: None,
@@ -114,7 +139,7 @@ async fn paused_creation_fact_matches_every_persisted_field() {
             .iter()
             .any(|event| matches!(event, EngineEvent::TasksSnapshot(_)))
     );
-    assert!(manager.active_tasks.is_empty());
+    assert!(manager.runs.active_count() == 0);
     assert!(manager.pending_queue.is_empty());
 }
 
@@ -140,7 +165,7 @@ async fn rejected_resolver_creation_never_publishes_pending_fact() {
         EngineEvent::TasksSnapshot(_) => false,
         _ => true,
     }));
-    assert!(manager.active_tasks.is_empty());
+    assert!(manager.runs.active_count() == 0);
 }
 
 #[tokio::test]
@@ -168,7 +193,7 @@ async fn queued_import_coalesces_positions_and_pause_stops_every_queued_task() {
         event,
         EngineEvent::TasksSnapshot(_) | EngineEvent::QueuePositionsChanged(_)
     )));
-    assert_eq!(manager.active_tasks.len(), 5);
+    assert_eq!(manager.runs.active_count(), 5);
     assert_eq!(manager.max_concurrent, 5);
     assert_eq!(manager.pending_queue.len(), 128);
     let queue_storage = manager.pending_queue.as_slices().0.as_ptr();
@@ -233,16 +258,12 @@ async fn queue_drain_refills_all_five_configured_slots_not_one() {
                 .expect("create queued task"),
         );
     }
-    manager.active_tasks.clear();
+    manager.runs.fixture_active().clear();
     manager.drain_queue().await;
     assert_eq!(manager.max_concurrent, 5);
-    assert_eq!(manager.active_tasks.len(), 5);
+    assert_eq!(manager.runs.active_count(), 5);
     assert_eq!(manager.pending_queue.len(), 3);
-    assert!(
-        ids[..5]
-            .iter()
-            .all(|id| manager.active_tasks.contains_key(id))
-    );
+    assert!(ids[..5].iter().all(|id| manager.runs.active(id)));
     assert_eq!(
         manager.pending_queue.front().expect("pending head").task_id,
         ids[5]
@@ -529,6 +550,39 @@ async fn rejected_items_keep_their_slot_and_do_not_abort_the_batch() {
         .await
         .expect("replay");
     assert_eq!(replay, outcomes);
+}
+
+#[tokio::test]
+async fn body_cannot_be_dropped_by_method_normalization_or_url_dedup() {
+    let (db, mut manager, _) = fixture().await;
+    db.set_config("dedup_same_url", "1").await.unwrap();
+    let mut specs = vec![rich_spec(0)];
+    for method in [
+        None,
+        Some("get"),
+        Some(" HEAD "),
+        Some("OPTIONS"),
+        Some("bad method"),
+    ] {
+        specs.push(NewTaskSpec {
+            method: method.map(str::to_owned),
+            body: Some(crate::downloader::CapturedRequestBody::Urlencoded { raw: "a=1".into() }),
+            ..rich_spec(0)
+        });
+    }
+    let outcomes = manager
+        .create_tasks_batch("body-method", specs)
+        .await
+        .unwrap();
+    assert!(matches!(outcomes[0], BatchItemOutcome::Created(_)));
+    assert_eq!(outcomes.len(), 6);
+    for outcome in &outcomes[1..] {
+        assert!(matches!(
+            outcome,
+            BatchItemOutcome::Rejected(CreateRejection::InvalidBody(_))
+        ));
+    }
+    assert_eq!(db.load_all_tasks().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

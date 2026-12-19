@@ -18,6 +18,7 @@ mod egress_routing;
 mod example_plugins;
 mod fxplug_install;
 mod hls_live_recording;
+mod managed_store;
 mod max_range_bytes;
 mod multi_cdn;
 mod net_measure;
@@ -44,6 +45,8 @@ mod proxy_switch;
 mod realtest;
 mod rss_pipeline;
 mod site_auth_flow;
+#[path = "../../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
 mod task_referrer_snapshot;
 mod tls_client_hello;
 mod unattended_selection;

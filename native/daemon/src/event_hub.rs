@@ -543,9 +543,8 @@ impl RuntimeAccounting {
             if is_active(task.status) && !is_active(previous) {
                 sample.last_at = Some(now);
             }
-            if !is_active(task.status) {
-                sample.transfer_measured = false;
-            }
+            // A row snapshot can overtake the reporter's final progress frame.
+            // Only the ordered terminal frame or an explicit handoff ends measurement.
             Some(previous)
         } else {
             self.tasks.insert(
@@ -581,9 +580,6 @@ impl RuntimeAccounting {
                     sample.downloaded = sample.downloaded.max(task.downloaded_bytes);
                 }
                 sample.uploaded = sample.uploaded.max(task.uploaded_bytes);
-                if !is_active(task.status) {
-                    sample.transfer_measured = false;
-                }
             } else {
                 self.tasks.insert(
                     task.task_id.clone(),
@@ -1117,6 +1113,10 @@ impl fluxdown_engine::events::EventSink for DaemonEngineEventSink {
                     .collect(),
                 error,
             },
+            EngineEvent::WebhookDeliveriesCleared => {
+                self.0.publish(DaemonEvent::WebhooksCleared);
+                return;
+            }
             EngineEvent::WebhookDeliveriesChanged(deliveries) => {
                 WsServerMsg::WebhookDeliveriesChanged {
                     deliveries: deliveries
@@ -1344,24 +1344,25 @@ mod tests {
         };
         assert_eq!(groups[0].name, "Collection");
 
-        sink.emit(EngineEvent::WebhookDeliveriesChanged(vec![
-            fluxdown_engine::webhook::WebhookDelivery {
-                delivery_id: "delivery-1".into(),
-                timestamp_ms: 1,
-                event: "task.completed".into(),
-                endpoint_id: String::new(),
-                endpoint_name: String::new(),
-                url: String::new(),
-                request_headers: String::new(),
-                request_body: String::new(),
-                status_code: 200,
-                response_body: String::new(),
-                latency_ms: 1,
-                attempts: 1,
-                success: true,
-                error: String::new(),
-            },
-        ]));
+        let delivery = |id: &str| fluxdown_engine::webhook::WebhookDelivery {
+            delivery_id: id.into(),
+            timestamp_ms: 1,
+            event: "task.completed".into(),
+            endpoint_id: String::new(),
+            endpoint_name: String::new(),
+            url: String::new(),
+            request_headers: String::new(),
+            request_body: String::new(),
+            status_code: 200,
+            response_body: String::new(),
+            latency_ms: 1,
+            attempts: 1,
+            success: true,
+            error: String::new(),
+        };
+        sink.emit(EngineEvent::WebhookDeliveriesChanged(vec![delivery(
+            "delivery-1",
+        )]));
         let frame = subscriber
             .try_recv()
             .expect("subscriber receives delivery change");
@@ -1371,6 +1372,26 @@ mod tests {
             panic!("deliveries must use the domain event consumed by live settings");
         };
         assert_eq!(deliveries[0].delivery_id, "delivery-1");
+
+        sink.emit(EngineEvent::WebhookDeliveriesCleared);
+        sink.emit(EngineEvent::WebhookDeliveriesChanged(vec![delivery(
+            "delivery-2",
+        )]));
+        sink.emit(EngineEvent::WebhookDeliveriesChanged(Vec::new()));
+        assert!(matches!(
+            &subscriber.try_recv().unwrap().event,
+            fluxdown_protocol::ServiceEvent::Daemon(DaemonEvent::WebhooksCleared)
+        ));
+        assert!(matches!(
+            &subscriber.try_recv().unwrap().event,
+            fluxdown_protocol::ServiceEvent::Daemon(DaemonEvent::WebhooksChanged(delta))
+                if delta[0].delivery_id == "delivery-2"
+        ));
+        let SnapshotBody::Daemon(snapshot) = hub.wire_snapshot().body else {
+            panic!("daemon snapshot expected");
+        };
+        assert_eq!(snapshot.webhook_deliveries.len(), 1);
+        assert_eq!(snapshot.webhook_deliveries[0].delivery_id, "delivery-2");
     }
 
     #[test]
@@ -2040,6 +2061,26 @@ mod tests {
         );
         accounting.apply(&traffic_progress("hls", 1, 6 * MIB, 0), start);
         assert_eq!(accounting.window_bytes().0, 3 * MIB);
+    }
+
+    #[test]
+    fn snapshots_cannot_end_input_measurement_before_queued_terminal_progress() {
+        let now = std::time::Instant::now();
+        for full in [false, true] {
+            let mut accounting = super::RuntimeAccounting::new(&[traffic_task("a", 1, 0, 0)], now);
+            accounting.transfer_baseline("a", 100);
+            accounting.record_transfer("a", 5, now);
+            let stopped = traffic_task("a", 3, 105, 0);
+            if full {
+                accounting.reconcile(&[stopped]);
+            } else {
+                accounting.apply(&DaemonEvent::TaskChanged(stopped), now);
+            }
+            accounting.apply(&traffic_progress("a", 3, 800, 0), now);
+            assert_eq!(accounting.window_bytes().0, 5);
+            accounting.apply(&traffic_progress("a", 1, 803, 0), now);
+            assert_eq!(accounting.window_bytes().0, 8);
+        }
     }
 
     #[test]

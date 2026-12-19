@@ -54,7 +54,7 @@ impl WindowsVolumeBarrier {
 }
 
 /// Check the filesystem prerequisite for local NTFS write-through renames.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "bt"))]
 pub(crate) fn require_local_ntfs(dir: &Path) -> io::Result<()> {
     with_local_volume(dir, |dir, _| require_ntfs(dir))
 }
@@ -65,10 +65,24 @@ pub(crate) fn require_local_ntfs(dir: &Path) -> io::Result<()> {
 /// that are publishing newly written content must flush that content separately.
 #[cfg(windows)]
 pub(crate) fn open_rename_file(path: &Path) -> io::Result<std::fs::File> {
+    open_ntfs_file(path, windows_sys::Win32::Storage::FileSystem::DELETE)
+}
+
+/// A data barrier requires GENERIC_WRITE. Request DELETE only if the same
+/// handle is also going to transfer the staged name.
+#[cfg(windows)]
+pub(crate) fn open_publication_file(path: &Path, rename: bool) -> io::Result<std::fs::File> {
+    use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::DELETE};
+
+    open_ntfs_file(path, GENERIC_WRITE | if rename { DELETE } else { 0 })
+}
+
+#[cfg(windows)]
+fn open_ntfs_file(path: &Path, access: u32) -> io::Result<std::fs::File> {
     use std::os::windows::fs::MetadataExt as _;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let file = open_rename_entry(path, 0)?;
+    let file = open_entry(path, 0, access)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -95,10 +109,10 @@ pub(crate) fn open_rename_directory(path: &Path) -> io::Result<std::fs::File> {
 pub(crate) fn open_rename_stage(path: &Path) -> io::Result<(std::fs::File, bool)> {
     use std::os::windows::fs::{FileTypeExt as _, MetadataExt as _};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     };
 
-    let file = open_rename_entry(path, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let file = open_entry(path, FILE_FLAG_BACKUP_SEMANTICS, DELETE)?;
     let metadata = file.metadata()?;
     let link = metadata.file_type().is_symlink_dir();
     if !link
@@ -111,18 +125,18 @@ pub(crate) fn open_rename_stage(path: &Path) -> io::Result<(std::fs::File, bool)
 }
 
 #[cfg(windows)]
-fn open_rename_entry(path: &Path, flags: u32) -> io::Result<std::fs::File> {
+fn open_entry(path: &Path, flags: u32, access: u32) -> io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
     };
 
     rename_leaf(path)?;
     // Prevent changing or replacing this leaf between verification and rename.
     // FileRenameInfo itself requires DELETE access.
     std::fs::OpenOptions::new()
-        .access_mode(GENERIC_READ | DELETE)
+        .access_mode(GENERIC_READ | access)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
         .open(path)
@@ -268,7 +282,7 @@ fn require_ntfs(file: &std::fs::File) -> io::Result<()> {
 
 /// The directory-entry-based file IDs of these filesystems can change
 /// during rename. Do not use metadata as an identity on unknown volumes.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "bt"))]
 pub(crate) fn rename_can_change_file_id(dir: &Path) -> io::Result<bool> {
     with_local_volume(dir, |file, _| {
         let fs_name = filesystem_name(file)?;
@@ -285,7 +299,7 @@ pub(crate) fn rename_can_change_file_id(dir: &Path) -> io::Result<bool> {
 
 /// Unlink the exact file opened and verified by the caller. The handle's
 /// DELETE access is retained until the disposition is installed.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "bt"))]
 pub(crate) fn delete_open_file(file: std::fs::File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -328,6 +342,18 @@ fn with_local_volume<T>(
         return Err(io::ErrorKind::NotADirectory.into());
     }
     with_volume_guid(&dir, |name| use_volume(&dir, name))
+}
+
+#[cfg(windows)]
+pub(crate) fn require_same_volume(left: &std::fs::File, right: &std::fs::File) -> io::Result<()> {
+    with_volume_guid(left, |first| {
+        with_volume_guid(right, |second| {
+            if first != second {
+                return Err(io::ErrorKind::CrossesDevices.into());
+            }
+            Ok(())
+        })
+    })
 }
 
 #[cfg(windows)]

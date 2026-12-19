@@ -314,9 +314,16 @@ impl Dirs {
     }
 
     fn config(&self) -> LocalHostConfig {
+        std::fs::create_dir_all(self.data()).unwrap();
+        let dir = fluxdown_storage_guard::open_directory(&self.data()).unwrap();
+        let (data_device, data_object) = fluxdown_storage_guard::identity(&dir).unwrap();
         LocalHostConfig {
             data_dir: self.data().display().to_string(),
+            data_device,
+            data_object,
             external_log_dir: None,
+            external_log_device: None,
+            external_log_object: None,
             save_dir: self.save().display().to_string(),
             platform: "test".to_owned(),
             device_name: None,

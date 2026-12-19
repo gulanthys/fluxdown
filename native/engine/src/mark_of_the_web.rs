@@ -12,97 +12,216 @@
 //! 改组策略后无需重启。
 //!
 //! 标记不改变文件内容，对 BT 做种 / 续传无影响。所有失败（FAT/exFAT 不支持
-//! ADS、只读介质、`xattr` 缺失）只记日志，绝不影响任务完成状态。
+//! ADS、只读介质、扩展属性不可用）会报告给调用方，不撤销已完成的任务。
 //!
-//! NTFS 时间戳属于文件而非流：写 `Zone.Identifier` 会把主文件修改时间刷成当前
-//! 时间。开启「使用服务器文件时间」的任务由调用方传 `keep_mtime`，写流后在同一
-//! 句柄上回写原修改时间（显式设置后句柄关闭也不会再刷新）；未开启时不多做任何
-//! 系统调用，大量小文件 / BT 目录不受影响。macOS 扩展属性只改 ctime，无需处理。
+//! NTFS 时间戳属于文件而非流。交付时已选定服务器时间或本地时间，两者都是
+//! 交付版本的一部分。写 ADS 后须在同一流句柄上恢复它，不能把写流时间登记为
+//! 新版本。macOS 扩展属性只改 ctime。
 
-use std::path::{Path, PathBuf};
-
-use crate::logger::log_info;
-
-/// 目录产物（BT 多文件）最多标记的文件数，防止超大种子拖住后台任务。
+use crate::file_hash::PersistentFileVersion;
 #[cfg(any(windows, target_os = "macos"))]
-const MAX_MARKED_FILES: usize = 50_000;
+use crate::logger::log_info;
+use std::path::PathBuf;
 
-/// 后台为 `path`（文件或目录）写入来源标记；立即返回，不阻塞调用方。
-///
-/// `host_url` 为下载源地址、`referrer` 为来源页（均可为空）。目录会被递归展开，
-/// 符号链接不跟随。`keep_mtime` 为 `true` 时标记不得改变文件修改时间（已设为
-/// 服务器时间的产物）；仅 Windows 需要额外回写。
-pub fn spawn_mark_downloaded(
-    path: PathBuf,
+#[cfg(feature = "bt")]
+pub(crate) fn mark_torrent(
+    files: Vec<Candidate>,
+    host_url: &str,
+    referrer: &str,
+) -> std::io::Result<Vec<(PathBuf, PersistentFileVersion)>> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (files, host_url, referrer);
+        Ok(Vec::new())
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    mark_files(files, host_url, referrer, |path, version| (path, version))
+}
+
+pub(crate) fn spawn_mark_downloaded(
+    files: Vec<Candidate>,
     host_url: String,
     referrer: String,
-    keep_mtime: bool,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if !cfg!(any(windows, target_os = "macos")) {
-        return None;
+    _keep_mtime: bool,
+    reservations: Vec<crate::temp_file_guard::TempFileGuard>,
+) -> Option<tokio::task::JoinHandle<std::io::Result<Vec<PersistentFileVersion>>>> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (files, host_url, referrer, reservations);
+        None
     }
-    Some(tokio::spawn(async move {
-        let collected = tokio::task::spawn_blocking(move || {
-            if !platform::policy_allows_marking() {
-                return Vec::new();
-            }
-            collect_files(&path)
-        })
-        .await;
-        let files = match collected {
-            Ok(files) => files,
-            Err(e) => {
-                log_info!("[motw] collect files failed: {e}");
-                return;
-            }
-        };
-        if files.is_empty() {
-            return;
-        }
-        platform::apply(files, host_url, referrer, keep_mtime).await;
+    #[cfg(any(windows, target_os = "macos"))]
+    Some(tokio::task::spawn_blocking(move || {
+        // Dropping the async waiter cannot stop an already-running OS write.
+        let _reservations = reservations;
+        mark_files(files, &host_url, &referrer, |_, version| version)
     }))
 }
 
-/// 展开目标：文件 → 自身；目录 → 其下全部普通文件（不跟随符号链接）。
-#[cfg(any(windows, target_os = "macos", test))]
-fn collect_files(path: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return out;
+// Return only a complete, ordered receipt. Independent siblings still get their
+// mark if another member has gone stale, but a partial set cannot refresh a proof.
+#[cfg(any(windows, target_os = "macos"))]
+fn mark_files<T>(
+    files: Vec<Candidate>,
+    host_url: &str,
+    referrer: &str,
+    receipt: impl Fn(PathBuf, PersistentFileVersion) -> T,
+) -> std::io::Result<Vec<T>> {
+    if !platform::policy_allows_marking() {
+        return Ok(Vec::new());
+    }
+    #[cfg(windows)]
+    let value = zone_identifier_content(host_url, referrer);
+    #[cfg(target_os = "macos")]
+    let value = {
+        let _ = (host_url, referrer);
+        quarantine_value(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(std::io::Error::other)?
+                .as_secs(),
+        )
     };
-    if meta.is_file() {
-        out.push(path.to_path_buf());
-        return out;
-    }
-    if !meta.is_dir() {
-        return out;
-    }
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                stack.push(entry.path());
-            } else if file_type.is_file() {
-                out.push(entry.path());
-                #[cfg(any(windows, target_os = "macos"))]
-                if out.len() >= MAX_MARKED_FILES {
-                    return out;
-                }
+    let mut marked = Vec::with_capacity(files.len());
+    let mut first_error = None;
+    for candidate in files {
+        #[cfg(windows)]
+        let result = candidate
+            .mark_with(|file| platform::write_zone_identifier(file, &candidate.path, &value));
+        #[cfg(target_os = "macos")]
+        let result = candidate.mark_with(|file| platform::mark(file, &value));
+        match result {
+            Ok(version) => marked.push(receipt(candidate.path, version)),
+            Err(error) => {
+                log_info!(
+                    "[motw] marking {} failed: {error}",
+                    candidate.path.display()
+                );
+                first_error.get_or_insert(error);
             }
         }
     }
-    out
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(marked),
+    }
 }
 
-#[cfg(not(any(windows, target_os = "macos", test)))]
-fn collect_files(_path: &Path) -> Vec<PathBuf> {
-    Vec::new()
+// Keep snapshots, not thousands of open handles. A deferred metadata write
+// must still address the exact object and version seen by the collector.
+pub(crate) struct Candidate {
+    pub(crate) path: PathBuf,
+    version: PersistentFileVersion,
+    digest: Option<[u8; 32]>,
+}
+
+impl Candidate {
+    pub(crate) fn new(path: PathBuf, version: PersistentFileVersion) -> Self {
+        Self {
+            path,
+            version,
+            digest: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn capture(path: PathBuf) -> std::io::Result<Self> {
+        let file = fluxdown_storage_guard::open_regular(&path)?;
+        Ok(Self::new(path, PersistentFileVersion::of(&file)?))
+    }
+
+    pub(crate) fn prepare_mark(&mut self) -> std::io::Result<[u8; 32]> {
+        let pinned = self.open()?;
+        let digest = content_digest(&pinned, self.version.len())?;
+        self.open()?;
+        self.digest = Some(digest);
+        Ok(digest)
+    }
+
+    // Reconcile only the original object, without issuing another attribute write.
+    pub(crate) fn reconcile_mark(
+        &self,
+        expected: &[u8; 32],
+    ) -> std::io::Result<PersistentFileVersion> {
+        let pinned = fluxdown_storage_guard::open_regular(&self.path)?;
+        let current = PersistentFileVersion::of(&pinned)?;
+        if !self.version.same_after_rename(&current)
+            || content_digest(&pinned, current.len())? != *expected
+            || PersistentFileVersion::of(&fluxdown_storage_guard::open_regular(&self.path)?)?
+                != current
+        {
+            return Err(std::io::Error::other("unconfirmed metadata write"));
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
+        let file = fluxdown_storage_guard::open_regular(&self.path)?;
+        if PersistentFileVersion::of(&file)? != self.version {
+            return Err(std::io::Error::other("metadata target changed"));
+        }
+        Ok(file)
+    }
+
+    #[cfg(any(windows, target_os = "macos", all(test, unix)))]
+    fn mark_with(
+        &self,
+        write: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<PersistentFileVersion> {
+        #[cfg(windows)]
+        let content_guard = platform::deny_content_writes(&self.path)?;
+        let pinned = self.open()?;
+        #[cfg(windows)]
+        if !crate::file_hash::same_file(&content_guard, &pinned)? {
+            return Err(std::io::Error::other("metadata guard target changed"));
+        }
+
+        // Windows excludes content writers above. On macOS the attribute write
+        // itself changes ctime, masking in-place edits that restore mtime.
+        #[cfg(unix)]
+        let before = match self.digest {
+            Some(digest) => digest,
+            None => {
+                let digest = content_digest(&pinned, self.version.len())?;
+                self.open()?;
+                digest
+            }
+        };
+
+        write(&pinned)?;
+        let version = PersistentFileVersion::of(&pinned)?;
+        if !self.version.same_after_rename(&version) {
+            return Err(std::io::Error::other(
+                "metadata target changed during marking",
+            ));
+        }
+        #[cfg(unix)]
+        if content_digest(&pinned, version.len())? != before {
+            return Err(std::io::Error::other("content changed during marking"));
+        }
+        // Check the exact post-write stamp *after* reading the content, not a
+        // newer version sampled from the path after the handle was released.
+        let current = fluxdown_storage_guard::open_regular(&self.path)?;
+        if PersistentFileVersion::of(&current)? != version {
+            return Err(std::io::Error::other(
+                "metadata target changed during marking",
+            ));
+        }
+        Ok(version)
+    }
+}
+
+fn content_digest(mut file: &std::fs::File, len: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Seek as _};
+
+    file.rewind()?;
+    let mut digest = Sha256::new();
+    // Never follow a concurrent append beyond the authorized snapshot.
+    if std::io::copy(&mut file.take(len), &mut digest)? != len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(digest.finalize().into())
 }
 
 /// 只接受 http(s)/ftp URL 写入标记，剥掉内嵌凭据与控制字符（ADS 内容按行解析，
@@ -168,8 +287,12 @@ fn quarantine_value(now_secs: u64) -> String {
 
 #[cfg(windows)]
 mod platform {
-    use super::{Path, PathBuf, log_info, zone_identifier_content, zone_information_allowed};
+    use super::{log_info, zone_information_allowed};
+    use std::fs::File;
     use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
@@ -207,120 +330,80 @@ mod platform {
         }
     }
 
-    pub(super) async fn apply(
-        files: Vec<PathBuf>,
-        host_url: String,
-        referrer: String,
-        keep_mtime: bool,
-    ) {
-        let result = tokio::task::spawn_blocking(move || {
-            let content = zone_identifier_content(&host_url, &referrer);
-            for file in &files {
-                if let Err(e) = write_zone_identifier(file, &content, keep_mtime) {
-                    log_info!("[motw] Zone.Identifier failed for {}: {e}", file.display());
-                }
-            }
-        })
-        .await;
-        if let Err(e) = result {
-            log_info!("[motw] mark task failed: {e}");
-        }
+    // NTFS sharing modes are per stream: protect the unnamed data stream from
+    // writes and deletion without denying the marker access to its own ADS.
+    pub(super) fn deny_content_writes(path: &Path) -> std::io::Result<File> {
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
     }
 
-    /// 写入 `<file>:Zone.Identifier`；`keep_mtime` 时写前取主文件修改时间，写后在
-    /// 同一流句柄上回写。修改时间读取 / 回写失败只记日志：来源标记优先于时间戳。
     pub(super) fn write_zone_identifier(
-        file: &Path,
+        pinned: &File,
+        path: &Path,
         content: &str,
-        keep_mtime: bool,
     ) -> std::io::Result<()> {
-        let original = if keep_mtime {
-            match std::fs::metadata(file).and_then(|meta| meta.modified()) {
-                Ok(modified) => Some(modified),
-                Err(e) => {
-                    log_info!(
-                        "[motw] read mtime of {} failed, server time may be lost: {e}",
-                        file.display()
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let mut stream = file.as_os_str().to_owned();
+        let original = pinned.metadata()?.modified()?;
+        let mut stream = path.as_os_str().to_owned();
         stream.push(":Zone.Identifier");
-        let mut ads = std::fs::File::create(PathBuf::from(stream))?;
-        ads.write_all(content.as_bytes())?;
-        if let Some(modified) = original
-            && let Err(e) = ads.set_times(std::fs::FileTimes::new().set_modified(modified))
+        let mut ads = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(stream)?;
+        if fluxdown_storage_guard::single_identity(pinned)?
+            != fluxdown_storage_guard::single_identity(&ads)?
         {
-            log_info!(
-                "[motw] restore mtime of {} failed, server time lost: {e}",
-                file.display()
-            );
+            return Err(std::io::Error::other(
+                "metadata stream belongs to another file",
+            ));
         }
-        Ok(())
+        // A partial write or even truncation can already have changed mtime.
+        let written = ads
+            .set_len(0)
+            .and_then(|()| ads.write_all(content.as_bytes()));
+        if let Err(restore) = ads.set_modified(original) {
+            if let Err(write) = written {
+                return Err(std::io::Error::other(format!(
+                    "write Zone.Identifier: {write}; restore mtime: {restore}"
+                )));
+            }
+            return Err(restore);
+        }
+        written
     }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{PathBuf, log_info, quarantine_value};
+    use std::os::fd::AsRawFd as _;
 
     /// macOS 没有关闭隔离标记的系统策略。
     pub(super) fn policy_allows_marking() -> bool {
         true
     }
 
-    /// 单次 `xattr` 调用处理的文件数（避免超长命令行，又不为每个文件起一个进程）。
-    const BATCH: usize = 200;
-
-    pub(super) async fn apply(
-        files: Vec<PathBuf>,
-        _host_url: String,
-        _referrer: String,
-        _keep_mtime: bool,
-    ) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let value = quarantine_value(now);
-        for chunk in files.chunks(BATCH) {
-            let mut cmd = tokio::process::Command::new("/usr/bin/xattr");
-            crate::proc::no_console_window(&mut cmd);
-            cmd.arg("-w").arg("com.apple.quarantine").arg(&value);
-            for file in chunk {
-                cmd.arg(file);
-            }
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
-            match cmd.status().await {
-                Ok(status) if status.success() => {}
-                Ok(status) => log_info!("[motw] xattr exited with {status}"),
-                Err(e) => log_info!("[motw] xattr spawn failed: {e}"),
-            }
+    pub(super) fn mark(file: &std::fs::File, value: &str) -> std::io::Result<()> {
+        // SAFETY: the verified descriptor stays live through the synchronous call,
+        // the attribute name is NUL-terminated and value covers exactly len bytes.
+        let result = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"com.apple.quarantine".as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-mod platform {
-    use super::PathBuf;
-
-    pub(super) fn policy_allows_marking() -> bool {
-        false
-    }
-
-    pub(super) async fn apply(
-        _files: Vec<PathBuf>,
-        _host_url: String,
-        _referrer: String,
-        _keep_mtime: bool,
-    ) {
+        Ok(())
     }
 }
 
@@ -369,75 +452,218 @@ mod tests {
         assert_eq!(quarantine_value(255), "0081;ff;FluxDown;");
     }
 
-    /// NTFS 写 ADS 会刷新主文件修改时间：开启服务器时间（keep_mtime）必须原样保留
-    /// 已设好的服务器时间；未开启时不回写，修改时间为标记时刻。
     #[cfg(windows)]
     #[test]
-    fn zone_identifier_keeps_mtime_only_when_requested() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "fluxdown_motw_mtime_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root)?;
-        // 2020-01-01T00:00:00Z，模拟已落地的服务器 Last-Modified。
+    fn zone_identifier_preserves_delivery_time_and_excludes_content_writers() -> std::io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
         let server_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
-        for (keep_mtime, name) in [(true, "keep.bin"), (false, "plain.bin")] {
-            let file = root.join(name);
-            std::fs::write(&file, b"payload")?;
-            std::fs::File::options()
-                .write(true)
-                .open(&file)?
-                .set_times(std::fs::FileTimes::new().set_modified(server_time))?;
-
-            platform::write_zone_identifier(&file, "[ZoneTransfer]\r\nZoneId=3\r\n", keep_mtime)?;
-
-            let mtime = std::fs::metadata(&file)?.modified()?;
-            if keep_mtime {
-                assert_eq!(mtime, server_time, "keep_mtime 必须保留服务器时间");
-            } else {
-                assert!(mtime > server_time, "未开启时不得回写服务器时间");
+        for (server, name) in [(true, "keep.bin"), (false, "plain.bin")] {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"payload")?;
+            if server {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)?
+                    .set_modified(server_time)?;
             }
-            let mut stream = file.as_os_str().to_owned();
+            let before = std::fs::metadata(&path)?.modified()?;
+            let target = Candidate::capture(path.clone())?;
+            let version = target.mark_with(|file| {
+                assert!(std::fs::File::options().write(true).open(&path).is_err());
+                platform::write_zone_identifier(file, &path, "[ZoneTransfer]\r\nZoneId=3\r\n")
+            })?;
+            assert_eq!(std::fs::metadata(&path)?.modified()?, before);
+            assert_eq!(Candidate::capture(path.clone())?.version, version);
+            assert_eq!(std::fs::read(&path)?, b"payload");
+            let mut stream = path.into_os_string();
             stream.push(":Zone.Identifier");
-            assert!(std::fs::read_to_string(PathBuf::from(stream))?.contains("ZoneId=3"));
-        }
-        if let Err(error) = std::fs::remove_dir_all(&root)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("best-effort test directory cleanup: {error}");
+            assert!(std::fs::read_to_string(stream)?.contains("ZoneId=3"));
         }
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn collect_files_expands_directories_and_skips_symlinks_free_paths() {
-        let root = std::env::temp_dir().join(format!(
-            "fluxdown_motw_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let nested = root.join("sub");
-        assert!(std::fs::create_dir_all(&nested).is_ok());
-        assert!(std::fs::write(root.join("a.bin"), b"a").is_ok());
-        assert!(std::fs::write(nested.join("b.bin"), b"b").is_ok());
+    fn moved_during_marking_cannot_certify_the_replacement() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("output");
+        let saved = root.path().join("moved");
+        std::fs::write(&path, b"first")?;
+        let target = Candidate::capture(path.clone())?;
+        let result = target.mark_with(|pinned| {
+            std::fs::rename(&path, &saved)?;
+            std::fs::write(&path, b"other")?;
+            assert!(crate::file_hash::same_file(
+                pinned,
+                &std::fs::File::open(&saved)?
+            )?);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path)?, b"other");
+        assert_eq!(std::fs::read(saved)?, b"first");
+        Ok(())
+    }
 
-        let mut files = collect_files(&root);
-        files.sort();
-        assert_eq!(files, vec![root.join("a.bin"), nested.join("b.bin")]);
-        assert_eq!(collect_files(&root.join("a.bin")), vec![root.join("a.bin")]);
-        assert!(collect_files(&root.join("missing")).is_empty());
+    #[cfg(unix)]
+    #[test]
+    fn failed_mark_or_changed_content_cannot_issue_a_version() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("output");
+        std::fs::write(&path, b"first")?;
+        let target = Candidate::capture(path.clone())?;
+        let failed = target.mark_with(|_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(
+            failed.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
 
-        if let Err(error) = std::fs::remove_dir_all(&root)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("best-effort test directory cleanup: {error}");
+        let changed = target.mark_with(|_| {
+            std::fs::write(&path, b"other")?;
+            std::fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH)
+        });
+        assert!(changed.is_err());
+        assert_eq!(std::fs::read(&path)?, b"other");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_mtime_cannot_certify_an_in_place_rewrite() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("output");
+        std::fs::write(&path, b"first")?;
+        let target = Candidate::capture(path.clone())?;
+        let result = target.mark_with(|pinned| {
+            let modified = pinned.metadata()?.modified()?;
+            let writer = std::fs::File::options().write(true).open(&path)?;
+            std::os::unix::fs::FileExt::write_all_at(&writer, b"other", 0)?;
+            writer.set_modified(modified)
+        });
+        let current = Candidate::capture(path.clone())?;
+        assert!(target.version.same_after_rename(&current.version));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path)?, b"other");
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn deferred_mark_rejects_same_size_replacement_and_hard_links() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("output");
+        std::fs::write(&file, b"first")?;
+        let target = Candidate::capture(file.clone())?;
+        std::fs::rename(&file, root.path().join("saved"))?;
+        std::fs::write(&file, b"other")?;
+        assert!(target.open().is_err());
+        std::fs::hard_link(&file, root.path().join("alias"))?;
+        assert!(Candidate::capture(file.clone()).is_err());
+        assert_eq!(std::fs::read(file)?, b"other");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn deferred_quarantine_marks_only_unchanged_delivery_members() -> anyhow::Result<()> {
+        use std::process::Command;
+
+        let root = tempfile::tempdir()?;
+        let video = root.path().join("clip.mp4");
+        let audio = root.path().join("clip.m4a");
+        let extra = root.path().join("clip.srt");
+        std::fs::write(&video, b"video")?;
+        std::fs::write(&audio, b"audio")?;
+
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let url = "https://example.org/clip.mp4";
+        let base = root.path().to_str().unwrap();
+        db.insert_task("clip", url, "clip.mp4", base, 1, 0, "", "", "", 1)
+            .await?;
+        sqlx::query("UPDATE tasks SET audio_output_name='clip.m4a' WHERE id='clip'")
+            .execute(db.pool())
+            .await?;
+        let run = db.claim_run("clip", 1).await?;
+        let proof = run.delivery_members("clip").await?;
+        run.seal_delivery("clip", &proof).await?;
+        run.complete_transfer("clip", 10).await?;
+        run.release_run().await?;
+
+        std::fs::write(&extra, b"local")?;
+        let members = db.source_mark_members("clip").await?;
+        db.close().await;
+        // 候选已交给异步标记器；首件被等长替换，不应连带跳过原音轨。
+        std::fs::rename(&video, root.path().join("original"))?;
+        std::fs::write(&video, b"other")?;
+        spawn_mark_downloaded(members, url.into(), String::new(), false, Vec::new())
+            .expect("macOS must schedule quarantine")
+            .await?
+            .expect_err("partial marking must not produce a delivery receipt");
+
+        for path in [&video, &extra] {
+            let attrs = Command::new("/usr/bin/xattr").arg(path).output()?;
+            assert!(attrs.status.success(), "cannot list attributes of {path:?}");
+            assert!(
+                !String::from_utf8_lossy(&attrs.stdout)
+                    .lines()
+                    .any(|name| name == "com.apple.quarantine"),
+                "unexpected quarantine on {path:?}"
+            );
         }
+        let attr = Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&audio)
+            .output()?;
+        assert!(attr.status.success());
+        let value = std::str::from_utf8(&attr.stdout)?.trim();
+        assert!(value.starts_with("0081;") && value.ends_with(";FluxDown;"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn deferred_quarantine_returns_pinned_versions_in_delivery_order() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let primary = root.path().join("video");
+        let audio = root.path().join("audio");
+        std::fs::write(&primary, b"video")?;
+        std::fs::write(&audio, b"audio")?;
+        let members = vec![
+            Candidate::capture(primary.clone())?,
+            Candidate::capture(audio.clone())?,
+        ];
+        let versions =
+            spawn_mark_downloaded(members, String::new(), String::new(), false, Vec::new())
+                .expect("macOS must schedule quarantine")
+                .await??;
+        assert_eq!(
+            versions,
+            [
+                Candidate::capture(primary)?.version,
+                Candidate::capture(audio)?.version,
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quarantine_written_to_pinned_file_preserves_contents() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("output");
+        std::fs::write(&file, b"download")?;
+        let target = Candidate::capture(file.clone())?;
+        let value = quarantine_value(255);
+        let version = target.mark_with(|pinned| platform::mark(pinned, &value))?;
+        assert_eq!(Candidate::capture(file.clone())?.version, version);
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), value);
+        assert_eq!(std::fs::read(file)?, b"download");
+        Ok(())
     }
 }

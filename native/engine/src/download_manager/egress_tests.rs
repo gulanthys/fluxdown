@@ -186,7 +186,7 @@ async fn failover_pending_after_transport_error(auto_route: &str, override_url: 
     db.set_task_auto_route(&id, auto_route)
         .await
         .expect("route label");
-    manager.active_tasks.insert(
+    manager.runs.fixture_active().insert(
         id.clone(),
         ActiveTaskEntry {
             hls_discard: None,
@@ -200,7 +200,7 @@ async fn failover_pending_after_transport_error(auto_route: &str, override_url: 
         },
     );
     manager
-        .handle_task_done(&TaskDone {
+        .on_task_done(&TaskDone {
             task_id: id.clone(),
             generation: 1,
             phase: TaskDonePhase::Finished,

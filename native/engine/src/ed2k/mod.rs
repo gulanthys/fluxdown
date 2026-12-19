@@ -5,7 +5,7 @@
 //! - [`link`] —— `ed2k://` 链接解析（纯字符串）。
 //!
 //! 后续阶段扩充：`proto`（帧编解码）、`server`（找源）、`peer`（块下载）、
-//! 编排入口 `run_ed2k_download` 与终验 `finalize_and_verify`。
+//! 编排入口 `run_ed2k_download` 与 `storage` 的固定对象、检查点及终验。
 
 pub mod client;
 pub mod hash;
@@ -18,13 +18,14 @@ mod proxy;
 pub mod server;
 pub mod server_subscription;
 pub mod status;
+mod storage;
 pub mod upnp;
 
 #[cfg(test)]
 pub mod testutil;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -35,7 +36,7 @@ use tokio::task::JoinSet;
 use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::{DownloadError, DownloadParams, ProgressUpdate, SegmentProgressInfo};
 use crate::ed2k::client::{ClientConfig, Ed2kClient, Source, shared_client};
-use crate::ed2k::link::{Ed2kLink, parse_ed2k_link};
+use crate::ed2k::link::parse_ed2k_link;
 use crate::ed2k::peer::PeerSession;
 use crate::ed2k::server::{PeerAddr, parse_server_list};
 use crate::ed2k::status::{
@@ -47,7 +48,7 @@ use crate::transfer_activity::{TaskRuntime, TaskSegment, TransferTracker};
 
 /// 块下载失败时携带失败 peer 身份的错误，供调度层区分"投毒/越界 → 拉黑"
 /// 与"纯网络失败 → 退避"。`download_block_from_peer` 的所有 `Err` 路径一律
-/// 回填此结构（成功路径直接返回 `(PeerAddr, md4)`）。
+/// 回填此结构（成功路径按值交回已校验块）。
 #[derive(Debug)]
 pub struct Ed2kBlockError {
     /// 失败所属的 peer。
@@ -57,14 +58,14 @@ pub struct Ed2kBlockError {
 }
 
 /// 单个块下载任务的 join 结果：`(block_index, 源, 仍可复用的连接, 本次是否向对端
-/// 申请过上传槽, 成功 md4 | 失败 DownloadError)`。源随结果回传，供调度层按失败类型
+/// 申请过上传槽, 已校验块 | 失败 DownloadError)`。源随结果回传，供调度层按失败类型
 /// 对该源退避或拉黑。
 type BlockJoinResult = (
     u64,
     Source,
     Option<PeerSession>,
     bool,
-    Result<[u8; 16], DownloadError>,
+    Result<Vec<u8>, DownloadError>,
 );
 
 /// 无用户设置时的默认并发 peer 数（`segment_count <= 0` → 此值）。
@@ -191,97 +192,8 @@ fn check_download_space(available: Option<u64>, required: u64) -> Result<(), Dow
     Ok(())
 }
 
-async fn persist_verified_blocks(
-    db: &crate::db::Db,
-    task_id: &str,
-    temp: &Path,
-    blocks: &[(u64, i64, i64, bool)],
-    hashset: Option<&[[u8; 16]]>,
-) -> Result<(), DownloadError> {
-    // 数据先持久化，恢复时才能信任随后提交的 verified 标记。
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(temp)
-        .await
-        .map_err(DownloadError::Io)?;
-    file.sync_data().await.map_err(DownloadError::Io)?;
-    if let Some(hashset) = hashset {
-        let blob: Vec<u8> = hashset.iter().flatten().copied().collect();
-        db.save_ed2k_hashset(task_id, &blob).await?;
-    }
-    db.update_ed2k_blocks(task_id, blocks).await?;
-    Ok(())
-}
-
 fn remaining_disk_bytes(total: u64, verified: u64, allocated: Option<u64>) -> u64 {
     total.saturating_sub(verified.max(allocated.unwrap_or(0)))
-}
-
-async fn prepare_temp_and_blocks(
-    db: &crate::db::Db,
-    task_id: &str,
-    temp: &Path,
-    total_bytes: u64,
-    part_size: u64,
-    available: Option<u64>,
-) -> Result<BlockSnapshot, DownloadError> {
-    let temp_ok = matches!(tokio::fs::metadata(temp).await, Ok(m) if m.len() == total_bytes);
-    let resume_rows = if temp_ok {
-        db.load_ed2k_blocks(task_id).await?
-    } else {
-        Vec::new()
-    };
-    let snapshot = BlockSnapshot::from_rows(total_bytes, part_size, &resume_rows);
-    // 已分配空间可以原地复用；查询失败时只抵扣可靠的已校验块。
-    let allocated = if temp_ok
-        && available.is_some()
-        && snapshot.verified_bytes as u64 != total_bytes
-    {
-        let temp = temp.to_path_buf();
-        let query = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(temp)?;
-            fs2::FileExt::allocated_size(&file)
-        });
-        match tokio::time::timeout(Duration::from_secs(3), query).await {
-            Ok(Ok(Ok(bytes))) => Some(bytes),
-            Ok(Ok(Err(error))) => {
-                crate::log_warn!(
-                    "[ed2k] allocation query failed; reserving unverified bytes: {}",
-                    error
-                );
-                None
-            }
-            Ok(Err(error)) => {
-                if error.is_cancelled() {
-                    tracing::debug!("ED2K allocation query cancelled during shutdown");
-                } else {
-                    crate::log_error!("[ed2k] allocation query task panicked: {}", error);
-                }
-                None
-            }
-            Err(error) => {
-                tracing::debug!(%error, "ED2K allocation query timed out; reserving unverified bytes");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    check_download_space(
-        available,
-        remaining_disk_bytes(total_bytes, snapshot.verified_bytes as u64, allocated),
-    )?;
-    if !temp_ok {
-        // 先清除旧标记，再重建文件，避免中途退出留下指向空洞的 verified 状态。
-        db.reset_ed2k_blocks(task_id).await?;
-        let file = tokio::fs::File::create(temp)
-            .await
-            .map_err(DownloadError::Io)?;
-        file.set_len(total_bytes).await.map_err(DownloadError::Io)?;
-    }
-    db.init_ed2k_blocks(task_id, hash::part_count(total_bytes, part_size))
-        .await?;
-    Ok(snapshot)
 }
 
 /// 读取 eD2K 客户端配置：监听端口、UPnP / Kad 开关，以及手填列表与订阅缓存合并去重后的
@@ -328,6 +240,8 @@ async fn refresh_client_config(
     db: &crate::db::Db,
     client: &Arc<Ed2kClient>,
 ) -> Result<ClientConfig, crate::db::DbError> {
+    // Serialize the read *and* install, so an earlier task read cannot undo a host update.
+    let _refresh = client.config_refresh.lock().await;
     let mut config = load_client_config(db).await?;
     if config.servers.is_empty() {
         let current = client.config_snapshot();
@@ -551,7 +465,7 @@ pub async fn run_ed2k_download(params: DownloadParams) {
     let task_id_log = params.task_id.clone();
     let result = async {
         let (total, final_name, _landed) = run_ed2k_download_inner(&params).await?;
-        params.db.update_task_status(&params.task_id, 3, "").await?;
+        let total = params.db.complete_transfer(&params.task_id, total).await?;
         Ok::<_, DownloadError>((total, final_name))
     }
     .await;
@@ -619,92 +533,136 @@ pub async fn run_ed2k_download(params: DownloadParams) {
     }
 }
 
+async fn temp_paths(
+    db: &crate::db::Db,
+    task: &str,
+    directory: &str,
+    name: &str,
+    link_name: &str,
+    resume: bool,
+) -> Result<(PathBuf, Option<PathBuf>), DownloadError> {
+    let stage = |leaf: &str| {
+        db.stage_path(
+            task,
+            Path::new(directory).join(format!("{leaf}{}", crate::downloader::TEMP_EXT)),
+        )
+    };
+    let temp = stage(name)?;
+    let legacy = if resume && name != link_name {
+        let old = resolve_file_name("", link_name);
+        // Private workspaces are already task-scoped. Only shared directories
+        // need to exclude a sibling's reservation before legacy migration.
+        let reserved = db.staging().is_none()
+            && db
+                .list_active_sibling_file_names(directory, task)
+                .await?
+                .iter()
+                .any(|sibling| sibling.eq_ignore_ascii_case(&old));
+        (!reserved && old != name)
+            .then(|| stage(&old))
+            .transpose()?
+    } else {
+        None
+    };
+    Ok((temp, legacy))
+}
+
 /// 内层实现：返回下载总字节数或错误。
 async fn run_ed2k_download_inner(
     params: &DownloadParams,
 ) -> Result<(i64, String, Arc<Path>), DownloadError> {
+    if params.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     let link = parse_ed2k_link(&params.url)?;
     let total_bytes = link.total_bytes;
     let part_size = hash::PART_SIZE;
     let large_file = total_bytes > hash::OLD_MAX_FILE_SIZE;
-    let is_single = hash::is_single_block(total_bytes, part_size);
     let task_id = params.task_id.clone();
 
     params.db.update_task_status(&task_id, 5, "").await?;
 
-    let save_dir = Path::new(&params.save_dir);
     // manager 传入的名字已做 dedup / 用户自定义 / 预订临时路径，必须沿用，
     // 否则同名文件会被覆盖且 DB 名与落盘名不一致。
     let file_name = resolve_file_name(&params.file_name, &link.file_name);
-    if params.is_resume && file_name != link.file_name {
-        let siblings: HashSet<String> = params
-            .db
-            .list_active_sibling_file_names(&params.save_dir, &task_id)
-            .await?
-            .into_iter()
-            .map(|n| n.to_lowercase())
-            .collect();
-        adopt_legacy_temp(
-            &params.db,
-            &task_id,
-            save_dir,
-            &link.file_name,
-            &file_name,
-            total_bytes,
-            &siblings,
-        )
-        .await?;
-    }
-    let temp_path = save_dir.join(format!("{file_name}{}", crate::downloader::TEMP_EXT));
-
+    let (temp_path, legacy) = temp_paths(
+        &params.db,
+        &task_id,
+        &params.save_dir,
+        &file_name,
+        &link.file_name,
+        params.is_resume,
+    )
+    .await?;
     output::ensure_parent(&temp_path).await?;
-    let available = crate::disk_space::available_space_checked(save_dir.to_path_buf()).await;
-    let blocks = Arc::new(StdMutex::new(
-        prepare_temp_and_blocks(
-            &params.db,
-            &task_id,
-            &temp_path,
-            total_bytes,
-            part_size,
-            available,
-        )
-        .await?,
-    ));
+    let parent = temp_path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let available = crate::disk_space::available_space_checked(parent.to_owned()).await;
+    let layout = storage::Layout {
+        root: link.root_hash,
+        total: total_bytes,
+        part_size,
+    };
+    let storage::Prepared {
+        mut storage,
+        snapshot,
+        hashes,
+    } = storage::prepare_temp_and_blocks(
+        &params.db,
+        &task_id,
+        &temp_path,
+        layout,
+        available,
+        legacy,
+        &params.cancel_token,
+    )
+    .await?;
 
     if total_bytes == 0 {
-        if link.root_hash != hash::MD4_EMPTY {
-            return Err(DownloadError::Ed2kIntegrity(
-                "0-byte file root hash mismatch".into(),
-            ));
-        }
-        let (final_name, landed) = publish_output(params, &temp_path, &file_name, 0).await?;
+        let verified = storage
+            .verify_for_publication(&params.db, &task_id, &params.cancel_token)
+            .await?;
+        let (final_name, landed) =
+            publish_output(params, &temp_path, &file_name, 0, &storage, verified).await?;
         return Ok((0, final_name, landed));
     }
 
-    if params
-        .progress_tx
-        .send(ProgressUpdate {
-            task_id: task_id.clone(),
-            downloaded_bytes: 0,
-            total_bytes: total_bytes as i64,
-            status: 1,
-            error_message: String::new(),
-            file_name: file_name.clone(),
-            segment_details: None,
-            ..Default::default()
-        })
-        .await
-        .is_err()
-    {
-        tracing::debug!("ED2K progress receiver closed during shutdown");
-        return Err(DownloadError::Cancelled);
+    let meter = params.db.received_meter();
+    let initial = ProgressUpdate {
+        task_id: task_id.clone(),
+        downloaded_bytes: snapshot.verified_bytes,
+        download_baseline: Some(snapshot.verified_bytes),
+        transfer_bytes: meter.map(|input| input.total()),
+        receipt: meter.map(|input| input.sample()),
+        total_bytes: total_bytes as i64,
+        status: 1,
+        file_name: file_name.clone(),
+        ..Default::default()
+    };
+    tokio::select! {
+        biased;
+        () = params.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
+        result = params.progress_tx.send(initial) => {
+            if result.is_err() {
+                tracing::debug!("ED2K progress receiver closed during shutdown");
+                return Err(DownloadError::Cancelled);
+            }
+        }
     }
 
+    let blocks = Arc::new(StdMutex::new(snapshot));
+    let hashset_cache = Arc::new(OnceCell::new_with(hashes));
+    crate::ed2k::identity::ensure_user_hash(&params.db).await?;
+    let client = shared_client();
+    refresh_client_config(&params.db, &client).await?;
+    let _active_task = client.begin_task();
     let progress: Arc<StdMutex<HashMap<u64, i64>>> = Arc::new(StdMutex::new(HashMap::new()));
     let tracker = TransferTracker::new();
     let connected = TransferTracker::new();
     let concurrency_limit = Arc::new(AtomicU32::new(0));
-    let progress_guard = AbortOnDrop(spawn_progress_reporter(ProgressReporterContext {
+    let mut progress_guard = AbortOnDrop(spawn_progress_reporter(ProgressReporterContext {
+        input: meter.cloned(),
         blocks: Arc::clone(&blocks),
         progress_tx: params.progress_tx.clone(),
         task_id: task_id.clone(),
@@ -716,13 +674,6 @@ async fn run_ed2k_download_inner(
         concurrency_limit: Arc::clone(&concurrency_limit),
     }));
 
-    let hashset_cache: Arc<OnceCell<Vec<[u8; 16]>>> = Arc::new(OnceCell::new());
-    crate::ed2k::identity::ensure_user_hash(&params.db).await?;
-    let client = shared_client();
-    // 客户端配置：监听端口 / UPnP / Kad 开关与服务器列表来自 DB，每轮找源前重读，
-    // 设置改动对运行中的任务热生效。
-    refresh_client_config(&params.db, &client).await?;
-    let _active_task = client.begin_task();
     // 详情页实况：任务退出（任何路径）时随 `registration` drop 撤销。
     let registration = status::register(&task_id, params.segment_count, Arc::clone(&progress));
     let live = Arc::clone(registration.live());
@@ -731,6 +682,7 @@ async fn run_ed2k_download_inner(
         live.set_parts_done(snapshot.verified_count());
     }
     let mut sources: Vec<Source> = Vec::new();
+    let mut source_route = client.route();
     let mut source_retries: u32 = 0;
     let mut backoff: HashSet<Source> = HashSet::new();
     let mut lacks: HashSet<(Source, u64)> = HashSet::new();
@@ -738,7 +690,6 @@ async fn run_ed2k_download_inner(
     let mut strikes: HashMap<u64, u32> = HashMap::new();
     let mut finalize_retries: u32 = 0;
     let mut round_robin: usize = 0;
-    let mut hashset_persisted = false;
     // 各源空闲中的已握手连接：一个块下完后放回，下一个块直接复用，不重新申请槽位。
     let mut idle: HashMap<Source, PeerSession> = HashMap::new();
     // 各源最近一次申请上传槽的时刻（见 [`REASK_INTERVAL`]）。
@@ -748,7 +699,11 @@ async fn run_ed2k_download_inner(
     let mut peer_live: HashMap<Source, Arc<PeerLive>> = HashMap::new();
     let mut last_error: HashMap<Source, String> = HashMap::new();
 
-    let outcome: Result<i64, DownloadError> = 'outer: loop {
+    let outcome: Result<crate::file_hash::VerifiedFile, DownloadError> = async {
+    'outer: loop {
+        if params.cancel_token.is_cancelled() {
+            break Err(DownloadError::Cancelled);
+        }
         let mut pending = match blocks.lock() {
             Ok(snapshot) => snapshot.pending(),
             Err(_) => break 'outer Err(DownloadError::Ed2k("block snapshot lock poisoned".into())),
@@ -757,14 +712,13 @@ async fn run_ed2k_download_inner(
             live.set_phase(TaskPhase::Verifying, 0);
             let _local_work = crate::transfer_activity::LocalWorkGuard::new(params.sink.clone());
             let started = tokio::time::Instant::now();
-            let verification =
-                finalize_and_verify(&params.db, &task_id, &temp_path, &link, part_size).await;
+            let verification = storage.verify_for_publication(&params.db, &task_id, &params.cancel_token).await;
             tracing::info!(
                 %task_id,
                 total_bytes,
                 parts = hash::part_count(total_bytes, part_size),
                 outcome = match &verification {
-                    Ok(()) => "verified",
+                    Ok(_) => "verified",
                     Err(DownloadError::Ed2kIntegrity(_)) => "integrity_failure",
                     Err(_) => "verification_error",
                 },
@@ -772,7 +726,7 @@ async fn run_ed2k_download_inner(
                 "eD2K disk verification finished"
             );
             match verification {
-                Ok(()) => break 'outer Ok(total_bytes as i64),
+                Ok(verified) => break 'outer Ok(verified),
                 Err(DownloadError::Ed2kIntegrity(_)) if finalize_retries < FINALIZE_MAX_RETRIES => {
                     let rows = params.db.load_ed2k_blocks(&task_id).await?;
                     *blocks.lock().map_err(|_| {
@@ -797,7 +751,6 @@ async fn run_ed2k_download_inner(
         }
         let mut join: JoinSet<BlockJoinResult> = JoinSet::new();
         let mut ready = Vec::with_capacity(MAX_ED2K_CONCURRENCY);
-        let mut updates = Vec::with_capacity(MAX_ED2K_CONCURRENCY);
         // 正在连接 / 传输中的源：每个源同时只占一条连接。eMule 按 user hash + IP
         // 认客户端，同一客户端的第二条连接会顶掉前一条，并发多连只会全部被断开。
         let mut busy: HashSet<Source> = HashSet::new();
@@ -805,6 +758,10 @@ async fn run_ed2k_download_inner(
         let inner: Result<(), DownloadError> = 'download: loop {
             if params.cancel_token.is_cancelled() {
                 break Err(DownloadError::Cancelled);
+            }
+            if source_route.is_cancelled() {
+                // Already handed-off connections may finish; never redial an old candidate.
+                sources.retain(|source| idle.contains_key(source));
             }
             // 线程数设置可在运行中改动：每个调度点重算上限。调小时不打断在途连接，
             // 只是不再补新的；调大时下面的派发循环立即补足。
@@ -849,16 +806,17 @@ async fn run_ed2k_download_inner(
                 unavailable.insert(src);
                 let session = idle.remove(&src);
                 let file_hash = link.root_hash;
-                let dest = temp_path.clone();
                 let cancel = params.cancel_token.clone();
                 let lim = params.speed_limiter.clone();
                 let hc = Arc::clone(&hashset_cache);
                 let pg = Arc::clone(&progress);
                 let client = Arc::clone(&client);
+                let route = source_route.clone();
                 let tracker = tracker.clone();
                 let connected = connected.clone();
                 let peer = Arc::clone(peer_live.entry(src).or_default());
                 peer.begin(bi, session.is_some());
+                let input = meter.cloned();
                 join.spawn(async move {
                     // 连接/握手/排队可能阻塞数十秒且不看 cancel，整体与 cancel 竞速，
                     // 使暂停/删除立即生效（drop 会关闭 socket）。
@@ -867,7 +825,7 @@ async fn run_ed2k_download_inner(
                             Some(session) => (session, false),
                             None => {
                                 // HighID 直连 / LowID 经服务器 callback 中转。
-                                let stream = match client.connect_source(src).await {
+                                let stream = match client.connect_source(src, &route, &cancel).await {
                                     Ok(stream) => stream,
                                     Err(error) => return (None, false, Err(error)),
                                 };
@@ -895,7 +853,6 @@ async fn run_ed2k_download_inner(
                                 total_bytes,
                                 part_size,
                                 large_file,
-                                &dest,
                                 &cancel,
                                 &lim,
                                 &hc,
@@ -903,6 +860,11 @@ async fn run_ed2k_download_inner(
                                 &tracker,
                             )
                             .await;
+                        // PeerSession exposes verified payload, not compressed wire
+                        // bytes or rejected fragments. Count before queueing a write.
+                        if let (Some(input), Ok(bytes)) = (&input, &result) {
+                            input.record(bytes.len());
+                        }
                         (Some(session), asked, result)
                     };
                     let (session, asked, r) = tokio::select! {
@@ -939,6 +901,8 @@ async fn run_ed2k_download_inner(
                 // 重读配置并重配客户端：宿主后台刷新订阅（含缓存版本失效重取）或用户改了
                 // 服务器列表 / UPnP / Kad 开关后，本轮即可用上，无需重启任务。
                 let config = refresh_client_config(&params.db, &client).await?;
+                let Some(route) = client.discovery_route(&config) else { continue };
+                source_route = route;
                 let targets: Vec<(String, ServerOrigin)> = client
                     .query_targets()
                     .into_iter()
@@ -964,6 +928,7 @@ async fn run_ed2k_download_inner(
                 let server_res = tokio::select! {
                     biased;
                     () = params.cancel_token.cancelled() => break 'outer Err(DownloadError::Cancelled),
+                    () = source_route.cancelled() => continue,
                     r = client.find_sources(&link.root_hash, total_bytes, large_file) => r,
                 };
                 tracing::info!(
@@ -997,7 +962,7 @@ async fn run_ed2k_download_inner(
                 };
                 if !nodes_dat.is_empty() {
                     let started = tokio::time::Instant::now();
-                    let kad_res = crate::ed2k::kad::node::find_sources_kad(
+                    let kad = crate::ed2k::kad::node::find_sources_kad(
                         &link.root_hash,
                         total_bytes,
                         0,
@@ -1007,8 +972,12 @@ async fn run_ed2k_download_inner(
                         &params.cancel_token,
                         Some(live.kad()),
                         &config.proxy_protocol_ed2k,
-                    )
-                    .await;
+                    );
+                    let kad_res = tokio::select! {
+                        biased;
+                        () = source_route.cancelled() => continue,
+                        result = kad => result,
+                    };
                     tracing::info!(
                         %task_id,
                         outcome = match &kad_res {
@@ -1106,6 +1075,7 @@ async fn run_ed2k_download_inner(
                             () = params.cancel_token.cancelled() => {
                                 break 'outer Err(DownloadError::Cancelled)
                             }
+                            () = source_route.cancelled() => continue,
                             () = tokio::time::sleep_until(wake) => {}
                         }
                     }
@@ -1156,14 +1126,14 @@ async fn run_ed2k_download_inner(
                         () = params.cancel_token.cancelled() => {
                             break 'outer Err(DownloadError::Cancelled)
                         }
+                        () = source_route.cancelled() => continue,
                         () = tokio::time::sleep(retry_delay) => {}
                     }
                 }
                 continue;
             }
 
-            // 与 cancel 竞速：暂停/删除不必等到某个块任务自然结束；JoinSet 随
-            // 作用域结束 drop 时会 abort 仍在连接/握手/排队的块任务。
+            // 取消后统一在循环尾部收回全部块作业。
             let joined_next = tokio::select! {
                 biased;
                 () = params.cancel_token.cancelled() => break Err(DownloadError::Cancelled),
@@ -1171,46 +1141,30 @@ async fn run_ed2k_download_inner(
             };
             let Some(joined) = joined_next else { continue };
             // 不额外等待时间窗：合并此刻已完成的块，立即同步数据并提交。
-            ready.extend(
-                std::iter::once(joined)
-                    .chain(std::iter::from_fn(|| join.try_join_next()))
-                    .filter_map(Result::ok)
-                    .map(|(index, source, session, asked, result)| {
-                        let checked = result.map(|md4| {
-                            if is_single {
-                                md4 == link.root_hash
-                            } else {
-                                hashset_cache
-                                    .get()
-                                    .and_then(|hashes| hashes.get(index as usize))
-                                    == Some(&md4)
-                            }
-                        });
-                        (index, source, session, asked, checked)
-                    }),
-            );
-            updates.clear();
-            updates.extend(ready.iter().filter_map(|(index, _, _, _, result)| {
-                if matches!(result, Ok(true)) {
-                    let (start, end) = hash::part_span(*index, total_bytes, part_size);
-                    Some((*index, BLOCK_VERIFIED, (end - start) as i64, false))
-                } else {
-                    None
-                }
-            }));
-            if !updates.is_empty() {
-                let hashset = if is_single || hashset_persisted {
-                    None
-                } else {
-                    hashset_cache.get().map(Vec::as_slice)
+            let mut writes = Vec::new();
+            for result in std::iter::once(joined).chain(std::iter::from_fn(|| join.try_join_next())) {
+                let (index, source, session, asked, result) = match result {
+                    Ok(value) => value,
+                    Err(error) => break 'download Err(DownloadError::Ed2k(format!("block task failed: {error}"))),
                 };
-                if let Err(error) =
-                    persist_verified_blocks(&params.db, &task_id, &temp_path, &updates, hashset)
-                        .await
-                {
-                    break Err(error);
-                }
-                hashset_persisted = true;
+                let checked = match result {
+                    Ok(bytes) => {
+                        writes.push((index, bytes));
+                        Ok(true)
+                    }
+                    Err(DownloadError::Ed2kIntegrity(message)) if message == peer::BAD_BLOCK => Ok(false),
+                    Err(error) => Err(error),
+                };
+                ready.push((index, source, session, asked, checked));
+            }
+            if !writes.is_empty() {
+                let hashset = hashset_cache.get().map(Vec::as_slice);
+                let updates = match storage.persist_verified_blocks(
+                    &params.db, &task_id, writes, hashset, &params.cancel_token,
+                ).await {
+                    Ok(updates) => updates,
+                    Err(error) => break Err(error),
+                };
                 match blocks.lock() {
                     Ok(mut snapshot) => {
                         for &(index, _, _, _) in &updates {
@@ -1254,12 +1208,11 @@ async fn run_ed2k_download_inner(
                     Ok(ok) => {
                         if !ok {
                             // 块 MD4 不匹配 = 投毒/损坏 → 拉黑该源，块重下。
-                            if let Err(error) = params
-                                .db
-                                .update_ed2k_blocks(&task_id, &[(bi, BLOCK_MISSING, 0, true)])
+                            if let Err(error) = storage
+                                .invalidate(&params.db, &task_id, &[(bi, BLOCK_MISSING, 0, true)])
                                 .await
                             {
-                                break 'download Err(error.into());
+                                break 'download Err(error);
                             }
                             pending.push_back(bi);
                             if strikes.get(&bi).copied().unwrap_or(0) + 1 < BLOCK_MAX_RETRIES
@@ -1330,21 +1283,33 @@ async fn run_ed2k_download_inner(
             }
         };
 
-        if let Err(e) = inner {
-            break 'outer Err(e);
+        join.abort_all();
+        let mut panic = None;
+        while let Some(result) = join.join_next().await {
+            if let Err(error) = result && !error.is_cancelled() {
+                panic.get_or_insert(error);
+            }
         }
-    };
-
-    drop(progress_guard);
-
-    match outcome {
-        Ok(total) => {
-            let (final_name, landed) =
-                publish_output(params, &temp_path, &file_name, total).await?;
-            Ok((total, final_name, landed))
+        if let Some(error) = panic {
+            return Err(DownloadError::Ed2k(format!("block task panicked: {error}")));
         }
-        Err(e) => Err(e),
+        inner?;
     }
+    }.await;
+
+    progress_guard.0.abort();
+    if let Err(error) = (&mut progress_guard.0).await
+        && !error.is_cancelled()
+    {
+        return Err(DownloadError::Ed2k(format!(
+            "progress task panicked: {error}"
+        )));
+    }
+    let verified = outcome?;
+    let total = total_bytes as i64;
+    let (final_name, landed) =
+        publish_output(params, &temp_path, &file_name, total, &storage, verified).await?;
+    Ok((total, final_name, landed))
 }
 
 /// Register a collision-selected name before releasing the publication guard.
@@ -1353,39 +1318,31 @@ async fn publish_output(
     temp: &Path,
     planned: &str,
     total_bytes: i64,
+    storage: &storage::Storage,
+    verified: crate::file_hash::VerifiedFile,
 ) -> Result<(String, Arc<Path>), DownloadError> {
-    let avoid = params
-        .db
-        .list_active_sibling_file_names(&params.save_dir, &params.task_id)
-        .await?
-        .into_iter()
-        .map(|name| name.to_lowercase())
-        .collect();
     let save_dir = Path::new(&params.save_dir);
-    let file = tokio::fs::OpenOptions::new().write(true).open(temp).await?;
-    file.sync_all().await?;
-    drop(file);
     let publication = ReusePublication::lock(&params.db).await;
-    let final_name = finalize_rename(
+    storage.check_owner(&params.db, &params.task_id).await?;
+    if params.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    if u64::try_from(total_bytes).ok() != Some(verified.len()) {
+        return Err(DownloadError::Ed2k("verified eD2K length changed".into()));
+    }
+    // eD2K has no finalize plugin or category stage. Its binding is already
+    // the complete delivery; never roll it back on a lost acknowledgement.
+    let (final_name, _) = crate::downloader::install_output(
+        params,
         &publication,
         temp,
-        save_dir,
-        planned,
-        &params.overwrite,
-        &avoid,
+        (&params.file_name, planned),
+        verified,
+        None,
+        (true, None),
     )
     .await?;
     let landed = save_dir.join(&final_name);
-    if let Err(error) = params
-        .db
-        .update_task_file_info(&params.task_id, &final_name, total_bytes)
-        .await
-    {
-        if let Err(rollback) = crate::downloader::claim_rename(&landed, temp).await {
-            crate::logger::report_error("ed2k-download", "roll back output publication", &rollback);
-        }
-        return Err(error.into());
-    }
     Ok((final_name, publication.protect_intermediate(landed)))
 }
 
@@ -1463,6 +1420,7 @@ fn snapshot_progress(
 }
 
 struct ProgressReporterContext {
+    input: Option<crate::download_manager::Received>,
     blocks: Arc<StdMutex<BlockSnapshot>>,
     progress_tx: tokio::sync::mpsc::Sender<ProgressUpdate>,
     task_id: String,
@@ -1477,6 +1435,7 @@ struct ProgressReporterContext {
 fn spawn_progress_reporter(context: ProgressReporterContext) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let ProgressReporterContext {
+            input,
             blocks,
             progress_tx,
             task_id,
@@ -1528,6 +1487,8 @@ fn spawn_progress_reporter(context: ProgressReporterContext) -> tokio::task::Joi
                     downloaded_bytes: downloaded,
                     total_bytes: total_bytes as i64,
                     status: 1,
+                    transfer_bytes: input.as_ref().map(|meter| meter.total()),
+                    receipt: input.as_ref().map(|meter| meter.sample()),
                     error_message: String::new(),
                     file_name: String::new(),
                     segment_details: Some(segment_details),
@@ -1544,120 +1505,6 @@ fn spawn_progress_reporter(context: ProgressReporterContext) -> tokio::task::Joi
     })
 }
 
-/// 终验：逐块读盘重算 MD4 并锚定 link root hash。
-///
-/// 测试可直接构造"块已 verified 的 DB 状态 + 手工写坏 temp 字节"后调用本函数，
-/// 绕开时序竞争。捕获"下载时块级 MD4 通过但落盘后字节损坏"的独立风险类别。
-///
-/// # Errors
-///
-/// 任一坏块（已置 missing）→ [`DownloadError::Ed2kIntegrity`]；hashset 缺失 →
-/// [`DownloadError::Ed2k`]；I/O 失败 → [`DownloadError::Io`]。
-pub async fn finalize_and_verify(
-    db: &crate::db::Db,
-    task_id: &str,
-    temp: &Path,
-    link: &Ed2kLink,
-    part_size: u64,
-) -> Result<(), DownloadError> {
-    let total_bytes = link.total_bytes;
-    let part_count = hash::part_count(total_bytes, part_size);
-    let temp = temp.to_path_buf();
-
-    let disk_hashes: Vec<[u8; 16]> = {
-        let temp = temp.clone();
-        tokio::task::spawn_blocking(move || -> Result<Vec<[u8; 16]>, std::io::Error> {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = std::fs::File::open(&temp)?;
-            let mut out = Vec::with_capacity(part_count as usize);
-            for i in 0..part_count {
-                let (start, end) = hash::part_span(i, total_bytes, part_size);
-                let len = (end - start) as usize;
-                file.seek(SeekFrom::Start(start))?;
-                let mut buf = vec![0u8; len];
-                file.read_exact(&mut buf)?;
-                out.push(hash::hash_part(&buf));
-            }
-            Ok(out)
-        })
-        .await
-        .map_err(|e| DownloadError::Ed2k(format!("finalize join error: {e}")))?
-        .map_err(DownloadError::Io)?
-    };
-
-    if hash::is_single_block(total_bytes, part_size) {
-        if disk_hashes[0] != link.root_hash {
-            db.update_ed2k_block(task_id, 0, BLOCK_MISSING, 0, false)
-                .await?;
-            return Err(DownloadError::Ed2kIntegrity(
-                "single block hash mismatch".into(),
-            ));
-        }
-        return Ok(());
-    }
-
-    let blob = db
-        .load_ed2k_hashset(task_id)
-        .await?
-        .ok_or_else(|| DownloadError::Ed2k("hashset missing in db".into()))?;
-    if blob.len() as u64 != part_count * 16 {
-        return Err(DownloadError::Ed2k("hashset blob length mismatch".into()));
-    }
-    let db_hashes: Vec<[u8; 16]> = blob.as_chunks::<16>().0.to_vec();
-
-    let bad: Vec<_> = disk_hashes
-        .iter()
-        .zip(db_hashes.iter())
-        .enumerate()
-        .filter(|(_, (disk, expected))| disk != expected)
-        .map(|(index, _)| (index as u64, BLOCK_MISSING, 0, false))
-        .collect();
-    if !bad.is_empty() {
-        db.update_ed2k_blocks(task_id, &bad).await?;
-        return Err(DownloadError::Ed2kIntegrity(
-            "disk block hash mismatch".into(),
-        ));
-    }
-
-    let root = hash::compute_root(&hash::build_root_input(
-        &disk_hashes,
-        total_bytes,
-        part_size,
-    ));
-    if root != link.root_hash {
-        db.reset_ed2k_blocks(task_id).await?;
-        return Err(DownloadError::Ed2kIntegrity(
-            "recomputed root mismatch (corrupt hashset table?)".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// 完成落盘：原子占名 rename temp→final，返回实际落盘的文件名。
-///
-/// `create_new` 占名不覆盖同名旧文件，
-/// overwrite 模式只对原名删除旧文件后重试一次，其余重新 dedup 换名（避开
-/// 兄弟任务已预订的 `avoid`）。
-async fn finalize_rename(
-    publication: &ReusePublication<'_>,
-    temp: &Path,
-    save_dir: &Path,
-    name: &str,
-    overwrite: &crate::file_exists::OverwritePolicy,
-    avoid: &HashSet<String>,
-) -> Result<String, DownloadError> {
-    crate::downloader::claim_output_name_locked(
-        publication,
-        temp,
-        save_dir,
-        name,
-        overwrite,
-        avoid,
-        false,
-    )
-    .await
-}
-
 /// 确定本任务使用的文件名：manager 传入的名字（已 dedup / 用户自定义 / 已预订临时路径）
 /// 优先，为空才回退链接内的名字。
 fn resolve_file_name(param_name: &str, link_name: &str) -> String {
@@ -1669,54 +1516,13 @@ fn resolve_file_name(param_name: &str, link_name: &str) -> String {
     crate::naming::sanitize_filename(name)
 }
 
-/// Migrate a matching legacy temporary file without losing its verified blocks.
-/// Missing files are expected; other I/O errors must not start a second download.
-async fn adopt_legacy_temp(
-    db: &crate::db::Db,
-    task_id: &str,
-    save_dir: &Path,
-    link_name: &str,
-    name: &str,
-    total_bytes: u64,
-    sibling_names: &HashSet<String>,
-) -> Result<(), DownloadError> {
-    if name == link_name || sibling_names.contains(&link_name.to_lowercase()) {
-        return Ok(());
-    }
-    let new_temp = save_dir.join(format!("{name}{}", crate::downloader::TEMP_EXT));
-    let legacy_temp = save_dir.join(format!("{link_name}{}", crate::downloader::TEMP_EXT));
-    match tokio::fs::metadata(&new_temp).await {
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    match tokio::fs::metadata(&legacy_temp).await {
-        Ok(metadata) if metadata.is_file() && metadata.len() == total_bytes => {
-            // Only migrate an old path backed by verified blocks from this task.
-            if !db
-                .load_ed2k_blocks(task_id)
-                .await?
-                .iter()
-                .any(|(_, state, _, _)| *state == BLOCK_VERIFIED)
-            {
-                return Ok(());
-            }
-            tokio::fs::rename(&legacy_temp, &new_temp)
-                .await
-                .map_err(DownloadError::Io)?;
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::storage::finalize_and_verify;
     use super::{
         BLOCK_MISSING, BLOCK_VERIFIED, DEFAULT_ED2K_CONCURRENCY, MAX_ED2K_CONCURRENCY,
-        ed2k_concurrency, finalize_and_verify,
+        ed2k_concurrency,
+        storage::{Layout, prepare_temp_and_blocks},
     };
 
     #[test]
@@ -1761,9 +1567,7 @@ mod tests {
     #[test]
     fn pick_source_skips_blacklisted_and_block_lacking_sources() {
         use std::collections::HashSet;
-        let a = super::Source::LowId(1);
-        let b = super::Source::LowId(2);
-        let c = super::Source::LowId(3);
+        let [a, b, c] = [1, 2, 3].map(|id| super::Source::LowId(super::client::LowId::fixture(id)));
         let sources = [a, b, c];
         let backoff: HashSet<_> = [a].into_iter().collect();
         let bl: HashSet<_> = [b].into_iter().collect();
@@ -1795,15 +1599,7 @@ mod tests {
     #[tokio::test]
     async fn finalize_rename_never_overwrites_existing_file() {
         use std::collections::HashSet;
-        let dir = std::env::temp_dir().join(format!("ed2k_finalize_{}", std::process::id()));
-        if let Err(error) = tokio::fs::remove_dir_all(&dir).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
-        let Ok(()) = tokio::fs::create_dir_all(&dir).await else {
-            panic!("create dir");
-        };
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         tokio::fs::write(dir.join("movie.iso"), b"user data")
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
@@ -1812,17 +1608,15 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
 
-        let db = crate::db::Db::connect("sqlite::memory:")
-            .await
-            .expect("database");
         let publication = super::ReusePublication::lock(&db).await;
-        let Ok(chosen) = super::finalize_rename(
+        let Ok(chosen) = crate::downloader::claim_verified_output_name_locked(
             &publication,
             &temp,
             &dir,
             "movie.iso",
             &crate::file_exists::OverwritePolicy::Never,
             &HashSet::new(),
+            crate::file_hash::VerifiedFile::capture(&temp).expect("verified source"),
         )
         .await
         else {
@@ -1845,13 +1639,14 @@ mod tests {
         tokio::fs::write(&temp2, b"second")
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
-        let Ok(chosen2) = super::finalize_rename(
+        let Ok(chosen2) = crate::downloader::claim_verified_output_name_locked(
             &publication,
             &temp2,
             &dir,
             "movie.iso",
             &crate::file_exists::OverwritePolicy::Any,
             &HashSet::new(),
+            crate::file_hash::VerifiedFile::capture(&temp2).expect("verified source"),
         )
         .await
         else {
@@ -1876,16 +1671,9 @@ mod tests {
     //
     // 覆盖 15 条必测场景：peer 层 1-8、server 层 9-11、终验层 12-15。
     //
-    // `PeerFault::Unrequested` 未单独建测：该 fault 要求块长 ≥ 4×BLOCK_SIZE
-    // （184_320*4 ≈ 737 KiB）才能稳定触发（mock 发送 [3*BS,4*BS) 未请求区间），
-    // 场景 5/6 已经过同一 `accept_part` 防线（越界 / 长度不符）验证了
-    // `Ed2kIntegrity` 分类正确；"未请求数据" 校验是该函数内紧邻的第三条分支，
-    // 风险已被同类防线覆盖。为凑数造一个大到不实用、且不稳定的假测试没有
-    // 意义，故跳过。
-
     use std::collections::HashMap;
     use std::net::Ipv4Addr;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
 
@@ -1911,18 +1699,6 @@ mod tests {
             panic!("create scratch dir failed: {e}");
         }
         dir
-    }
-
-    /// 预建 dest 文件：`download_block_from_peer` 只 `OpenOptions::write` 不
-    /// create，按绝对偏移 seek 写入，测试须先建好定长文件。
-    async fn prep_dest(path: &Path, total: u64) {
-        let file = match tokio::fs::File::create(path).await {
-            Ok(f) => f,
-            Err(e) => panic!("create dest failed: {e}"),
-        };
-        if let Err(e) = file.set_len(total).await {
-            panic!("set_len failed: {e}");
-        }
     }
 
     fn new_cancel() -> CancellationToken {
@@ -1991,10 +1767,6 @@ mod tests {
                 Err(e) => panic!("spawn mock peer failed ({tag}): {e}"),
             };
 
-            let dir = it_scratch_dir(&format!("peer1_{tag}"));
-            let dest = dir.join("out.tmp");
-            prep_dest(&dest, total).await;
-
             let result = download_block_from_peer(
                 peer.peer_addr(),
                 &root,
@@ -2002,7 +1774,6 @@ mod tests {
                 total,
                 part_size,
                 false,
-                &dest,
                 &new_cancel(),
                 &no_limit(),
                 fresh_hashset_cache(),
@@ -2010,24 +1781,10 @@ mod tests {
             )
             .await;
 
-            let (returned_peer, md4) = match result {
-                Ok(v) => v,
-                Err(e) => panic!("download failed ({tag}): {e:?}"),
-            };
+            let (returned_peer, bytes) = result.expect("valid peer response");
             assert_eq!(returned_peer, peer.peer_addr());
-            assert_eq!(md4, root, "returned md4 must equal root hash ({tag})");
-
-            let on_disk = match tokio::fs::read(&dest).await {
-                Ok(b) => b,
-                Err(e) => panic!("read dest failed ({tag}): {e}"),
-            };
-            assert_eq!(on_disk, data, "disk content must equal source data ({tag})");
-
-            if let Err(error) = std::fs::remove_dir_all(&dir)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-            }
+            assert_eq!(bytes, data, "block bytes for {tag}");
+            assert_eq!(hash::hash_part(&bytes), root);
         }
     }
 
@@ -2041,10 +1798,6 @@ mod tests {
             Ok(p) => p,
             Err(e) => panic!("spawn mock peer failed: {e}"),
         };
-        let dir = it_scratch_dir("peer_large_proto");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             download_block_from_peer(
@@ -2054,7 +1807,6 @@ mod tests {
                 total,
                 hash::PART_SIZE,
                 true,
-                &dest,
                 &new_cancel(),
                 &no_limit(),
                 fresh_hashset_cache(),
@@ -2063,14 +1815,9 @@ mod tests {
         )
         .await;
         match result {
-            Ok(Ok((_, md4))) => assert_eq!(md4, root),
+            Ok(Ok((_, bytes))) => assert_eq!(bytes, data),
             Ok(Err(e)) => panic!("large-file download failed: {e:?}"),
             Err(_) => panic!("peer never answered I64 part request"),
-        }
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
         }
     }
 
@@ -2084,9 +1831,6 @@ mod tests {
             Ok(peer) => peer,
             Err(e) => panic!("mock peer: {e}"),
         };
-        let dir = it_scratch_dir("peer_activity");
-        let dest = dir.join("body.tmp");
-        prep_dest(&dest, total).await;
         let tracker = crate::transfer_activity::TransferTracker::new();
         let observe = tracker.clone();
         let task = tokio::spawn(async move {
@@ -2098,8 +1842,8 @@ mod tests {
             let cancel = new_cancel();
             let limiter = no_limit();
             crate::ed2k::peer::download_block_on_stream(
-                stream, &root, 0, total, part_size, false, &dest, &cancel, &limiter, &cache,
-                &progress, &tracker,
+                stream, &root, 0, total, part_size, false, &cancel, &limiter, &cache, &progress,
+                &tracker,
             )
             .await
         });
@@ -2118,17 +1862,8 @@ mod tests {
             Ok(result) => result,
             Err(e) => panic!("peer task panicked: {e}"),
         };
-        let digest = match result {
-            Ok(digest) => digest,
-            Err(e) => panic!("peer transfer failed: {e}"),
-        };
-        assert_eq!(digest, hash::hash_part(&data));
+        assert_eq!(result.expect("peer body"), data);
         assert_eq!(observe.active(), 0);
-        if let Err(error) = tokio::fs::remove_dir_all(dir).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
     }
 
     // --- peer 层：2. happy 多块，hashset_cache 跨块复用 ---
@@ -2155,10 +1890,6 @@ mod tests {
             Err(e) => panic!("spawn peer_b failed: {e}"),
         };
 
-        let dir = it_scratch_dir("peer2");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
         let cache = fresh_hashset_cache();
         let progress = empty_progress();
 
@@ -2175,41 +1906,17 @@ mod tests {
                 total,
                 part_size,
                 false,
-                &dest,
                 &new_cancel(),
                 &no_limit(),
                 Arc::clone(&cache),
                 Arc::clone(&progress),
             )
             .await;
-            let (_, md4) = match result {
-                Ok(v) => v,
-                Err(e) => panic!("block {block_index} failed: {e:?}"),
-            };
+            let (_, bytes) = result.expect("verified block");
             let (s, e) = hash::part_span(block_index, total, part_size);
-            assert_eq!(
-                md4,
-                hash::hash_part(&data[s as usize..e as usize]),
-                "block {block_index} md4 mismatch"
-            );
+            assert_eq!(bytes, data[s as usize..e as usize]);
         }
-
-        assert!(
-            cache.get().is_some(),
-            "hashset cache must be populated after first block"
-        );
-
-        let on_disk = match tokio::fs::read(&dest).await {
-            Ok(b) => b,
-            Err(e) => panic!("read dest failed: {e}"),
-        };
-        assert_eq!(on_disk, data);
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
+        assert!(cache.get().is_some(), "hashset must be cached");
     }
 
     // --- peer 层：一条连接连续下多个块，只向对端申请一次上传槽 ---
@@ -2223,10 +1930,6 @@ mod tests {
             Ok(p) => p,
             Err(e) => panic!("spawn mock peer failed: {e}"),
         };
-        let dir = it_scratch_dir("peer_session");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
         let stream = match tokio::net::TcpStream::connect(peer.addr).await {
             Ok(stream) => stream,
             Err(e) => panic!("connect mock peer failed: {e}"),
@@ -2242,14 +1945,13 @@ mod tests {
         let limiter = no_limit();
         let tracker = super::TransferTracker::new();
         for block_index in 0..hash::part_count(total, part_size) {
-            let md4 = match session
+            let bytes = match session
                 .download_block(
                     &root,
                     block_index,
                     total,
                     part_size,
                     false,
-                    &dest,
                     &cancel,
                     &limiter,
                     &cache,
@@ -2258,323 +1960,131 @@ mod tests {
                 )
                 .await
             {
-                Ok(md4) => md4,
+                Ok(bytes) => bytes,
                 Err(e) => panic!("block {block_index} failed: {e:?}"),
             };
             let (s, e) = hash::part_span(block_index, total, part_size);
-            assert_eq!(md4, hash::hash_part(&data[s as usize..e as usize]));
+            assert_eq!(bytes, data[s as usize..e as usize]);
         }
         assert_eq!(peer.slot_requests.load(Ordering::Relaxed), 1);
-        let on_disk = match tokio::fs::read(&dest).await {
-            Ok(b) => b,
-            Err(e) => panic!("read dest failed: {e}"),
-        };
-        assert_eq!(on_disk, data);
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
     }
 
-    // --- peer 层：3. happy 压缩帧（单块） ---
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn peer_happy_compressed_frame_single_block() {
-        let part_size = hash::PART_SIZE;
         let data: Vec<u8> = (0..2000u32).map(|i| (i % 200) as u8).collect();
-        let total = data.len() as u64;
-        let root = root_hash(&data, part_size);
-        assert_eq!(hash::part_count(total, part_size), 1);
+        let (_, bytes) = peer_response(&data, hash::PART_SIZE, PeerFault::Compressed)
+            .await
+            .expect("compressed block");
+        assert_eq!(bytes, data);
+    }
 
-        let peer = match MockPeer::spawn(data.clone(), part_size, PeerFault::Compressed).await {
-            Ok(p) => p,
-            Err(e) => panic!("spawn mock peer failed: {e}"),
-        };
-
-        let dir = it_scratch_dir("peer3");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
-        let result = download_block_from_peer(
+    async fn peer_response(
+        data: &[u8],
+        part_size: u64,
+        fault: PeerFault,
+    ) -> Result<(PeerAddr, Vec<u8>), super::Ed2kBlockError> {
+        let peer = MockPeer::spawn(data.to_vec(), part_size, fault)
+            .await
+            .expect("mock peer");
+        download_block_from_peer(
             peer.peer_addr(),
-            &root,
+            &root_hash(data, part_size),
             0,
-            total,
+            data.len() as u64,
             part_size,
             false,
-            &dest,
             &new_cancel(),
             &no_limit(),
             fresh_hashset_cache(),
             empty_progress(),
         )
-        .await;
+        .await
+    }
 
-        let (_, md4) = match result {
-            Ok(v) => v,
-            Err(e) => panic!("compressed download failed: {e:?}"),
-        };
-        assert_eq!(md4, root);
-
-        let on_disk = match tokio::fs::read(&dest).await {
-            Ok(b) => b,
-            Err(e) => panic!("read dest failed: {e}"),
-        };
-        assert_eq!(on_disk, data);
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
+    #[tokio::test]
+    async fn peer_rejects_other_file_and_unrequested_bytes() {
+        let data = vec![7; 4 * hash::BLOCK_SIZE as usize];
+        for fault in [PeerFault::WrongFile, PeerFault::Unrequested] {
+            let error = peer_response(&data, hash::PART_SIZE, fault)
+                .await
+                .expect_err("foreign bytes");
+            assert!(matches!(error.source, DownloadError::Ed2kIntegrity(_)));
         }
     }
 
     // --- peer 层：4. 投毒 hashset → Ed2kIntegrity ---
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn peer_poisoned_hashset_rejected_as_integrity() {
-        let part_size: u64 = 256;
         let data: Vec<u8> = (0..800u32).map(|i| (i % 250) as u8).collect();
-        let total = data.len() as u64;
-        let root = root_hash(&data, part_size);
-        assert_eq!(hash::part_count(total, part_size), 4);
-
-        let peer = match MockPeer::spawn(data.clone(), part_size, PeerFault::PoisonHashset).await {
-            Ok(p) => p,
-            Err(e) => panic!("spawn mock peer failed: {e}"),
-        };
-
-        let dir = it_scratch_dir("peer4");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
-        let result = download_block_from_peer(
-            peer.peer_addr(),
-            &root,
-            0,
-            total,
-            part_size,
-            false,
-            &dest,
-            &new_cancel(),
-            &no_limit(),
-            fresh_hashset_cache(),
-            empty_progress(),
-        )
-        .await;
-
-        let Err(err) = result else {
-            panic!("poisoned hashset must fail download");
-        };
-        assert!(
-            matches!(err.source, DownloadError::Ed2kIntegrity(_)),
-            "expected Ed2kIntegrity, got {:?}",
-            err.source
-        );
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
+        let error = peer_response(&data, 256, PeerFault::PoisonHashset)
+            .await
+            .expect_err("poisoned hashset");
+        assert!(matches!(error.source, DownloadError::Ed2kIntegrity(_)));
     }
 
-    // --- peer 层：5. 越界分片 → Ed2kIntegrity ---
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn peer_out_of_bounds_part_rejected_as_integrity() {
-        let part_size = hash::PART_SIZE;
-        let data: Vec<u8> = (0..500u32).map(|i| (i % 200) as u8).collect();
-        let total = data.len() as u64;
-        let root = root_hash(&data, part_size);
-        assert_eq!(hash::part_count(total, part_size), 1);
-
-        let peer = match MockPeer::spawn(data.clone(), part_size, PeerFault::OutOfBounds).await {
-            Ok(p) => p,
-            Err(e) => panic!("spawn mock peer failed: {e}"),
-        };
-
-        let dir = it_scratch_dir("peer5");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
-        let result = download_block_from_peer(
-            peer.peer_addr(),
-            &root,
-            0,
-            total,
-            part_size,
-            false,
-            &dest,
-            &new_cancel(),
-            &no_limit(),
-            fresh_hashset_cache(),
-            empty_progress(),
-        )
-        .await;
-
-        let Err(err) = result else {
-            panic!("out-of-bounds sendingpart must fail download");
-        };
-        assert!(
-            matches!(err.source, DownloadError::Ed2kIntegrity(_)),
-            "expected Ed2kIntegrity, got {:?}",
-            err.source
-        );
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
+        let error = peer_response(&[1; 500], hash::PART_SIZE, PeerFault::OutOfBounds)
+            .await
+            .expect_err("bounds");
+        assert!(matches!(error.source, DownloadError::Ed2kIntegrity(_)));
     }
 
-    // --- peer 层：6. 长度不符 → Ed2kIntegrity ---
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn peer_length_mismatch_rejected_as_integrity() {
-        let part_size = hash::PART_SIZE;
-        let data: Vec<u8> = (0..500u32).map(|i| (i % 200) as u8).collect();
-        let total = data.len() as u64;
-        let root = root_hash(&data, part_size);
-        assert_eq!(hash::part_count(total, part_size), 1);
-
-        let peer = match MockPeer::spawn(data.clone(), part_size, PeerFault::LengthMismatch).await {
-            Ok(p) => p,
-            Err(e) => panic!("spawn mock peer failed: {e}"),
-        };
-
-        let dir = it_scratch_dir("peer6");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
-        let result = download_block_from_peer(
-            peer.peer_addr(),
-            &root,
-            0,
-            total,
-            part_size,
-            false,
-            &dest,
-            &new_cancel(),
-            &no_limit(),
-            fresh_hashset_cache(),
-            empty_progress(),
-        )
-        .await;
-
-        let Err(err) = result else {
-            panic!("length-mismatch sendingpart must fail download");
-        };
-        assert!(
-            matches!(err.source, DownloadError::Ed2kIntegrity(_)),
-            "expected Ed2kIntegrity, got {:?}",
-            err.source
-        );
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
+        let error = peer_response(&[1; 500], hash::PART_SIZE, PeerFault::LengthMismatch)
+            .await
+            .expect_err("length");
+        assert!(matches!(error.source, DownloadError::Ed2kIntegrity(_)));
     }
 
-    // --- peer 层：7. 连接失败 → 非 Ed2kIntegrity（Io/Ed2k） ---
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn peer_connection_failure_is_not_integrity_violation() {
-        let part_size = hash::PART_SIZE;
-        let data: Vec<u8> = vec![1u8; 300];
-        let total = data.len() as u64;
-        let root = root_hash(&data, part_size);
-
-        // 端口 1 为特权端口，本机通常未监听，连接会被立即拒绝（纯网络失败）。
         let dead_peer = PeerAddr {
             ip: Ipv4Addr::LOCALHOST,
             port: 1,
         };
-
-        let dir = it_scratch_dir("peer7");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
-        let result = download_block_from_peer(
+        let error = download_block_from_peer(
             dead_peer,
-            &root,
+            &[0; 16],
             0,
-            total,
-            part_size,
+            300,
+            hash::PART_SIZE,
             false,
-            &dest,
             &new_cancel(),
             &no_limit(),
             fresh_hashset_cache(),
             empty_progress(),
         )
-        .await;
-
-        let Err(err) = result else {
-            panic!("connecting to dead port must fail");
-        };
-        assert!(
-            !matches!(err.source, DownloadError::Ed2kIntegrity(_)),
-            "pure network failure must not be classified as Ed2kIntegrity, got {:?}",
-            err.source
-        );
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
+        .await
+        .expect_err("connection refused");
+        assert!(!matches!(error.source, DownloadError::Ed2kIntegrity(_)));
     }
 
-    // --- peer 层：8. cancel → Cancelled ---
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn peer_cancelled_before_read_returns_cancelled() {
-        let part_size = hash::PART_SIZE;
-        let data: Vec<u8> = vec![7u8; 300];
-        let total = data.len() as u64;
-        let root = root_hash(&data, part_size);
-
-        let peer = match MockPeer::spawn(data.clone(), part_size, PeerFault::None).await {
-            Ok(p) => p,
-            Err(e) => panic!("spawn mock peer failed: {e}"),
-        };
-
-        let dir = it_scratch_dir("peer8");
-        let dest = dir.join("out.tmp");
-        prep_dest(&dest, total).await;
-
+        let data = vec![7; 300];
+        let root = root_hash(&data, hash::PART_SIZE);
+        let peer = MockPeer::spawn(data, hash::PART_SIZE, PeerFault::None)
+            .await
+            .expect("mock peer");
         let cancel = new_cancel();
         cancel.cancel();
-
-        let result = download_block_from_peer(
+        let error = download_block_from_peer(
             peer.peer_addr(),
             &root,
             0,
-            total,
-            part_size,
+            300,
+            hash::PART_SIZE,
             false,
-            &dest,
             &cancel,
             &no_limit(),
             fresh_hashset_cache(),
             empty_progress(),
         )
-        .await;
-
-        let Err(err) = result else {
-            panic!("pre-cancelled token must abort download");
-        };
-        assert!(
-            matches!(err.source, DownloadError::Cancelled),
-            "expected Cancelled, got {:?}",
-            err.source
-        );
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
-        }
+        .await
+        .expect_err("pre-cancelled");
+        assert!(matches!(error.source, DownloadError::Cancelled));
     }
 
     // --- server 层：9. happy 找源，HighID 还原正确 ---
@@ -2951,8 +2461,13 @@ mod tests {
         let total = hash::MAX_FILE_SIZE;
         insert_it_task(&db, task_id, total).await;
         let temp = dir.join("large.part");
+        let layout = Layout {
+            root: [0; 16],
+            total,
+            part_size: hash::PART_SIZE,
+        };
         let result =
-            super::prepare_temp_and_blocks(&db, task_id, &temp, total, hash::PART_SIZE, Some(0))
+            prepare_temp_and_blocks(&db, task_id, &temp, layout, Some(0), None, &new_cancel())
                 .await;
         assert!(matches!(result, Err(DownloadError::Ed2k(_))));
         assert_eq!(
@@ -2976,112 +2491,583 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn ed2k_resume_snapshot_skips_durable_blocks_and_resets_recreated_temp() {
-        let (db, dir) = open_it_db("resume_snapshot").await;
-        let task_id = "resume-snapshot";
-        let part_size = 32;
-        let total = 65;
-        insert_it_task(&db, task_id, total).await;
-        let temp = dir.join("resume.part");
-        super::prepare_temp_and_blocks(&db, task_id, &temp, total, part_size, None)
-            .await
-            .expect("prepare");
-        let data = vec![7u8; total as usize];
-        tokio::fs::write(&temp, &data).await.expect("write data");
-        let hashes = [
-            hash::hash_part(&data[..32]),
-            hash::hash_part(&data[32..64]),
-            hash::hash_part(&data[64..]),
-        ];
-        super::persist_verified_blocks(
+    async fn ed2k_private_resume_never_adopts_external_legacy() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let data = base.path().join("private");
+        std::fs::create_dir(&data)?;
+        let workspace =
+            fluxdown_storage_guard::Workspace::bind(&data, &std::fs::File::open(&data)?)?;
+        let (db, _guard) = Db::open_in_container(&data, workspace).await?;
+        let id = "private-resume";
+        let layout = Layout {
+            root: hash::hash_part(b"test"),
+            total: 4,
+            part_size: 8,
+        };
+        insert_it_task(&db, id, 4).await;
+        db.init_ed2k_blocks(id, 1).await?;
+        db.update_ed2k_block(id, 0, BLOCK_VERIFIED, 4, false)
+            .await?;
+        let external = base
+            .path()
+            .join(format!("old{}", crate::downloader::TEMP_EXT));
+        std::fs::write(&external, b"test")?;
+        let (temp, legacy) = super::temp_paths(
             &db,
-            task_id,
-            &temp,
-            &[
-                (0, BLOCK_VERIFIED, 32, false),
-                (2, BLOCK_VERIFIED, 1, false),
-            ],
-            Some(&hashes),
+            id,
+            base.path().to_str().expect("directory"),
+            "new",
+            "old",
+            true,
         )
-        .await
-        .expect("commit verified");
-        let restored = super::prepare_temp_and_blocks(
+        .await?;
+        let legacy = legacy.expect("private legacy path");
+        let cancel = new_cancel();
+        assert!(
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, Some(legacy.clone()), &cancel)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&external)?, b"test");
+        assert!(!temp.exists());
+        assert!(db.ed2k_binding(id).await?.is_none());
+        std::fs::write(&legacy, b"test")?;
+        let restored =
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, Some(legacy), &cancel).await?;
+        assert_eq!(restored.snapshot.verified_bytes, 4);
+        assert!(db.staging().expect("workspace").contains(&temp)?);
+        assert_eq!(std::fs::read(&external)?, b"test");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ed2k_first_batch_requires_durable_intent_before_writing() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Db::open(root.path()).await?;
+        let id = "intent";
+        let temp = root.path().join("intent.part");
+        let layout = Layout {
+            root: root_hash(b"abcdef", 4),
+            total: 6,
+            part_size: 4,
+        };
+        insert_it_task(&db, id, layout.total).await;
+        let cancel = new_cancel();
+        let mut prepared =
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel).await?;
+        let saved = db.ed2k_binding(id).await?;
+        let hashes = [hash::hash_part(b"abcd"), hash::hash_part(b"ef")];
+        let writes = || vec![(1, b"ef".to_vec())];
+        for bad in [None, Some(&[[0; 16]; 2][..])] {
+            assert!(
+                prepared
+                    .storage
+                    .persist_verified_blocks(&db, id, writes(), bad, &cancel)
+                    .await
+                    .is_err()
+            );
+        }
+        sqlx::query(
+            "CREATE TRIGGER reject_intent BEFORE INSERT ON ed2k_hashset
+             BEGIN SELECT RAISE(ABORT, 'reject intent'); END",
+        )
+        .execute(db.pool())
+        .await?;
+        assert!(
+            prepared
+                .storage
+                .persist_verified_blocks(&db, id, writes(), Some(&hashes), &cancel)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&temp)?, [0; 6]);
+        assert_eq!(db.ed2k_binding(id).await?, saved);
+        assert!(db.load_ed2k_hashset(id).await?.is_none());
+        drop(prepared);
+        std::fs::write(&temp, b"abcdef")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&temp)?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))?;
+        assert!(
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&temp)?, b"abcdef");
+        assert_eq!(db.ed2k_binding(id).await?, saved);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ed2k_first_sync_reopens_missing_and_rejects_replacement() -> anyhow::Result<()> {
+        for part_size in [16, 4] {
+            let root = tempfile::tempdir()?;
+            let db = Db::open(root.path()).await?;
+            let id = "first-sync";
+            let temp = root.path().join("first.part");
+            let bytes = b"abcdefghij";
+            let layout = Layout {
+                root: root_hash(bytes, part_size),
+                total: bytes.len() as u64,
+                part_size,
+            };
+            let multi = part_size == 4;
+            let hashes = multi.then(|| bytes.chunks(4).map(hash::hash_part).collect::<Vec<_>>());
+            let writes = || {
+                if multi {
+                    vec![(2, b"ij".to_vec()), (0, b"abcd".to_vec())]
+                } else {
+                    vec![(0, bytes.to_vec())]
+                }
+            };
+            let synced = if multi { b"abcd\0\0\0\0ij" } else { bytes };
+            let cancel = new_cancel();
+            insert_it_task(&db, id, layout.total).await;
+            let mut prepared =
+                prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel).await?;
+            sqlx::query(
+                "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON ed2k_blocks
+                 WHEN NEW.state = 3 BEGIN SELECT RAISE(ABORT, 'reject checkpoint'); END",
+            )
+            .execute(db.pool())
+            .await?;
+            assert!(
+                prepared
+                    .storage
+                    .persist_verified_blocks(&db, id, writes(), hashes.as_deref(), &cancel)
+                    .await
+                    .is_err()
+            );
+            drop(prepared);
+            assert_eq!(std::fs::read(&temp)?, synced);
+            db.close().await;
+            drop(db);
+
+            let db = Db::open(root.path()).await?;
+            let mut first =
+                prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel).await?;
+            assert_eq!(first.snapshot.verified_bytes, 0);
+            assert_eq!(first.snapshot.pending().len(), if multi { 3 } else { 1 });
+            assert_eq!(first.hashes, hashes);
+            // Leave a second synced intent outstanding for the rejection cases.
+            assert!(
+                first
+                    .storage
+                    .persist_verified_blocks(&db, id, writes(), first.hashes.as_deref(), &cancel)
+                    .await
+                    .is_err()
+            );
+            drop(first);
+            sqlx::query("DROP TRIGGER reject_checkpoint")
+                .execute(db.pool())
+                .await?;
+            let saved = db.ed2k_binding(id).await?;
+            let rows = db.load_ed2k_blocks(id).await?;
+            assert!(
+                rows.iter()
+                    .all(|&(_, state, count, _)| state == BLOCK_MISSING && count == 0)
+            );
+            assert_eq!(
+                db.load_task_by_id(id)
+                    .await?
+                    .expect("task")
+                    .downloaded_bytes,
+                0
+            );
+            let original = root.path().join("original");
+            std::fs::rename(&temp, &original)?;
+            std::fs::write(&temp, synced)?;
+            assert!(
+                prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&temp)?, synced);
+            std::fs::remove_file(&temp)?;
+            std::fs::rename(&original, &temp)?;
+            let mut torn = *synced;
+            torn[0] = 0;
+            std::fs::write(&temp, torn)?;
+            std::fs::File::options()
+                .write(true)
+                .open(&temp)?
+                .set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+                )?;
+            assert!(
+                prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&temp)?, torn);
+            std::fs::write(&temp, synced)?;
+            if let Some(hashes) = &hashes {
+                assert_eq!(
+                    db.load_ed2k_hashset(id).await?.as_deref(),
+                    Some(hashes.as_flattened())
+                );
+                db.save_ed2k_hashset(id, &[0; 48]).await?;
+                assert!(
+                    prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+                        .await
+                        .is_err()
+                );
+                db.save_ed2k_hashset(id, hashes.as_flattened()).await?;
+            }
+            assert_eq!(db.ed2k_binding(id).await?, saved);
+            assert_eq!(db.load_ed2k_blocks(id).await?, rows);
+            let mut restored =
+                prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel).await?;
+            assert_eq!(restored.snapshot.verified_bytes, 0);
+            assert_eq!(restored.snapshot.pending().len(), if multi { 3 } else { 1 });
+            assert_eq!(restored.hashes, hashes);
+            assert_eq!(db.load_ed2k_blocks(id).await?, rows);
+            assert_eq!(
+                db.load_task_by_id(id)
+                    .await?
+                    .expect("task")
+                    .downloaded_bytes,
+                0
+            );
+            restored
+                .storage
+                .persist_verified_blocks(&db, id, writes(), restored.hashes.as_deref(), &cancel)
+                .await?;
+            assert_eq!(
+                db.load_task_by_id(id)
+                    .await?
+                    .expect("task")
+                    .downloaded_bytes,
+                if multi { 6 } else { 10 }
+            );
+            drop(restored);
+            db.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ed2k_resume_rechecks_durable_blocks_and_preserves_replacements() {
+        let (db, dir) = open_it_db("resume_snapshot").await;
+        let id = "resume-snapshot";
+        let data = [7u8; 65];
+        let layout = Layout {
+            root: root_hash(&data, 32),
+            total: 65,
+            part_size: 32,
+        };
+        let hashes: Vec<_> = data.chunks(32).map(hash::hash_part).collect();
+        let cancel = new_cancel();
+        insert_it_task(&db, id, layout.total).await;
+        let temp = dir.join("resume.part");
+        let mut prepared = prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+            .await
+            .expect("create");
+        prepared
+            .storage
+            .persist_verified_blocks(
+                &db,
+                id,
+                vec![(0, data[..32].to_vec()), (2, data[64..].to_vec())],
+                Some(&hashes),
+                &cancel,
+            )
+            .await
+            .expect("sync verified blocks");
+        drop(prepared);
+        // A crash between sync and the DB commit leaves extra bytes but no checkpoint.
+        tokio::fs::write(&temp, data)
+            .await
+            .expect("uncommitted part 1");
+        let restored = prepare_temp_and_blocks(
             &db,
-            task_id,
+            id,
             &temp,
-            total,
-            part_size,
+            layout,
             Some(32 + crate::disk_space::PRECHECK_MARGIN),
+            None,
+            &cancel,
         )
         .await
         .expect("resume using remaining space");
-        assert_eq!(restored.verified_bytes, 33);
-        assert_eq!(restored.pending().into_iter().collect::<Vec<_>>(), vec![1]);
-        let blob = db
-            .load_ed2k_hashset(task_id)
-            .await
-            .expect("hashset")
-            .expect("present");
-        assert_eq!(blob.as_chunks::<16>().0, &hashes);
-
-        tokio::fs::write(&temp, b"invalid-size")
-            .await
-            .expect("replace temp");
-        let reset = super::prepare_temp_and_blocks(&db, task_id, &temp, total, part_size, None)
-            .await
-            .expect("recreate");
-        assert_eq!(reset.verified_bytes, 0);
+        assert_eq!(restored.snapshot.verified_bytes, 33);
+        assert_eq!(restored.snapshot.pending(), [1]);
+        assert_eq!(restored.hashes.as_deref(), Some(hashes.as_slice()));
         assert_eq!(
-            reset.pending().into_iter().collect::<Vec<_>>(),
-            vec![0, 1, 2]
-        );
-        assert!(
-            db.load_ed2k_blocks(task_id)
+            db.load_task_by_id(id)
                 .await
-                .expect("reset rows")
-                .iter()
-                .all(|(_, state, bytes, _)| *state == BLOCK_MISSING && *bytes == 0)
+                .expect("read")
+                .expect("task")
+                .downloaded_bytes,
+            33
         );
-        drop(db);
-        if let Err(error) = tokio::fs::remove_dir_all(dir).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
+        drop(restored);
+        let saved = db.load_ed2k_blocks(id).await.expect("rows");
+        let binding = db.ed2k_binding(id).await.expect("binding");
+        let mut corrupt = data;
+        corrupt[0] ^= 1;
+        tokio::fs::write(&temp, corrupt)
+            .await
+            .expect("corrupt confirmed part");
+        assert!(
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.load_ed2k_blocks(id).await.expect("still bound"), saved);
+        tokio::fs::rename(&temp, dir.join("original"))
+            .await
+            .expect("move");
+        for replacement in [&data[..], b"wrong size".as_slice()] {
+            tokio::fs::write(&temp, replacement).await.expect("replace");
+            assert!(
+                prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                tokio::fs::read(&temp).await.expect("unchanged"),
+                replacement
+            );
+            assert_eq!(db.load_ed2k_blocks(id).await.expect("rows"), saved);
+            assert_eq!(db.ed2k_binding(id).await.expect("binding"), binding);
         }
+        tokio::fs::remove_file(&temp)
+            .await
+            .expect("remove replacement");
+        tokio::fs::create_dir(&temp).await.expect("non-file");
+        assert!(
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.load_ed2k_blocks(id).await.expect("rows"), saved);
+        drop(db);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
 
     #[tokio::test]
     async fn ed2k_sync_failure_never_persists_verified_markers() {
         let (db, dir) = open_it_db("sync_order").await;
-        let task_id = "sync-order";
-        insert_it_task(&db, task_id, 32).await;
-        db.init_ed2k_blocks(task_id, 1).await.expect("init");
-        let result = super::persist_verified_blocks(
-            &db,
-            task_id,
-            &dir.join("missing.part"),
-            &[(0, BLOCK_VERIFIED, 32, false)],
-            Some(&[[7u8; 16]]),
-        )
-        .await;
+        let id = "sync-order";
+        let temp = dir.join("missing.part");
+        let layout = Layout {
+            root: hash::hash_part(&[7; 32]),
+            total: 32,
+            part_size: 64,
+        };
+        insert_it_task(&db, id, 32).await;
+        let cancel = new_cancel();
+        let mut prepared = prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+            .await
+            .expect("create");
+        let binding = db.ed2k_binding(id).await.expect("binding");
+        tokio::fs::rename(&temp, dir.join("moved"))
+            .await
+            .expect("move");
+        let result = prepared
+            .storage
+            .persist_verified_blocks(&db, id, vec![(0, vec![7; 32])], None, &cancel)
+            .await;
         assert!(matches!(result, Err(DownloadError::Io(_))));
         assert_eq!(
-            db.load_ed2k_blocks(task_id).await.expect("blocks"),
-            vec![(0, BLOCK_MISSING, 0, 0)]
+            db.load_ed2k_blocks(id).await.expect("rows"),
+            [(0, BLOCK_MISSING, 0, 0)]
         );
-        assert!(
-            db.load_ed2k_hashset(task_id)
-                .await
-                .expect("hashset")
-                .is_none()
-        );
+        assert_eq!(db.ed2k_binding(id).await.expect("binding"), binding);
+        assert!(db.load_ed2k_hashset(id).await.expect("hashset").is_none());
+        drop(prepared);
         drop(db);
-        if let Err(error) = tokio::fs::remove_dir_all(dir).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[ED2K tests] fixture cleanup failed: {}", error);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ed2k_symlink_and_hardlink_cannot_supply_an_unbound_checkpoint() {
+        let (db, dir) = open_it_db("aliased").await;
+        let id = "aliased";
+        let temp = dir.join("temp");
+        let other = dir.join("other");
+        let layout = Layout {
+            root: hash::hash_part(b"test"),
+            total: 4,
+            part_size: 8,
+        };
+        insert_it_task(&db, id, 4).await;
+        db.init_ed2k_blocks(id, 1).await.expect("init");
+        db.update_ed2k_block(id, 0, BLOCK_VERIFIED, 4, false)
+            .await
+            .expect("legacy marker");
+        std::fs::write(&other, b"test").expect("other output");
+        for hard in [false, true] {
+            if hard {
+                std::fs::hard_link(&other, &temp).expect("hardlink");
+            } else {
+                std::os::unix::fs::symlink(&other, &temp).expect("symlink");
+            }
+            assert!(
+                prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &new_cancel())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                db.load_ed2k_blocks(id).await.expect("rows"),
+                [(0, BLOCK_VERIFIED, 4, 0)]
+            );
+            assert!(db.ed2k_binding(id).await.expect("binding").is_none());
+            std::fs::remove_file(&temp).expect("remove alias");
         }
+        assert_eq!(std::fs::read(other).expect("other output"), b"test");
+        drop(db);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn ed2k_revoked_checkpoint_cannot_write_even_the_same_path() {
+        let (db, dir) = open_it_db("revoked").await;
+        let id = "revoked";
+        let temp = dir.join("download.part");
+        let layout = Layout {
+            root: hash::hash_part(b"test"),
+            total: 4,
+            part_size: 8,
+        };
+        insert_it_task(&db, id, 4).await;
+        let cancel = new_cancel();
+        let mut old = prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+            .await
+            .expect("first binding");
+        db.reset_ed2k_blocks(id)
+            .await
+            .expect("revoke former binding");
+        assert!(
+            old.storage
+                .persist_verified_blocks(&db, id, vec![(0, b"test".to_vec())], None, &cancel,)
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio::fs::read(&temp).await.expect("preserved"), [0; 4]);
+        assert_eq!(
+            db.load_ed2k_blocks(id).await.expect("rows"),
+            [(0, BLOCK_MISSING, 0, 0)]
+        );
+        drop(old);
+        drop(db);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn ed2k_cancellation_and_replacement_cannot_publish_or_write() {
+        let (_root, db, dir) = Db::isolated_output().await;
+        let url = ed2k_link("out", b"test", 8);
+        let mut params = crate::downloader::test_support::params_with_interceptor(
+            &url,
+            crate::intercept::noop(),
+        )
+        .await
+        .expect("download parameters");
+        params.db = db.clone();
+        params.save_dir = dir.to_str().expect("output directory").to_owned();
+        params.file_name = "out".into();
+        let id = params.task_id.as_str();
+        let temp = dir.join(format!("out{}", crate::downloader::TEMP_EXT));
+        let layout = Layout {
+            root: hash::hash_part(b"test"),
+            total: 4,
+            part_size: 8,
+        };
+        db.insert_task(id, &url, "out", &params.save_dir, 1, 4, "", "", "", 0)
+            .await
+            .expect("task");
+        let cancel = params.cancel_token.clone();
+        let mut prepared = prepare_temp_and_blocks(&db, id, &temp, layout, None, None, &cancel)
+            .await
+            .expect("create");
+        let stopped = new_cancel();
+        stopped.cancel();
+        assert!(matches!(
+            prepared
+                .storage
+                .persist_verified_blocks(&db, id, vec![(0, b"test".to_vec())], None, &stopped,)
+                .await,
+            Err(DownloadError::Cancelled)
+        ));
+        assert_eq!(tokio::fs::read(&temp).await.expect("preallocation"), [0; 4]);
+        prepared
+            .storage
+            .persist_verified_blocks(&db, id, vec![(0, b"test".to_vec())], None, &cancel)
+            .await
+            .expect("sync");
+        let verified = prepared
+            .storage
+            .verify_for_publication(&db, id, &cancel)
+            .await
+            .expect("verify");
+        tokio::fs::rename(&temp, dir.join("verified"))
+            .await
+            .expect("move");
+        tokio::fs::write(&temp, b"evil").await.expect("replace");
+        let result =
+            super::publish_output(&params, &temp, "out", 4, &prepared.storage, verified).await;
+        let Err(DownloadError::Io(error)) = &result else {
+            panic!("unexpected publication result: {result:?}");
+        };
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::file_hash::FileHashError>()),
+            Some(crate::file_hash::FileHashError::Stale)
+        ));
+        assert!(!dir.join("out").exists());
+        assert_eq!(tokio::fs::read(&temp).await.expect("replacement"), b"evil");
+        assert_eq!(
+            tokio::fs::read(dir.join("verified"))
+                .await
+                .expect("original"),
+            b"test"
+        );
+    }
+
+    #[tokio::test]
+    async fn ed2k_unbound_resume_requires_revalidated_hashes_before_legacy_adoption() {
+        let (db, dir) = open_it_db("legacy").await;
+        let id = "legacy";
+        let legacy = dir.join("old.part");
+        let temp = dir.join("new.part");
+        let layout = Layout {
+            root: hash::hash_part(b"test"),
+            total: 4,
+            part_size: 8,
+        };
+        insert_it_task(&db, id, 4).await;
+        db.init_ed2k_blocks(id, 1).await.expect("init");
+        db.update_ed2k_block(id, 0, BLOCK_VERIFIED, 4, false)
+            .await
+            .expect("legacy marker");
+        tokio::fs::write(&legacy, b"evil").await.expect("unrelated");
+        let cancel = new_cancel();
+        assert!(
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, Some(legacy.clone()), &cancel)
+                .await
+                .is_err()
+        );
+        assert!(!temp.exists());
+        assert_eq!(tokio::fs::read(&legacy).await.expect("preserved"), b"evil");
+        tokio::fs::write(&legacy, b"test").await.expect("restore");
+        let prepared =
+            prepare_temp_and_blocks(&db, id, &temp, layout, None, Some(legacy.clone()), &cancel)
+                .await
+                .expect("verified legacy migration");
+        assert_eq!(prepared.snapshot.verified_bytes, 4);
+        assert_eq!(tokio::fs::read(&temp).await.expect("migrated"), b"test");
+        assert!(!legacy.exists());
+        drop(prepared);
+        drop(db);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
 
     #[tokio::test]
@@ -3096,8 +3082,10 @@ mod tests {
         let progress = empty_progress();
         progress.lock().expect("progress").insert(1, 2);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let input = crate::download_manager::Received::new("memory-only", tx.downgrade());
         let guard = super::AbortOnDrop(super::spawn_progress_reporter(
             super::ProgressReporterContext {
+                input: Some(input.clone()),
                 blocks: Arc::clone(&blocks),
                 progress_tx: tx,
                 task_id: "memory-only".into(),
@@ -3114,6 +3102,12 @@ mod tests {
             .expect("first sample")
             .expect("sample");
         assert_eq!(sample.downloaded_bytes, 34);
+        assert_eq!(
+            sample.transfer_bytes,
+            Some(0),
+            "restored and in-flight bytes are not verified input"
+        );
+        input.record(3);
         let details = sample.segment_details.expect("segments");
         assert_eq!(
             (
@@ -3144,6 +3138,11 @@ mod tests {
             .expect("invalidated sample")
             .expect("sample");
         assert_eq!(sample.downloaded_bytes, 3);
+        assert_eq!(
+            sample.transfer_bytes,
+            Some(3),
+            "invalidation must not debit accepted payload"
+        );
         assert_eq!(
             blocks
                 .lock()

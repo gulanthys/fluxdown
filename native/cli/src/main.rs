@@ -11,14 +11,18 @@ use fluxdown_cli::exit::ExitCode;
 use fluxdown_cli::format::{
     human_bytes, human_time, percent, rss_item_status_name, status_name, truncate,
 };
-use fluxdown_engine::logger::{self, startup};
+use fluxdown_engine::logger::startup;
 use fluxdown_protocol::daemon::{CreateTaskRequest, RssSourceDto};
+use fluxdown_storage_guard::{Registry, Role};
 
 /// mimalloc 全局分配器：`--local` 内嵌引擎时吞吐与内存碎片均优于 musl/glibc 默认分配器。
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod local;
+#[cfg(test)]
+#[path = "../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
 
 /// 默认服务基址（本机 API 服务，仅监听 127.0.0.1）。
 const DEFAULT_URL: &str = "http://127.0.0.1:17800";
@@ -262,24 +266,12 @@ enum ConfigCmd {
     Path,
 }
 
+fn data_dir_candidate() -> PathBuf {
+    let explicit = std::env::var_os("FLUXDOWN_DATA_DIR").map(PathBuf::from);
+    fluxdown_engine::data_dir::data_dir_candidate(explicit.as_deref())
+}
+
 fn main() -> ProcExitCode {
-    let override_dir = std::env::var_os("FLUXDOWN_DATA_DIR").map(PathBuf::from);
-    let data_dir = fluxdown_engine::data_dir::resolve_data_dir(override_dir.as_deref())
-        .map_err(logger::LoggerInitError::ResolveDataDirectory)
-        .and_then(|data_dir| {
-            logger::init_with_dir(&data_dir)?;
-            Ok(data_dir)
-        });
-    let data_dir = match data_dir {
-        Ok(data_dir) => data_dir,
-        Err(error) => {
-            eprintln!(
-                "fluxdown: failed to initialize logger: {}",
-                logger::format_error_chain(&error)
-            );
-            return ProcExitCode::from(ExitCode::Unknown.code() as u8);
-        }
-    };
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -288,7 +280,7 @@ fn main() -> ProcExitCode {
                 fluxdown_engine::logger::report_error("cli", "parse arguments", &error);
             }
             if let Err(print_error) = error.print() {
-                fluxdown_engine::logger::report_error("cli", "print argument error", &print_error);
+                eprintln!("fluxdown: failed to print argument error: {print_error}");
             }
             return ProcExitCode::from(u8::try_from(exit_code).unwrap_or(1));
         }
@@ -304,7 +296,7 @@ fn main() -> ProcExitCode {
             return ProcExitCode::from(ExitCode::Unknown.code() as u8);
         }
     };
-    let code = rt.block_on(run(cli, &data_dir));
+    let code = rt.block_on(run(cli));
     ProcExitCode::from(code as u8)
 }
 
@@ -341,12 +333,12 @@ fn read_url_file(path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-async fn run(cli: Cli, data_dir: &Path) -> i32 {
+async fn run(cli: Cli) -> i32 {
     let json = cli.json;
 
     // config 子命令是纯本地文件操作，不连服务器、不需要 token —— 提前分流。
     if let Command::Config(args) = cli.command {
-        return match cmd_config(args.action, json, data_dir) {
+        return match cmd_config(args.action, json, &data_dir_candidate()) {
             Ok(()) => ExitCode::Success.code(),
             Err(e) => {
                 fluxdown_engine::logger::report_error("cli", "config command", &e);
@@ -368,7 +360,8 @@ async fn run(cli: Cli, data_dir: &Path) -> i32 {
         let Command::Add(a) = cli.command else {
             unreachable!("guarded by matches! above")
         };
-        return match local::run_add_local(*a, json, data_dir).await {
+        let data_dir = data_dir_candidate();
+        return match local::run_add_local(*a, json, &data_dir).await {
             Ok(()) => ExitCode::Success.code(),
             Err(e) => {
                 fluxdown_engine::logger::report_error("cli", "local add", &e);
@@ -447,6 +440,11 @@ fn cmd_config(action: ConfigCmd, json: bool, data_dir: &Path) -> Result<(), Conf
         source,
     };
     let read_level = || startup::read_level(data_dir).map(startup::setting_name);
+    let write_level = |level| {
+        let lease = Registry::managed()?.acquire(data_dir, Role::LogSettings)?;
+        lease.verify()?;
+        startup::write_level(data_dir, level)
+    };
     match action {
         ConfigCmd::Set { key, value } if key == startup::KEY => {
             let level =
@@ -454,12 +452,12 @@ fn cmd_config(action: ConfigCmd, json: bool, data_dir: &Path) -> Result<(), Conf
                     key,
                     reason: error.to_string(),
                 })?;
-            startup::write_level(data_dir, level).map_err(io_error)?;
+            write_level(level).map_err(io_error)?;
             println!("set {}", startup::KEY);
             Ok(())
         }
         ConfigCmd::Unset { key } if key == startup::KEY => {
-            startup::write_level(data_dir, None).map_err(io_error)?;
+            write_level(None).map_err(io_error)?;
             println!("unset {}", startup::KEY);
             Ok(())
         }
@@ -468,16 +466,12 @@ fn cmd_config(action: ConfigCmd, json: bool, data_dir: &Path) -> Result<(), Conf
             Ok(())
         }
         ConfigCmd::Set { key, value } => {
-            let mut cfg = CliConfig::load()?;
-            cfg.set(&key, &value)?;
-            cfg.save()?;
+            CliConfig::update(&key, Some(&value))?;
             println!("set {key}");
             Ok(())
         }
         ConfigCmd::Unset { key } => {
-            let mut cfg = CliConfig::load()?;
-            cfg.unset(&key)?;
-            cfg.save()?;
+            CliConfig::update(&key, None)?;
             println!("unset {key}");
             Ok(())
         }
@@ -553,6 +547,34 @@ async fn cmd_info(client: &ApiClient, json: bool) -> Result<(), ClientError> {
     Ok(())
 }
 
+fn record_add_result(
+    created: &mut Vec<String>,
+    first_err: &mut Option<ClientError>,
+    url: &str,
+    result: Result<String, ClientError>,
+) {
+    let error = match result {
+        Ok(id) if !id.trim().is_empty() => {
+            created.push(id);
+            return;
+        }
+        Ok(_) => {
+            // 请求可能已生效，不能因缺少回执而再次创建。
+            let e = ClientError {
+                message: "task creation unconfirmed: server returned no task_id; not retrying automatically".to_string(),
+                exit: ExitCode::Unknown,
+            };
+            eprintln!("fluxdown: {e}");
+            e
+        }
+        Err(e) => {
+            eprintln!("fluxdown: failed to add {url}: {e}");
+            e
+        }
+    };
+    first_err.get_or_insert(error);
+}
+
 async fn cmd_add(client: &ApiClient, a: AddArgs, json: bool) -> Result<(), ClientError> {
     let mut urls = a.urls.clone();
     if let Some(f) = &a.input_file {
@@ -604,17 +626,10 @@ async fn cmd_add(client: &ApiClient, a: AddArgs, json: bool) -> Result<(), Clien
             http_password: a.http_passwd.clone().unwrap_or_default(),
             save_site_auth: a.save_auth,
         };
-        match client.create_task(&req).await {
-            Ok(res) => created.push(res.task_id),
-            Err(e) => {
-                eprintln!("fluxdown: failed to add {url}: {e}");
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
+        let result = client.create_task(&req).await.map(|res| res.task_id);
+        record_add_result(&mut created, &mut first_err, &url, result);
     }
-    if json {
+    if json && !created.is_empty() {
         println!(
             "{}",
             serde_json::to_string_pretty(&created).unwrap_or_default()
@@ -980,5 +995,49 @@ async fn cmd_watch(client: &ApiClient, a: WatchArgs) -> Result<(), ClientError> 
             return Ok(());
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_rejects_blank_ids_without_reporting_success() {
+        for id in ["", " \t\r\n", "\u{3000}"] {
+            let mut created = Vec::new();
+            let mut first_err = None;
+            record_add_result(
+                &mut created,
+                &mut first_err,
+                "https://example.org/",
+                Ok(id.into()),
+            );
+            assert!(created.is_empty());
+            let error = first_err.expect("blank task_id must fail");
+            assert_eq!(error.exit.code(), ExitCode::Unknown.code());
+            assert!(error.message.contains("task_id"));
+        }
+    }
+
+    #[test]
+    fn add_keeps_legacy_ids_and_first_error_across_mixed_results() {
+        let mut created = Vec::new();
+        let mut first_err = None;
+        for result in [
+            Ok("old:42".into()),
+            Err(ClientError {
+                message: "invalid URL".into(),
+                exit: ExitCode::BadRequest,
+            }),
+            Ok("  ".into()),
+            Ok("7".into()),
+        ] {
+            record_add_result(&mut created, &mut first_err, "https://example.org/", result);
+        }
+        assert_eq!(created, ["old:42", "7"]);
+        let error = first_err.expect("partial failure must fail the command");
+        assert_eq!(error.exit.code(), ExitCode::BadRequest.code());
+        assert_eq!(error.message, "invalid URL");
     }
 }

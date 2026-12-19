@@ -272,6 +272,9 @@ pub enum PluginEvent {
         task_id: String,
         url: String,
         message: String,
+        /// 仅宿主绑定重试请求，脚本不可见。
+        #[serde(skip)]
+        generation: u64,
     },
     Done {
         task_id: String,
@@ -897,6 +900,11 @@ pub trait ScriptRuntime: Send + Sync {
     fn spawn_handle(&self) -> tokio::runtime::Handle;
 }
 
+tokio::task_local! {
+    // 仅在 requestRetry 的同步桥调用期间绑定，返回即恢复，不跨 await 或派生任务。
+    pub(super) static RETRY_GENERATION: u64;
+}
+
 /// 宿主向脚本暴露的能力桥。`flux.settings` 不在此——它由 manager 从 manifest+config
 /// 构建为类型化 JSON 后经 invoke 方法传入（bridge 无 manifest 语义，无法做类型化）。
 #[async_trait::async_trait]
@@ -957,9 +965,8 @@ pub trait PluginBridge: Send + Sync {
     /// `flux.logger.*` / `console.*`。
     fn log(&self, plugin_id: &str, level: PluginLogLevel, message: &str);
 
-    /// 命令式重试请求（onError 钩子专用，复刻 gopeed `ctx.task.continue()`）：
-    /// 内部经 `plugin_retry_tx` 通道发起延迟 resume；限流在 actor 侧
-    /// （`max_auto_retries`）；不阻塞、不返回决策。`plugin_id` 供审计归属。
+    /// onError 钩子专用：在宿主绑定的原失败代次作用域内同步转发同路重试请求。
+    /// 不阻塞、不返回决策。`plugin_id` 供审计归属。
     fn request_retry(&self, plugin_id: &str, task_id: &str, delay_ms: u64);
 
     /// `flux.task.recordArtifact(name)`：登记任务的衍生产物文件名（同

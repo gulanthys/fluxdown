@@ -1152,6 +1152,7 @@ pub(crate) fn error_text(
         ErrorReason::SaveDirUnavailable => Some("errReasonSaveDirUnavailable"),
         ErrorReason::TaskFilesInUse => Some("errReasonTaskFilesInUse"),
         ErrorReason::TaskFilesNotDeleted => Some("errReasonTaskFilesNotDeleted"),
+        ErrorReason::ProductAuthorityRequired => Some("errReasonProductAuthorityRequired"),
         ErrorReason::TaskFileClearPending => Some("errReasonTaskFileClearPending"),
         ErrorReason::ChangeUrlCredentialOrigin => Some("errReasonChangeUrlCredentialOrigin"),
         ErrorReason::ChangeUrlCheckpoint => Some("errReasonChangeUrlCheckpoint"),
@@ -1365,6 +1366,24 @@ mod tests {
         ] {
             assert_eq!(group_digits(value), expected);
         }
+    }
+
+    #[test]
+    fn product_authority_error_uses_the_active_locale() -> Result<(), fluxdown_ui_i18n::I18nError> {
+        use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
+
+        let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded()?;
+        let conflict = RpcErrorData::new(ApplicationErrorCode::Conflict, false);
+        let denied = conflict
+            .clone()
+            .with_reason(ErrorReason::ProductAuthorityRequired);
+        for locale in ["en", "zh"] {
+            let translator = catalog.translator(locale);
+            let text = super::error_text(&translator, &denied);
+            assert_eq!(text, translator.text("errReasonProductAuthorityRequired"));
+            assert_ne!(text, super::error_text(&translator, &conflict));
+        }
+        Ok(())
     }
 
     #[test]

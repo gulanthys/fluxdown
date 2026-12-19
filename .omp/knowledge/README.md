@@ -21,6 +21,8 @@
 | 文件 | 内容 |
 |---|---|
 | `README.md`（本文件） | 决定细则、架构全图、顶层目录树 |
+| `architecture.md` | 架构原则与验收要求 |
+| `modules.md` | 模块职责与接口依赖矩阵；下载领域见[设计与迁移清单](engine-design/README.md) |
 | `desktop-notifications.md` | 桌面原生通知、开发包身份、激活与验证边界 |
 | `engine.md` | 状态与数据模型、DB 表与字段语义、6 协议、引擎子系统、插件系统、受管组件 |
 | `hosts-and-api.md` | HTTP API 路由组与鉴权、agent / cli / nmh / updater、headless server env 与路由 |

@@ -17,7 +17,7 @@
 //! 归档插件（`contributes.archive`）在起跑前给出预测目录，完成后按最终产物重新决策。
 //! 内容识别只提供有界本地事实，分类与布局仍由插件决定；完成回调无结果或失败时保留
 //! 已保存的选择。合法目录写回 [`CategoryRoute::archive`]，续传沿用已保存的目录。
-//! 只改目录、不改文件名；插件失败只记任务活动（`archive_target`）。
+//! 只改目录、不改文件名；插件失败只记任务活动，已选目录失效则禁止在其他位置启动。
 //!
 //! 普通移动不接管 BT / eD2K、任务组成员、清单子路径与 `out=子目录/名字`。
 //! BT 仅在首次完成、恰好一个选中文件时经 `bt_archive_target` 识别，由 BT 存储迁移
@@ -33,7 +33,7 @@
 #[cfg(feature = "plugins")]
 mod content;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::{DownloadError, DownloadParams, claim_output_name_locked, claim_rename};
 use crate::events::EngineEvent;
+use crate::file_hash::{PersistentFileVersion, VerifiedFile};
 use crate::logger::{log_info, log_warn};
 
 /// 任务的分类目录路由（持久化于 `tasks.category_route`，JSON；空串 = 不路由）。
@@ -97,7 +98,68 @@ pub struct CategoryRule {
     pub save_dir: String,
 }
 
+/// Check a destination before storing it or using it for filesystem access.
+/// The path must be absolute on this host without parent traversal. No cwd,
+/// environment expansion or filesystem lookup is involved. Device namespaces
+/// and UNC shares without a verified host binding are not supported.
+///
+/// # Examples
+///
+/// ```
+/// use fluxdown_engine::category_route::validate_directory;
+///
+/// let root = if cfg!(windows) { r"C:\Downloads" } else { "/downloads" };
+/// assert!(validate_directory(root).is_ok());
+/// assert!(validate_directory("downloads").is_err());
+/// assert!(validate_directory(&format!("{root}/../other")).is_err());
+/// ```
+pub fn validate_directory(path: &str) -> Result<(), String> {
+    let directory = Path::new(path);
+    if !directory.is_absolute() || path.contains('\0') || path.starts_with("//") {
+        return Err("download directory must be an absolute local path on this host".into());
+    }
+    for component in directory.components() {
+        match component {
+            Component::ParentDir => {
+                return Err("download directory must not contain parent components".into());
+            }
+            Component::Prefix(prefix) if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {
+                return Err("device and network directory prefixes are not supported".into());
+            }
+            #[cfg(windows)]
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or("invalid Windows directory component")?;
+                if name.ends_with(['.', ' ']) || name.contains(':') {
+                    return Err("ambiguous Windows directory component".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl CategoryRoute {
+    /// Validate even currently unmatched candidates: a later name or plugin
+    /// decision may activate any of them. Empty fields grant no destination.
+    pub(crate) fn validate_directories(&self) -> Result<(), String> {
+        for directory in [&self.base_dir, &self.other_dir]
+            .into_iter()
+            .chain(self.rules.iter().map(|rule| &rule.save_dir))
+            .chain(self.archive_categories.values())
+            .chain(
+                self.archive
+                    .iter()
+                    .flat_map(|archive| [&archive.category_dir, &archive.base_dir]),
+            )
+        {
+            if !directory.is_empty() {
+                validate_directory(directory)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 文件名命中的分类目录；未命中 / 命中分类未配置目录时为 `None`（留在当前目录）。
     ///
     /// 网址规则固定优先（不看列表位置）：先按列表顺序取首个命中且配置了目录的 `url`
@@ -157,30 +219,34 @@ impl CategoryRoute {
             .then_some(self.other_dir.as_str())
     }
 
-    /// 解析 `tasks.category_route`；空串为 `None`，损坏的值记日志后按不路由处理。
-    pub(crate) fn from_column(task_id: &str, text: &str) -> Option<Self> {
+    /// A malformed or unanchored route must not turn into an implicit fallback at startup.
+    pub(crate) fn try_from_column(text: &str) -> Result<Option<Self>, String> {
         if text.is_empty() {
-            return None;
+            return Ok(None);
         }
-        match serde_json::from_str::<CategoryRoute>(text) {
-            Ok(mut route) => {
-                if route.archive.as_ref().is_some_and(|archive| {
-                    if archive.directories.is_empty() {
-                        !valid_archive_folder(&archive.folder_name)
-                    } else {
-                        !valid_archive_directories(&archive.directories)
-                            || archive.base_dir != route.base_dir
-                    }
-                }) {
-                    log_warn!(
-                        "[category-route] task {task_id}: ignoring unsafe stored archive destination"
-                    );
-                    route.archive = None;
-                }
-                Some(route)
+        let mut route: Self = serde_json::from_str(text)
+            .map_err(|error| format!("invalid stored category route: {error}"))?;
+        route.validate_directories()?;
+        if route.archive.as_ref().is_some_and(|archive| {
+            if archive.directories.is_empty() {
+                !valid_archive_folder(&archive.folder_name)
+            } else {
+                !valid_archive_directories(&archive.directories)
+                    || archive.base_dir != route.base_dir
             }
+        }) {
+            log_warn!("[category-route] ignoring unsafe stored archive destination");
+            route.archive = None;
+        }
+        Ok(Some(route))
+    }
+
+    /// Optional completion work can leave the delivered file in place on error.
+    pub(crate) fn from_column(task_id: &str, text: &str) -> Option<Self> {
+        match Self::try_from_column(text) {
+            Ok(route) => route,
             Err(error) => {
-                log_warn!("[category-route] task {task_id}: ignoring malformed route: {error}");
+                log_warn!("[category-route] task {task_id}: ignoring invalid route: {error}");
                 None
             }
         }
@@ -212,31 +278,39 @@ pub(crate) async fn persist_archive_metadata(
     db.set_task_category_route(task_id, &column).await
 }
 
+pub(crate) struct ArchiveGroup<'a> {
+    pub name: &'a str,
+    pub items: &'a [(&'a str, &'a str)],
+    pub source: &'a str,
+    pub metadata: Option<&'a crate::model::ArchiveMetadata>,
+}
+
 /// Route a complete group at one root. The group name is display-only: it is passed to archive
 /// plugins as context but never becomes a directory. Modern callback destinations use the
 /// authorized fallback directory regardless of category matches; legacy folderName results keep
 /// category-child behavior.
 pub(crate) async fn archive_group_root(
+    db: &crate::db::Db,
     fallback: &str,
-    group_name: &str,
-    item_names: &[(&str, &str)],
-    source_url: &str,
-    metadata: Option<&crate::model::ArchiveMetadata>,
+    group: ArchiveGroup<'_>,
     route: &CategoryRoute,
     interceptor: &dyn crate::intercept::TaskInterceptor,
-) -> String {
-    let mut categories = item_names
+) -> Result<String, String> {
+    validate_directory(fallback)?;
+    route.validate_directories()?;
+    let mut categories = group
+        .items
         .iter()
-        .map(|(name, url)| route.save_dir_for(name, url, source_url).map(str::to_owned));
+        .map(|(name, url)| route.save_dir_for(name, url, group.source));
     let category_dir = categories
         .next()
         .flatten()
-        .filter(|dir| categories.all(|category| category.as_deref() == Some(dir.as_str())));
+        .filter(|dir| categories.all(|category| category == Some(*dir)));
     let result = if interceptor.has_archivers() {
         match interceptor
             .archive_directories(crate::model::ArchiveContext {
-                file_name: group_name.to_owned(),
-                metadata: metadata.cloned(),
+                file_name: group.name.to_owned(),
+                metadata: group.metadata.cloned(),
                 is_group: true,
                 phase: crate::model::ArchivePhase::Start,
                 created_date: chrono::Utc::now().format("%Y-%m-%d").to_string(),
@@ -264,29 +338,23 @@ pub(crate) async fn archive_group_root(
         && (!result.legacy || category_dir.is_some())
     {
         let base = if result.legacy {
-            category_dir.as_deref().unwrap_or(fallback)
+            category_dir.unwrap_or(fallback)
         } else if route.base_dir.is_empty() {
             fallback
         } else {
             &route.base_dir
         };
-        let components = result.components;
-        if valid_archive_directories(&components) {
-            let archive = ArchiveRoute {
-                category_dir: base.to_owned(),
-                folder_name: String::new(),
-                directories: components,
-                base_dir: base.to_owned(),
-            };
-            match ensure_archive_target(&archive).await {
-                Ok(target) => return target,
-                Err(error) => {
-                    log_warn!("[category-route] group archive destination rejected: {error:#}")
-                }
-            }
-        }
+        let archive = ArchiveRoute {
+            category_dir: String::new(),
+            folder_name: String::new(),
+            directories: result.components,
+            base_dir: base.to_owned(),
+        };
+        return ensure_archive_target(db, &archive)
+            .await
+            .map_err(|error| format!("group archive destination rejected: {error}"));
     }
-    category_dir.unwrap_or_else(|| fallback.to_owned())
+    Ok(category_dir.unwrap_or(fallback).to_owned())
 }
 
 impl CategoryRule {
@@ -381,15 +449,55 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub(crate) struct LocalRoute<'a> {
+    pub db: &'a crate::db::Db,
+    pub task_id: &'a str,
+    pub interceptor: &'a dyn crate::intercept::TaskInterceptor,
+    pub cancel_token: &'a CancellationToken,
+    pub sink: &'a Arc<dyn crate::events::EventSink>,
+    pub overwrite: &'a crate::file_exists::OverwritePolicy,
+}
+
+impl LocalRoute<'_> {
+    fn notes(&self) -> crate::intercept::ActivityNotes {
+        crate::intercept::ActivityNotes::new(
+            self.db.clone(),
+            self.sink.clone(),
+            self.task_id.to_owned(),
+        )
+    }
+}
+
 /// 完成前按最终文件名复核落点（见模块文档第 2 步）；产物已移入分类目录且文件名因目标目录
 /// 占名而改变时返回 `(新文件名, 大小)`，供完成帧上报。任何失败都只记日志与任务活动、产物
 /// 留在原目录，绝不让已下载完成的任务失败。
 pub(crate) async fn relocate_completed(
     p: &DownloadParams,
     source_lease: Option<Arc<Path>>,
+    expected: &mut Option<PersistentFileVersion>,
 ) -> Option<(String, i64)> {
-    let mut route = match p.db.load_task_category_route(&p.task_id).await {
-        Ok(text) => CategoryRoute::from_column(&p.task_id, &text)?,
+    finish_local_route(
+        &LocalRoute {
+            db: &p.db,
+            task_id: &p.task_id,
+            interceptor: p.interceptor.as_ref(),
+            cancel_token: &p.cancel_token,
+            sink: &p.sink,
+            overwrite: &p.overwrite,
+        },
+        source_lease,
+        expected,
+    )
+    .await
+}
+
+pub(crate) async fn finish_local_route(
+    p: &LocalRoute<'_>,
+    source_lease: Option<Arc<Path>>,
+    expected: &mut Option<PersistentFileVersion>,
+) -> Option<(String, i64)> {
+    let mut route = match p.db.load_task_category_route(p.task_id).await {
+        Ok(text) => CategoryRoute::from_column(p.task_id, &text)?,
         Err(error) => {
             crate::logger::report_warning("category-route", "load task route", &error);
             return None;
@@ -398,7 +506,7 @@ pub(crate) async fn relocate_completed(
     if route.base_dir.is_empty() {
         return None;
     }
-    let row = match p.db.load_task_by_id(&p.task_id).await {
+    let row = match p.db.load_task_by_id(p.task_id).await {
         Ok(Some(row)) => row,
         Ok(None) => return None,
         Err(error) => {
@@ -409,31 +517,40 @@ pub(crate) async fn relocate_completed(
     if !row.group_id.is_empty() {
         return None;
     }
+    if let Err(error) = validate_directory(&row.save_dir) {
+        log_warn!(
+            "[category-route] task {} rejected source: {error}",
+            p.task_id
+        );
+        return None;
+    }
+    let src = crate::download_manager::task_target_path(&row.save_dir, &row.file_name)?;
     let source = source_address(&row.origin_url, &row.url);
     let category_dir = route
         .save_dir_for(&row.file_name, &row.url, source)
         .map(str::to_owned);
-    let notes = crate::intercept::ActivityNotes::of(p);
+    let notes = p.notes();
     let mut target = category_dir
         .clone()
         .unwrap_or_else(|| route.base_dir.clone());
     let mut route_changed = false;
-    if let Some(mut archive) = route.archive.clone() {
-        if archive.directories.is_empty()
-            && let Some(category_dir) = category_dir.as_ref()
-            && archive.category_dir != *category_dir
-        {
-            archive.category_dir.clone_from(category_dir);
-            route_changed = true;
-        }
-        target = archive_target(&archive);
-        route.archive = Some(archive);
+    if let Some(archive) = route.archive.as_mut()
+        && archive.directories.is_empty()
+        && let Some(category_dir) = category_dir.as_ref()
+        && archive.category_dir != *category_dir
+    {
+        archive.category_dir.clone_from(category_dir);
+        route_changed = true;
     }
     if p.interceptor.has_archivers() {
-        let context = completed_archive_context(p, &row, route.archive_metadata.clone()).await;
+        let context =
+            completed_archive_context(p, &row, &src, route.archive_metadata.clone()).await;
         match p.interceptor.archive_directories(context).await {
             Ok(Some(result)) if !result.category.is_empty() => {
-                let directory = route.archive_categories.get(&result.category)?;
+                let directory = route
+                    .archive_categories
+                    .get(&result.category)
+                    .filter(|directory| !directory.is_empty())?;
                 target.clone_from(directory);
                 route.archive = None;
                 route_changed = true;
@@ -463,7 +580,6 @@ pub(crate) async fn relocate_completed(
                         String::new()
                     },
                 };
-                target = archive_target(&archive);
                 route.archive = Some(archive);
                 route_changed = true;
             }
@@ -474,12 +590,12 @@ pub(crate) async fn relocate_completed(
             Err(error) => notes.add(format!("归档插件未能识别文件名：{error}")).await,
         }
     }
-    if route_changed && let Err(error) = persist_route(p, &route).await {
+    if route_changed && let Err(error) = persist_route(p.db, p.task_id, &route).await {
         crate::logger::report_error("category-route", "persist archive route", &error);
         return None;
     }
     if let Some(archive) = route.archive.as_ref() {
-        match ensure_archive_target(archive).await {
+        match ensure_archive_target(p.db, archive).await {
             Ok(verified) => target = verified,
             Err(error) => {
                 log_warn!(
@@ -493,11 +609,9 @@ pub(crate) async fn relocate_completed(
     if same_dir(&target, &row.save_dir).await {
         return None;
     }
-    let src = Path::new(&row.save_dir).join(&row.file_name);
-    let notes = crate::intercept::ActivityNotes::of(p);
     // mux 降级留下独立音轨（DASH / HLS 音频组 / 轨对）时产物是两个文件：不拆散，整体
     // 留在原目录。无法确认是否存在时同样保守处理。
-    match p.db.load_cleanup_task(&p.task_id).await {
+    match p.db.load_cleanup_task(p.task_id).await {
         Ok(Some(task))
             if !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty() =>
         {
@@ -516,8 +630,8 @@ pub(crate) async fn relocate_completed(
             return None;
         }
     }
-    let sidecar = crate::dash_downloader::build_audio_path(&src);
-    let has_artifacts = match p.db.load_task_artifacts(&p.task_id).await {
+    let sidecar = crate::media::build_audio_path(&src);
+    let has_artifacts = match p.db.load_task_artifacts(p.task_id).await {
         Ok(names) => !names.is_empty(),
         Err(error) => {
             crate::logger::report_warning("category-route", "load task artifacts", &error);
@@ -537,13 +651,13 @@ pub(crate) async fn relocate_completed(
         _ => crate::file_exists::OverwritePolicy::Never,
     };
     let disk_move = match move_into(
-        &p.db,
+        p.db,
         &src,
         target_dir,
         &row.file_name,
         &overwrite,
-        &p.cancel_token,
-        source_lease,
+        p.cancel_token,
+        (source_lease, expected.as_ref()),
     )
     .await
     {
@@ -562,8 +676,9 @@ pub(crate) async fn relocate_completed(
             return None;
         }
     };
+    let landed = expected.as_ref().map(|_| disk_move.landed.clone());
     let chosen = match disk_move
-        .store_location(&p.db, &p.task_id, &src, &target)
+        .store_location(p.db, p.task_id, &src, &target)
         .await
     {
         Ok(chosen) => chosen,
@@ -572,6 +687,7 @@ pub(crate) async fn relocate_completed(
             return None;
         }
     };
+    *expected = landed;
     let moved = target_dir.join(&chosen);
     log_info!(
         "[category-route] task {} moved into category dir {}",
@@ -579,7 +695,7 @@ pub(crate) async fn relocate_completed(
         target_dir.display()
     );
     notes.add(format!("已按分类移至 {target}")).await;
-    publish_location(p).await;
+    publish_location(p.db, p.task_id, p.sink.as_ref()).await;
     let size = match tokio::fs::metadata(&moved).await {
         Ok(meta) => i64::try_from(meta.len()).unwrap_or(i64::MAX),
         Err(error) => {
@@ -591,10 +707,10 @@ pub(crate) async fn relocate_completed(
 }
 
 /// 新位置随完整任务事实广播（进度帧不携带保存目录）；与整表快照互斥，见 `Db::lock_event_order`。
-async fn publish_location(p: &DownloadParams) {
-    let _order = p.db.lock_event_order().await;
-    match p.db.load_task_by_id(&p.task_id).await {
-        Ok(Some(task)) => p.sink.emit(EngineEvent::TaskChanged(Box::new(task))),
+async fn publish_location(db: &crate::db::Db, id: &str, sink: &dyn crate::events::EventSink) {
+    let _order = db.lock_event_order().await;
+    match db.load_task_by_id(id).await {
+        Ok(Some(task)) => sink.emit(EngineEvent::TaskChanged(Box::new(task))),
         Ok(None) => {}
         Err(error) => {
             crate::logger::report_warning("category-route", "load relocated task", &error)
@@ -605,8 +721,9 @@ async fn publish_location(p: &DownloadParams) {
 /// 分类判断用的成品名：HLS 一律转封装为 MP4，DASH 的空名 / `.mpd` 名合流为 MP4（与启动
 /// 序幕的命名归一化一致），按 `<stem>.mp4` 预判；其余返回 `None`（用原名）。
 pub(crate) fn output_name(file_name: &str, url: &str, hls_hint: bool) -> Option<String> {
-    let hls = hls_hint || crate::hls_downloader::is_hls_url(url);
-    let dash = crate::dash_downloader::is_dash_url(url)
+    let kind = crate::source_kind::manifest(url);
+    let hls = hls_hint || kind == Some(crate::source_kind::Manifest::Hls);
+    let dash = kind == Some(crate::source_kind::Manifest::Dash)
         && (file_name.is_empty() || file_name.to_ascii_lowercase().ends_with(".mpd"));
     if !hls && !dash {
         return None;
@@ -624,13 +741,18 @@ pub(crate) fn output_name(file_name: &str, url: &str, hls_hint: bool) -> Option<
 /// 文件名、按类型推断的名字、插件 resolve 改的名字）之后、「文件已存在」判断与去重
 /// 之前调用，只改任务记录，不移动任何文件。HLS 按转封装后的 `.mp4` 预判；未命中任何
 /// 分类时回到基准目录。路由选中分类目录（命中的分类或「其他」兜底）时经
-/// [`archive_target`] 叠加归档插件选定的子目录，并持久化选择以便续传与完成收尾复用。
+/// [`ensure_archive_target`] 叠加归档插件选定的子目录，并持久化选择以便续传与完成收尾复用。
 pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), crate::db::DbError> {
+    use crate::db::DbError;
+
+    validate_directory(&p.save_dir).map_err(DbError::InvalidConfig)?;
     if p.file_name.is_empty() {
         return Ok(());
     }
     let column = p.db.load_task_category_route(&p.task_id).await?;
-    let Some(mut route) = CategoryRoute::from_column(&p.task_id, &column) else {
+    let Some(mut route) =
+        CategoryRoute::try_from_column(&column).map_err(DbError::InvalidConfig)?
+    else {
         return Ok(());
     };
     if route.base_dir.is_empty() {
@@ -643,20 +765,16 @@ pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), cra
     let output = output_name(&p.file_name, &p.url, row.hls_hint);
     let name = output.as_deref().unwrap_or(&p.file_name);
     let category_dir = route.save_dir_for(name, &p.url, source).map(str::to_owned);
-    let mut target = category_dir
-        .clone()
-        .unwrap_or_else(|| route.base_dir.clone());
     let mut route_changed = false;
-    if let Some(archive) = route.archive.as_mut() {
-        if archive.directories.is_empty()
-            && let Some(category_dir) = category_dir.as_ref()
-            && archive.category_dir != *category_dir
-        {
-            archive.category_dir.clone_from(category_dir);
-            route_changed = true;
-        }
-        target = archive_target(archive);
-    } else if p.interceptor.has_archivers() {
+    let had_archive = route.archive.is_some();
+    if let Some(archive) = route.archive.as_mut()
+        && archive.directories.is_empty()
+        && let Some(category_dir) = category_dir.as_ref()
+        && archive.category_dir != *category_dir
+    {
+        archive.category_dir.clone_from(category_dir);
+        route_changed = true;
+    } else if !had_archive && p.interceptor.has_archivers() {
         match p
             .interceptor
             .archive_directories(crate::model::ArchiveContext {
@@ -696,12 +814,8 @@ pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), cra
                         String::new()
                     },
                 };
-                target = archive_target(&archive);
                 route.archive = Some(archive);
                 route_changed = true;
-                crate::intercept::ActivityNotes::of(p)
-                    .add(format!("归档插件选定目录「{target}」"))
-                    .await;
             }
             Ok(Some(_)) => log_warn!(
                 "[category-route] task {} ignored unsafe or inapplicable archive directories",
@@ -720,20 +834,24 @@ pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), cra
         }
     }
     if route_changed {
-        persist_route(p, &route).await?;
+        persist_route(&p.db, &p.task_id, &route).await?;
     }
-    if let Some(archive) = route.archive.as_ref() {
-        match ensure_archive_target(archive).await {
-            Ok(verified) => target = verified,
-            Err(error) => {
-                log_warn!(
-                    "[category-route] task {} rejected archive destination: {error}",
-                    p.task_id
-                );
-                return Ok(());
-            }
+    let target = if let Some(archive) = route.archive.as_ref() {
+        let target = ensure_archive_target(&p.db, archive)
+            .await
+            .map_err(|error| {
+                DbError::InvalidConfig(format!("archive destination rejected: {error}"))
+            })?;
+        if !had_archive {
+            crate::intercept::ActivityNotes::of(p)
+                .add(format!("归档插件选定目录「{target}」"))
+                .await;
         }
-    }
+        target
+    } else {
+        category_dir.unwrap_or(route.base_dir)
+    };
+    p.db.hold_destinations([target.as_str()]).await?;
     if same_dir(&target, &p.save_dir).await {
         return Ok(());
     }
@@ -744,18 +862,19 @@ pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), cra
         p.task_id
     );
     p.save_dir = target;
-    publish_location(p).await;
+    publish_location(&p.db, &p.task_id, p.sink.as_ref()).await;
     Ok(())
 }
 
 async fn persist_route(
-    p: &DownloadParams,
+    db: &crate::db::Db,
+    task: &str,
     route: &CategoryRoute,
 ) -> Result<(), crate::db::DbError> {
     let column = route.to_column().map_err(|error| {
         crate::db::DbError::InvalidConfig(format!("category route serialization failed: {error}"))
     })?;
-    p.db.set_task_category_route(&p.task_id, &column).await
+    db.set_task_category_route(task, &column).await
 }
 
 /// Normalize new nested output and legacy `folderName` into validated path components.
@@ -777,21 +896,6 @@ fn valid_archive_directories(directories: &[String]) -> bool {
         && directories.iter().map(String::len).sum::<usize>() + directories.len() - 1 <= 180
 }
 
-fn archive_target(archive: &ArchiveRoute) -> String {
-    let (base, parts): (&str, &[String]) = if !archive.directories.is_empty() {
-        (&archive.base_dir, &archive.directories)
-    } else {
-        (
-            &archive.category_dir,
-            std::slice::from_ref(&archive.folder_name),
-        )
-    };
-    parts
-        .iter()
-        .fold(Path::new(base).to_path_buf(), |path, part| path.join(part))
-        .to_string_lossy()
-        .into_owned()
-}
 pub(crate) fn valid_archive_folder(folder: &str) -> bool {
     !folder.is_empty()
         && folder.len() <= 180
@@ -826,8 +930,21 @@ pub(crate) async fn move_into<'a>(
     name: &str,
     overwrite: &crate::file_exists::OverwritePolicy,
     cancel: &CancellationToken,
-    source_lease: Option<Arc<Path>>,
+    (source_lease, expected): (Option<Arc<Path>>, Option<&PersistentFileVersion>),
 ) -> Result<CategoryMove<'a>, DownloadError> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+    let destination = dir
+        .to_str()
+        .ok_or_else(|| invalid("invalid destination encoding".to_owned()))?;
+    validate_directory(destination).map_err(invalid)?;
+    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+        return Err(invalid("invalid category output name".to_owned()).into());
+    }
+    let source = src
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| invalid("invalid source directory".to_owned()))?;
+    db.hold_destinations([source, destination]).await?;
     let publication = ReusePublication::lock(db).await;
     // Ignore only our own lease. A reuse search may still hold a snapshot of it.
     if publication
@@ -841,11 +958,17 @@ pub(crate) async fn move_into<'a>(
         .into());
     }
     crate::output::ensure_parent(&dir.join(name)).await?;
+    let original = member_version(src).await?;
+    if expected.is_some_and(|version| version != &original) {
+        return Err(changed_member().into());
+    }
     match rename_output(&publication, src, dir, name, overwrite).await {
         Ok(name) => {
+            let landed = relocated_version(&dir.join(&name), &original).await?;
             return Ok(CategoryMove {
                 name,
-                copied: false,
+                landed,
+                copied_from: None,
                 _publication: publication,
             });
         }
@@ -853,12 +976,37 @@ pub(crate) async fn move_into<'a>(
         Err(error) => return Err(error),
     }
     let staged = prepare_cross_volume_copy(db, publication, src, dir, cancel).await?;
+    if staged.original != original {
+        return Err(changed_member().into());
+    }
     staged.publish(db, dir, name, overwrite, cancel).await
+}
+
+fn changed_member() -> std::io::Error {
+    std::io::Error::other("category move member changed")
+}
+
+async fn member_version(path: &Path) -> std::io::Result<PersistentFileVersion> {
+    PersistentFileVersion::capture(path)
+        .await?
+        .ok_or_else(changed_member)
+}
+
+async fn relocated_version(
+    path: &Path,
+    previous: &PersistentFileVersion,
+) -> std::io::Result<PersistentFileVersion> {
+    let current = member_version(path).await?;
+    if !previous.same_after_rename(&current) {
+        return Err(changed_member());
+    }
+    Ok(current)
 }
 
 pub(crate) struct CategoryMove<'a> {
     name: String,
-    copied: bool,
+    landed: PersistentFileVersion,
+    copied_from: Option<PersistentFileVersion>,
     _publication: ReusePublication<'a>,
 }
 
@@ -870,11 +1018,25 @@ impl CategoryMove<'_> {
         src: &Path,
         target: &str,
     ) -> Result<String, crate::db::DbError> {
-        if let Err(error) = db.set_task_location(task_id, target, &self.name).await {
-            let moved = Path::new(target).join(&self.name);
+        let moved = Path::new(target).join(&self.name);
+        if member_version(&moved).await? != self.landed {
+            return Err(changed_member().into());
+        }
+        if let Some(original) = &self.copied_from
+            && member_version(src).await? != *original
+        {
+            return Err(changed_member().into());
+        }
+        if let Some(error) = db
+            .commit_category_location(task_id, src, target, &self.name)
+            .await?
+        {
+            if member_version(&moved).await? != self.landed {
+                return Err(error);
+            }
             // A cross-volume move leaves the authoritative source in place
             // until commit. Roll back by deleting only our copy, not recopying.
-            let restore = if self.copied {
+            let restore = if self.copied_from.is_some() {
                 tokio::fs::remove_file(&moved).await
             } else {
                 claim_rename(&moved, src).await
@@ -884,10 +1046,19 @@ impl CategoryMove<'_> {
             }
             return Err(error);
         }
-        if self.copied
-            && let Err(error) = tokio::fs::remove_file(src).await
-        {
-            crate::logger::report_warning("category-route", "remove moved source", &error);
+        if let Some(original) = self.copied_from {
+            let retire = async {
+                if member_version(&moved).await? != self.landed
+                    || member_version(src).await? != original
+                {
+                    return Err(changed_member());
+                }
+                tokio::fs::remove_file(src).await
+            }
+            .await;
+            if let Err(error) = retire {
+                crate::logger::report_warning("category-route", "remove moved source", &error);
+            }
         }
         Ok(self.name)
     }
@@ -906,13 +1077,19 @@ impl StagedCopy {
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
+        if member_version(&self._source_lease).await? != self.original
+            || member_version(&self.path).await? != self.staged
+        {
+            return Err(changed_member().into());
+        }
         // Hand the staging lease to the short global publication gate.
         self.staging_lease = None;
         let chosen = rename_output(&publication, &self.path, dir, name, overwrite).await?;
         self.published = true;
         Ok(CategoryMove {
+            landed: relocated_version(&dir.join(&chosen), &self.staged).await?,
             name: chosen,
-            copied: true,
+            copied_from: Some(self.original.clone()),
             _publication: publication,
         })
     }
@@ -927,15 +1104,11 @@ async fn rename_output(
 ) -> Result<String, DownloadError> {
     let dst = dir.join(name);
     publication.ensure_not_moving(&dst).await?;
-    if overwrite.permits(name)
-        && tokio::fs::symlink_metadata(&dst)
+    if overwrite.candidate(dir, name) {
+        match publication
+            .replace_unlinked(src, &dst, overwrite, None)
             .await
-            .is_ok_and(|meta| meta.is_file())
-        && !publication.is_protected(&dst).await
-    {
-        // Try atomic replacement rather than removing an old destination
-        // before knowing whether this is a cross-volume rename.
-        match tokio::fs::rename(src, &dst).await {
+        {
             Ok(()) => return Ok(name.to_owned()),
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                 return Err(error.into());
@@ -957,6 +1130,8 @@ async fn rename_output(
 
 struct StagedCopy {
     path: PathBuf,
+    original: PersistentFileVersion,
+    staged: PersistentFileVersion,
     _source_lease: Arc<Path>,
     staging_lease: Option<Arc<Path>>,
     published: bool,
@@ -964,8 +1139,17 @@ struct StagedCopy {
 
 impl Drop for StagedCopy {
     fn drop(&mut self) {
-        if !self.published
-            && let Err(error) = std::fs::remove_file(&self.path)
+        if self.published {
+            return;
+        }
+        let cleanup = || -> std::io::Result<()> {
+            let file = VerifiedFile::capture(&self.path).map_err(std::io::Error::other)?;
+            if file.persistent_version().as_ref() != Some(&self.staged) {
+                return Err(changed_member());
+            }
+            std::fs::remove_file(&self.path)
+        };
+        if let Err(error) = cleanup()
             && error.kind() != std::io::ErrorKind::NotFound
         {
             crate::logger::report_warning("category-route", "remove move staging", &error);
@@ -993,38 +1177,59 @@ async fn prepare_cross_volume_copy(
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
+        let reader = VerifiedFile::capture(&source).map_err(std::io::Error::other)?;
+        let original = reader.persistent_version().ok_or_else(changed_member)?;
         let mut writer = std::fs::File::create_new(&staging)?;
-        // Own both leases in the worker so aborting the awaiting task cannot
-        // expose the source or a half-written staging file to another task.
+        let copied = copy_cancellable(reader.handle(), &mut writer, &cancel);
+        let version = PersistentFileVersion::of(&writer)?;
+        drop(writer);
         let staged = StagedCopy {
             path: staging,
+            original,
+            staged: version,
             _source_lease: source,
             staging_lease: Some(staging_lease),
             published: false,
         };
-        let copied = copy_cancellable(&staged._source_lease, &mut writer, &cancel);
-        drop(writer);
         copied?;
+        reader.recheck_stage(&staged._source_lease)?;
         Ok(staged)
     })
     .await
     .map_err(std::io::Error::other)?
 }
 
-async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String> {
-    let base = if archive.directories.is_empty() {
-        Path::new(&archive.category_dir)
+async fn ensure_archive_target(
+    db: &crate::db::Db,
+    archive: &ArchiveRoute,
+) -> std::io::Result<String> {
+    let (base, parts): (&str, &[String]) = if archive.directories.is_empty() {
+        (
+            &archive.category_dir,
+            std::slice::from_ref(&archive.folder_name),
+        )
     } else {
-        Path::new(&archive.base_dir)
+        (&archive.base_dir, &archive.directories)
     };
+    validate_directory(base)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    if !valid_archive_directories(parts) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid archive directory components",
+        ));
+    }
+    // A plugin selects components, not a root grant. Check the entire suffix
+    // before creating even its first missing component.
+    let mut target = PathBuf::from(base);
+    target.extend(parts);
+    let target = target.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+    db.hold_destinations([base, target])
+        .await
+        .map_err(std::io::Error::other)?;
     tokio::fs::create_dir_all(base).await?;
     let canonical_base = tokio::fs::canonicalize(base).await?;
-    let parts: &[String] = if archive.directories.is_empty() {
-        std::slice::from_ref(&archive.folder_name)
-    } else {
-        &archive.directories
-    };
-    let mut path = base.to_path_buf();
+    let mut path = PathBuf::from(base);
     for part in parts {
         path.push(part);
         match tokio::fs::symlink_metadata(&path).await {
@@ -1069,18 +1274,20 @@ async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String
             ));
         }
     }
+    db.hold_destinations([target])
+        .await
+        .map_err(std::io::Error::other)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
 /// Copy in cancellable chunks and preserve the download's server mtime.
 fn copy_cancellable(
-    src: &Path,
+    mut reader: &std::fs::File,
     writer: &mut std::fs::File,
     cancel: &CancellationToken,
 ) -> Result<(), DownloadError> {
     use std::io::{Read, Write};
 
-    let mut reader = std::fs::File::open(src)?;
     let modified = reader.metadata()?.modified().ok();
     let mut buffer = vec![0u8; COPY_CHUNK_BYTES];
     loop {
@@ -1116,12 +1323,14 @@ fn creation_date(timestamp: &str) -> String {
 /// Decide a single selected BT file's destination; moving remains owned by the BT engine.
 #[cfg(all(feature = "bt", feature = "plugins"))]
 pub(crate) async fn bt_archive_target(
+    db: &crate::db::Db,
     row: &crate::model::TaskInfo,
     route: &CategoryRoute,
     path: std::path::PathBuf,
     interceptor: &dyn crate::intercept::TaskInterceptor,
     cancel: CancellationToken,
 ) -> Result<Option<String>, String> {
+    route.validate_directories()?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1144,7 +1353,11 @@ pub(crate) async fn bt_archive_target(
         return Ok(None);
     };
     if !result.category.is_empty() {
-        return Ok(route.archive_categories.get(&result.category).cloned());
+        return Ok(route
+            .archive_categories
+            .get(&result.category)
+            .filter(|directory| !directory.is_empty())
+            .cloned());
     }
     if !valid_archive_directories(&result.components) || (result.legacy && category.is_none()) {
         return Err("unsafe or inapplicable BT archive destination".to_owned());
@@ -1163,18 +1376,18 @@ pub(crate) async fn bt_archive_target(
         },
         base_dir: route.base_dir.clone(),
     };
-    ensure_archive_target(&archive)
+    ensure_archive_target(db, &archive)
         .await
         .map(Some)
         .map_err(|error| format!("{error:#}"))
 }
 
 async fn completed_archive_context(
-    p: &DownloadParams,
+    p: &LocalRoute<'_>,
     row: &crate::model::TaskInfo,
+    path: &Path,
     metadata: Option<crate::model::ArchiveMetadata>,
 ) -> crate::model::ArchiveContext {
-    let path = Path::new(&row.save_dir).join(&row.file_name);
     let mut context = crate::model::ArchiveContext {
         file_name: row.file_name.clone(),
         metadata,
@@ -1184,24 +1397,24 @@ async fn completed_archive_context(
         ..Default::default()
     };
     #[cfg(feature = "plugins")]
-    match content::inspect(path, p.cancel_token.clone()).await {
+    match content::inspect(path.to_owned(), p.cancel_token.clone()).await {
         Ok(facts) => {
             context.header_hex = facts.header_hex;
             context.detected_type = facts.detected_type;
         }
         Err(error) => {
             crate::logger::report_warning("category-route", "recognize archive content", &error);
-            crate::intercept::ActivityNotes::of(p)
+            p.notes()
                 .add(format!("未能识别文件内容，归档规则使用其余线索（{error}）"))
                 .await;
         }
     }
     #[cfg(not(feature = "plugins"))]
-    match read_archive_header_hex(&path).await {
+    match read_archive_header_hex(path).await {
         Ok(header) => context.header_hex = header,
         Err(error) => {
             crate::logger::report_warning("category-route", "read archive header", &error);
-            crate::intercept::ActivityNotes::of(p)
+            p.notes()
                 .add(format!("未能读取归档文件头（{error}）"))
                 .await;
         }
@@ -1234,8 +1447,84 @@ mod tests {
     use super::ensure_archive_target;
     use super::{
         ArchiveRoute, CategoryRoute, normalize_archive_directories, valid_archive_directories,
-        valid_archive_folder,
+        valid_archive_folder, validate_directory,
     };
+
+    const BASE: &str = if cfg!(windows) { r"C:\base" } else { "/base" };
+    const VIDEO: &str = if cfg!(windows) { r"C:\video" } else { "/video" };
+
+    #[test]
+    fn directory_must_be_absolute_on_this_host_without_parent_or_device_prefix() {
+        for path in [
+            "",
+            ".",
+            "out/new",
+            r"C:out",
+            r"\out",
+            r"\\?\C:\out",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\out",
+            "//?/C:/out",
+            "//./pipe/out",
+            &format!("{BASE}/uncreated/../other"),
+            &format!("{BASE}/bad\0name"),
+        ] {
+            assert!(validate_directory(path).is_err(), "{path:?}");
+        }
+        #[cfg(windows)]
+        for path in ["/out", r"C:\out\..\other", r"C:\out\.. \other"] {
+            assert!(validate_directory(path).is_err(), "{path:?}");
+        }
+        #[cfg(unix)]
+        assert!(validate_directory(r"C:\out").is_err());
+        assert!(validate_directory(&format!("{BASE}/not yet created/..hidden")).is_ok());
+    }
+
+    #[test]
+    fn unselected_and_stored_destinations_cannot_be_relative() {
+        for column in [
+            r#"{"baseDir":"relative"}"#,
+            r#"{"otherDir":"relative"}"#,
+            r#"{"rules":[{"extensions":["mkv"],"saveDir":"relative"}]}"#,
+            r#"{"archiveCategories":{"video":"relative"}}"#,
+            r#"{"archive":{"categoryDir":"relative","folderName":"Saved"}}"#,
+            r#"{"archive":{"categoryDir":"","folderName":"Saved","baseDir":"relative"}}"#,
+        ] {
+            let route: CategoryRoute = serde_json::from_str(column).expect("valid route shape");
+            assert!(route.validate_directories().is_err(), "{column}");
+            assert!(CategoryRoute::try_from_column(column).is_err(), "{column}");
+            assert!(
+                CategoryRoute::from_column("task", column).is_none(),
+                "{column}"
+            );
+        }
+        let empty = r#"{"rules":[{"saveDir":""}],"archiveCategories":{"video":""}}"#;
+        assert!(
+            CategoryRoute::try_from_column(empty)
+                .expect("unconfigured")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_rejects_traversal_before_creating_any_directory() {
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        let root = std::env::temp_dir().join(format!("fluxdown-route-{}", uuid::Uuid::new_v4()));
+        let mut archive = ArchiveRoute {
+            base_dir: root.join("new/../other").to_string_lossy().into_owned(),
+            category_dir: String::new(),
+            folder_name: String::new(),
+            directories: vec!["collection".into()],
+        };
+        assert!(super::ensure_archive_target(&db, &archive).await.is_err());
+        archive.base_dir = root.to_string_lossy().into_owned();
+        archive.directories = vec!["nested".into(), "..".into()];
+        assert!(super::ensure_archive_target(&db, &archive).await.is_err());
+        archive.directories.clear();
+        archive.folder_name = "legacy".into();
+        assert!(super::ensure_archive_target(&db, &archive).await.is_err());
+        assert!(!root.try_exists().expect("check untouched tree"));
+    }
 
     #[test]
     fn archive_creation_date_is_utc_and_independent_of_completion_time() {
@@ -1329,8 +1618,8 @@ mod tests {
     #[test]
     fn column_round_trips_and_tolerates_corruption() {
         let route = CategoryRoute {
-            base_dir: "/downloads".into(),
-            other_dir: "/other".into(),
+            base_dir: BASE.into(),
+            other_dir: VIDEO.into(),
             archive_metadata: Some(crate::model::ArchiveMetadata {
                 platform: "bilibili".into(),
                 media_kind: "series".into(),
@@ -1408,10 +1697,12 @@ mod tests {
             folder_name: String::new(),
             directories: vec!["视频".into(), "作者".into(), "合集".into()],
         };
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
         let mut jobs = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let archive = archive.clone();
-            jobs.spawn(async move { super::ensure_archive_target(&archive).await });
+            let db = db.clone();
+            jobs.spawn(async move { super::ensure_archive_target(&db, &archive).await });
         }
         let expected = root.join("视频/作者/合集");
         while let Some(result) = jobs.join_next().await {
@@ -1449,7 +1740,8 @@ mod tests {
             directories: vec!["link".into(), "escape".into()],
             base_dir: base.to_string_lossy().into_owned(),
         };
-        assert!(ensure_archive_target(&archive).await.is_err());
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        assert!(ensure_archive_target(&db, &archive).await.is_err());
         assert!(!outside.join("escape").exists());
         tokio::fs::remove_dir_all(root).await.expect("cleanup");
     }
@@ -1458,7 +1750,7 @@ mod tests {
     fn stored_archive_route_rejects_path_components() {
         let route = CategoryRoute {
             archive: Some(ArchiveRoute {
-                category_dir: "/downloads/video".into(),
+                category_dir: VIDEO.into(),
                 folder_name: "../outside".into(),
                 directories: Vec::new(),
                 base_dir: String::new(),
@@ -1468,6 +1760,119 @@ mod tests {
         let text = route.to_column().expect("encode route");
         let restored = CategoryRoute::from_column("unsafe", &text).expect("valid route data");
         assert!(restored.archive.is_none());
+    }
+
+    #[tokio::test]
+    async fn archive_rechecks_the_selected_root_before_create_or_relocation() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = std::path::PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let db = crate::db::Db::with_test_products(&root).await?;
+        let output = root.join("out");
+        let foreign = root.join("foreign/unbound");
+        let source = output.join("keep.bin");
+        std::fs::write(&source, b"original")?;
+        let mut archive = ArchiveRoute {
+            base_dir: foreign.to_str().unwrap().into(),
+            category_dir: String::new(),
+            folder_name: String::new(),
+            directories: vec!["series".into(), "part".into()],
+        };
+        assert!(super::ensure_archive_target(&db, &archive).await.is_err());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let overwrite = crate::file_exists::OverwritePolicy::Never;
+        let result = super::move_into(
+            &db,
+            &source,
+            &foreign,
+            "keep.bin",
+            &overwrite,
+            &cancel,
+            (None, None),
+        )
+        .await;
+        assert!(matches!(result, Err(super::DownloadError::Db(_))));
+        assert!(!foreign.try_exists()?);
+        assert_eq!(std::fs::read(&source)?, b"original");
+        archive.base_dir = output.to_str().unwrap().into();
+        let authorized = super::ensure_archive_target(&db, &archive).await?;
+        assert_eq!(
+            std::path::Path::new(&authorized),
+            output.join("series/part")
+        );
+        assert!(std::path::Path::new(&authorized).is_dir());
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn category_copy_rejects_same_length_changes_before_publish_and_commit()
+    -> anyhow::Result<()> {
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
+        let source = dir.join("original");
+        let target = dir.join("target");
+        std::fs::create_dir(&target)?;
+        std::fs::write(&source, b"first")?;
+        db.insert_task(
+            "copy",
+            "https://example.org",
+            "original",
+            dir.to_str().unwrap(),
+            1,
+            5,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let never = crate::file_exists::OverwritePolicy::Never;
+        for phase in ["staging", "original", "landed"] {
+            let gate = super::ReusePublication::lock(&db).await;
+            let staged =
+                super::prepare_cross_volume_copy(&db, gate, &source, &target, &cancel).await?;
+            let swap = |path: &std::path::Path| -> std::io::Result<()> {
+                std::fs::rename(path, dir.join(format!("saved-{phase}")))?;
+                std::fs::write(path, b"other")
+            };
+            if phase == "staging" {
+                let path = staged.path.clone();
+                swap(&path)?;
+                assert!(
+                    staged
+                        .publish(&db, &target, phase, &never, &cancel)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(std::fs::read(path)?, b"other");
+                assert!(!target.join(phase).try_exists()?);
+                continue;
+            }
+            let moved = staged.publish(&db, &target, phase, &never, &cancel).await?;
+            let destination = target.join(phase);
+            let swapped = if phase == "original" {
+                &source
+            } else {
+                &destination
+            };
+            swap(swapped)?;
+            assert!(
+                moved
+                    .store_location(&db, "copy", &source, target.to_str().unwrap())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(swapped)?, b"other");
+            assert!(source.try_exists()? && destination.try_exists()?);
+            assert_eq!(
+                db.load_task_by_id("copy").await?.unwrap().file_name,
+                "original"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1495,6 +1900,30 @@ mod tests {
         let db = crate::db::Db::connect("sqlite::memory:")
             .await
             .expect("database");
+        let invalid = root.join("unselected/../other");
+        let rejected = super::move_into(
+            &db,
+            &source,
+            &invalid,
+            "a.jpg",
+            &never,
+            &cancel,
+            (None, None),
+        )
+        .await;
+        assert!(matches!(
+            rejected,
+            Err(super::DownloadError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(
+            !root
+                .join("unselected")
+                .try_exists()
+                .expect("no parent created")
+        );
+        assert!(!root.join("other").try_exists().expect("no target created"));
+
         let source_lease = super::ReusePublication::lock(&db)
             .await
             .protect_intermediate(source.clone());
@@ -1505,11 +1934,11 @@ mod tests {
             "a.jpg",
             &never,
             &cancel,
-            Some(source_lease),
+            (Some(source_lease), None),
         )
         .await
         .expect("move");
-        assert!(!moved.copied);
+        assert!(moved.copied_from.is_none());
         let chosen = moved.name.clone();
         drop(moved);
         assert_eq!(chosen, "a (1).jpg");
@@ -1633,6 +2062,38 @@ mod tests {
         );
         assert!(!copy_dst.exists(), "uncommitted copy removed");
 
+        sqlx::query("DROP TRIGGER reject_category_move")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER ignore_category_move BEFORE UPDATE OF save_dir ON tasks
+            WHEN NEW.id = 'copy' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let gate = super::ReusePublication::lock(&db).await;
+        let staged = super::prepare_cross_volume_copy(&db, gate, &copy_src, &source_dir, &cancel)
+            .await
+            .unwrap();
+        let moved = staged
+            .publish(&db, &source_dir, "ignored.jpg", &never, &cancel)
+            .await
+            .unwrap();
+        assert!(
+            moved
+                .store_location(&db, "copy", &copy_src, source_dir_text)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&copy_src).unwrap(), b"payload");
+        assert!(!source_dir.join("ignored.jpg").try_exists().unwrap());
+        assert_eq!(
+            db.load_task_by_id("copy").await.unwrap().unwrap().save_dir,
+            target_dir_text
+        );
+
         let publication = super::ReusePublication::lock(&db).await;
         let staged =
             super::prepare_cross_volume_copy(&db, publication, &copy_src, &source_dir, &cancel)
@@ -1705,7 +2166,7 @@ mod tests {
             name,
             &crate::file_exists::OverwritePolicy::Any,
             &tokio_util::sync::CancellationToken::new(),
-            None,
+            (None, None),
         )
         .await
         .err()
@@ -1728,46 +2189,56 @@ mod tests {
             rules: vec![
                 super::CategoryRule {
                     extensions: vec!["mp4".into()],
-                    save_dir: "/video".into(),
+                    save_dir: VIDEO.into(),
                     ..Default::default()
                 },
                 super::CategoryRule {
                     extensions: vec!["srt".into()],
-                    save_dir: "/subtitles".into(),
+                    save_dir: format!("{BASE}/subtitles"),
                     ..Default::default()
                 },
             ],
             ..Default::default()
         };
         let interceptor = crate::intercept::NoopInterceptor;
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        let group = |items| super::ArchiveGroup {
+            name: "group",
+            items,
+            source: "https://host/list",
+            metadata: None,
+        };
         let common = super::archive_group_root(
-            "/base",
-            "group",
-            &[
+            &db,
+            BASE,
+            group(&[
                 ("a.mp4", "https://host/a.mp4"),
                 ("b.mp4", "https://host/b.mp4"),
-            ],
-            "https://host/list",
-            None,
+            ]),
             &route,
             &interceptor,
         )
-        .await;
-        assert_eq!(common, "/video");
+        .await
+        .expect("common category");
+        assert_eq!(common, VIDEO);
         let mixed = super::archive_group_root(
-            "/base",
-            "group",
-            &[
+            &db,
+            BASE,
+            group(&[
                 ("a.mp4", "https://host/a.mp4"),
                 ("b.srt", "https://host/b.srt"),
-            ],
-            "https://host/list",
-            None,
+            ]),
             &route,
             &interceptor,
         )
-        .await;
-        assert_eq!(mixed, "/base");
+        .await
+        .expect("mixed categories");
+        assert_eq!(mixed, BASE);
+        assert!(
+            super::archive_group_root(&db, "relative", group(&[]), &route, &interceptor)
+                .await
+                .is_err()
+        );
     }
     #[tokio::test]
     async fn archive_header_read_is_bounded_to_four_kibibytes() {

@@ -4,6 +4,7 @@ mod ipc;
 mod local;
 mod restart;
 mod session_auth;
+mod webhook_ipc;
 
 pub use ipc::IpcListener;
 pub use local::{LocalConnection, LocalEventError};
@@ -75,6 +76,41 @@ pub struct GatewayShell {
     pub notifier: Arc<crate::notification::Notifier>,
 }
 
+#[derive(Clone)]
+struct LogSettings {
+    root: PathBuf,
+    #[cfg(test)]
+    provisioned: Option<Arc<fluxdown_storage_guard::Registry>>,
+}
+
+impl LogSettings {
+    fn write(&self, level: Option<fluxdown_logfile::Level>) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(index) = &self.provisioned {
+            return self.write_registered(index, level);
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _lease = fluxdown_storage_guard::try_lock(&self.root.join("logging.conf.lock"))?
+                .ok_or(std::io::ErrorKind::WouldBlock)?;
+            fluxdown_logfile::startup::write_level(&self.root, level)
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.write_registered(&fluxdown_storage_guard::Registry::managed()?, level)
+    }
+
+    #[cfg(any(test, not(any(target_os = "ios", target_os = "android"))))]
+    fn write_registered(
+        &self,
+        index: &Arc<fluxdown_storage_guard::Registry>,
+        level: Option<fluxdown_logfile::Level>,
+    ) -> std::io::Result<()> {
+        let lease = index.acquire(&self.root, fluxdown_storage_guard::Role::LogSettings)?;
+        lease.verify()?;
+        fluxdown_logfile::startup::write_level(&self.root, level)
+    }
+}
+
 pub struct GatewayService {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
@@ -98,7 +134,7 @@ pub struct GatewayService {
     open_associations: crate::open_association::OpenAssociationGuard,
     local: GatewayShell,
     server_mode: bool,
-    logging_dir: Option<std::path::PathBuf>,
+    log_settings: Option<LogSettings>,
     /// 嵌入宿主：`exportLogs` 的目标路径由同进程 App 给出（应用沙盒内），server 模式下仍放行。
     local_log_export: bool,
     link: Option<Arc<LinkService>>,
@@ -182,7 +218,7 @@ impl GatewayService {
             open_associations,
             local,
             server_mode: false,
-            logging_dir: None,
+            log_settings: None,
             local_log_export: false,
             link: None,
             offline: None,
@@ -200,7 +236,11 @@ impl GatewayService {
     }
 
     pub(crate) fn with_logging_dir(mut self, path: std::path::PathBuf) -> Self {
-        self.logging_dir = Some(path);
+        self.log_settings = Some(LogSettings {
+            root: path,
+            #[cfg(test)]
+            provisioned: None,
+        });
         self
     }
 
@@ -347,10 +387,23 @@ impl GatewayService {
         if self.server_mode && server_mode_denies(&request, self.local_log_export) {
             return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
         }
-        if internal_daemon_method(&request.method) {
+        if internal_daemon_method(&request.method)
+            || request.method == method::DAEMON_WEBHOOK_CLEAR_DELIVERIES
+        {
             return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
         }
         match request.method.as_str() {
+            method::AGENT_WEBHOOK_HISTORY => {
+                let local = session
+                    .history
+                    .as_ref()
+                    .filter(|_| {
+                        !self.server_mode
+                            && matches!(session.auth.credential(), RpcCredential::Agent)
+                    })
+                    .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unsupported, false))?;
+                local.exchange(&self.daemon, request.params).await
+            }
             method::SYSTEM_PING => Ok(serde_json::json!({ "ok": true })),
             // 线上快照只带头；任务表与队列位置表经 `system.taskPage` 分页（协议 `table_sync`）。
             method::SYSTEM_SNAPSHOT => serde_json::to_value(self.events.wire_snapshot())
@@ -1592,8 +1645,8 @@ impl GatewayService {
         let mut revision = 0_u64;
         for (key, value) in values {
             if key == crate::logging::LEVEL_PREF {
-                let root = self
-                    .logging_dir
+                let settings = self
+                    .log_settings
                     .clone()
                     .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unsupported, false))?;
                 let configured = value
@@ -1601,18 +1654,16 @@ impl GatewayService {
                     .and_then(|value| fluxdown_logfile::startup::parse_setting(value).ok())
                     .ok_or_else(|| invalid_field(crate::logging::LEVEL_PREF))?;
                 let _guard = self.gateway_patch_lock.lock().await;
-                tokio::task::spawn_blocking(move || {
-                    fluxdown_logfile::startup::write_level(&root, configured)
-                })
-                .await
-                .map_err(|error| {
-                    tracing::error!(%error, "log level configuration write task failed");
-                    RpcErrorData::new(ApplicationErrorCode::Internal, false)
-                })?
-                .map_err(|error| {
-                    tracing::error!(%error, "cannot save log level configuration");
-                    RpcErrorData::new(ApplicationErrorCode::Internal, false)
-                })?;
+                tokio::task::spawn_blocking(move || settings.write(configured))
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(%error, "log level configuration write task failed");
+                        RpcErrorData::new(ApplicationErrorCode::Internal, false)
+                    })?
+                    .map_err(|error| {
+                        tracing::error!(%error, "cannot save log level configuration");
+                        RpcErrorData::new(ApplicationErrorCode::Internal, false)
+                    })?;
                 let level = fluxdown_logfile::startup::setting_name(configured);
                 let revision_now = self
                     .sync
@@ -2038,15 +2089,56 @@ impl GatewayService {
     }
 
     async fn persisted_artifact_task(
-        &self,
+        daemon: &DaemonClient,
         task_id: String,
+        current: &(impl Fn() -> bool + Sync),
     ) -> Result<fluxdown_protocol::TaskDto, RpcErrorData> {
-        self.daemon
-            .call(
-                fluxdown_protocol::method::DAEMON_TASK_GET,
+        daemon
+            .call_classified_before_enqueue(
+                method::DAEMON_TASK_GET,
                 Some(serde_json::json!({ "taskId": task_id, "persisted": true })),
+                async { current().then_some(()) },
             )
             .await
+            .map_err(|error| {
+                error
+                    .into_object()
+                    .data
+                    .unwrap_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unavailable, false))
+            })
+    }
+
+    async fn pin_artifact(
+        daemon: &DaemonClient,
+        task: fluxdown_protocol::TaskDto,
+        current: &(impl Fn() -> bool + Sync),
+    ) -> Result<(fluxdown_protocol::TaskDto, crate::platform::PinnedTarget), RpcErrorData> {
+        let (task, pin) = platform_blocking(move || {
+            let pin = crate::platform::PinnedTarget::open(&task)?;
+            Ok((task, pin))
+        })
+        .await?;
+        if !task.is_directory {
+            let matches: bool = daemon
+                .call_classified_before_enqueue(
+                    method::DAEMON_TASK_CHECK_DELIVERY,
+                    Some(serde_json::json!({
+                        "taskId": task.task_id, "saveDir": task.save_dir,
+                        "fileName": task.file_name, "identity": pin.identity,
+                    })),
+                    async { current().then_some(()) },
+                )
+                .await
+                .map_err(|error| {
+                    error.into_object().data.unwrap_or_else(|| {
+                        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                    })
+                })?;
+            if !matches {
+                return Err(platform_error_data(PlatformError::Declined));
+            }
+        }
+        Ok((task, pin))
     }
 
     async fn platform_task(
@@ -2055,16 +2147,40 @@ impl GatewayService {
         reveal: bool,
     ) -> Result<serde_json::Value, RpcErrorData> {
         let task_id = required_string(&params, "taskId")?;
-        let task = self.persisted_artifact_task(task_id).await?;
+        Self::task_action(&self.daemon, task_id, reveal, false)
+            .await
+            .map(|()| serde_json::json!({ "ok": true }))
+    }
+
+    pub(crate) async fn task_action(
+        daemon: &DaemonClient,
+        task_id: String,
+        reveal: bool,
+        completed_only: bool,
+    ) -> Result<(), RpcErrorData> {
+        let current = daemon.connection_check();
+        let task = Self::persisted_artifact_task(daemon, task_id, &current).await?;
+        if completed_only && task.status != 3 {
+            return Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false));
+        }
+        let (task, pin) = if reveal {
+            (task, None)
+        } else {
+            let (task, pin) = Self::pin_artifact(daemon, task, &current).await?;
+            (task, Some(pin))
+        };
         platform_blocking(move || {
-            if reveal {
-                crate::platform::reveal_task(&task)
-            } else {
+            if !current() {
+                return Err(PlatformError::Declined);
+            }
+            if let Some(pin) = pin {
+                pin.verify()?;
                 crate::platform::open_task(&task)
+            } else {
+                crate::platform::reveal_task(&task)
             }
         })
         .await
-        .map(|()| serde_json::json!({ "ok": true }))
     }
 
     /// `agent.platform.copyTaskFiles`：逐个向 daemon 取任务事实（与打开 / 定位同一来源），再在阻塞
@@ -2086,13 +2202,29 @@ impl GatewayService {
         // 剪贴板里的文件顺序无意义（文件管理器粘贴时自行排序），排序去重即可。
         task_ids.sort_unstable();
         task_ids.dedup();
+        let current = self.daemon.connection_check();
         let mut tasks = Vec::with_capacity(task_ids.len());
+        let mut pins = Vec::with_capacity(task_ids.len());
         for task_id in task_ids {
-            tasks.push(self.persisted_artifact_task(task_id).await?);
+            if !current() {
+                return Err(platform_error_data(PlatformError::Declined));
+            }
+            let task = Self::persisted_artifact_task(&self.daemon, task_id, &current).await?;
+            let (task, pin) = Self::pin_artifact(&self.daemon, task, &current).await?;
+            tasks.push(task);
+            pins.push(pin);
         }
-        platform_blocking(move || crate::platform::copy_task_files(&tasks))
-            .await
-            .map(|()| serde_json::json!({ "ok": true }))
+        platform_blocking(move || {
+            if !current() {
+                return Err(PlatformError::Declined);
+            }
+            for pin in &pins {
+                pin.verify()?;
+            }
+            crate::platform::copy_task_files(&tasks)
+        })
+        .await
+        .map(|()| serde_json::json!({ "ok": true }))
     }
 
     /// 导入 / 校验应用图标图片，再写设备本地偏好 `desktop.app_icon`（偏好永远指向已落盘的图片）；
@@ -2798,62 +2930,86 @@ async fn plugin_image(
     }
 }
 
-pub async fn load_or_create_bearer(
-    data_dir: &Path,
+pub(crate) async fn load_or_create_bearer(
+    store: &crate::state::StateStore,
     override_path: Option<&Path>,
-) -> Result<String, std::io::Error> {
-    let path = override_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| data_dir.join("agent.token"));
-    match tokio::fs::read_to_string(&path).await {
-        Ok(value) if !value.trim().is_empty() => return Ok(value.trim().to_owned()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        // 读不了（ACL 只授权给重装前的旧账户 SID、内容不是 UTF-8）：删掉后重建；桌面每次连接前
-        // 重读 bearer。删不掉时带上原因失败，不让 rename 报一个看不出缘由的拒绝访问。
-        Err(error) => {
-            tracing::warn!(path = %path.display(), error = %error, "agent token is unreadable; replacing it");
-            if let Err(remove) = tokio::fs::remove_file(&path).await
-                && remove.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(std::io::Error::new(
-                    remove.kind(),
-                    format!(
-                        "agent token {} is unreadable ({error}) and cannot be replaced: {remove}",
-                        path.display()
-                    ),
+) -> std::io::Result<String> {
+    use fluxdown_storage_guard::{open_regular, verify_lock};
+    use std::io::{Error, ErrorKind};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let default = store.data_dir().join("agent.token");
+    let path = override_path.unwrap_or(&default);
+    let directory = path
+        .parent()
+        .ok_or_else(|| Error::other("missing agent token directory"))?;
+    let verify = || store.verify_directory(directory);
+    verify()?;
+    let issued = store.data_dir().join("agent.token.issued");
+    let token = match open_regular(path) {
+        Ok(file) => {
+            let mut file = tokio::fs::File::from_std(file);
+            let mut value = String::new();
+            file.read_to_string(&mut value).await?;
+            verify()?;
+            verify_lock(&file.into_std().await, path)?;
+            if value.trim().is_empty() {
+                return Err(Error::new(ErrorKind::InvalidData, "empty agent token"));
+            }
+            value.trim().to_owned()
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if issued.try_exists()? || store.data_dir().join("agent-state.json").try_exists()? {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    "previously issued agent token missing",
                 ));
             }
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let temp = temporary_path(path);
+            let mut options = tokio::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            verify()?;
+            let mut file = options.open(&temp).await?;
+            crate::state::apply_windows_acl(&temp)
+                .await
+                .map_err(Error::other)?;
+            file.write_all(token.as_bytes()).await?;
+            file.write_all(b"\n").await?;
+            file.sync_all().await?;
+            let file = file.into_std().await;
+            verify()?;
+            verify_lock(&file, &temp)?;
+            // No replacing rename: another publisher winning this name is a failure.
+            tokio::fs::hard_link(&temp, path).await?;
+            verify()?;
+            tokio::fs::remove_file(&temp).await?;
+            verify_lock(&file, path)?;
+            token
         }
+        Err(error) => return Err(error),
+    };
+    verify()?;
+    match open_regular(&issued) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            tokio::fs::File::create_new(&issued)
+                .await?
+                .sync_all()
+                .await?;
+        }
+        Err(error) => return Err(error),
     }
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let parent = path.parent().unwrap_or(data_dir);
-    tokio::fs::create_dir_all(parent).await?;
-    if override_path.is_none() {
-        crate::state::set_private_dir_permissions(parent).await?;
-    }
-    let temp = temporary_path(&path);
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)
-        .await?;
-    file.write_all(token.as_bytes()).await?;
-    file.write_all(b"\n").await?;
-    file.sync_all().await?;
-    drop(file);
-    crate::state::set_private_file_permissions(&temp).await?;
-    crate::state::apply_windows_acl(&temp)
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    tokio::fs::rename(temp, path).await?;
+    verify()?;
     Ok(token)
 }
 
 async fn rpc_upgrade(
     State(state): State<GatewayState>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    ipc: Option<axum::Extension<webhook_ipc::LocalUser>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -2891,10 +3047,11 @@ async fn rpc_upgrade(
                 Err(status) => return status.into_response(),
             };
             let allow_local_platform = matches!(credential, RpcCredential::Agent);
-            (
-                upgrade,
-                SessionContext::new(allow_local_platform, credential),
-            )
+            let mut session = SessionContext::new(allow_local_platform, credential);
+            if allow_local_platform && let Some(axum::Extension(user)) = ipc {
+                session.history = Some(Arc::new(webhook_ipc::Session::new(user)));
+            }
+            (upgrade, session)
         }
     };
     upgrade
@@ -3569,10 +3726,16 @@ fn internal_daemon_method(method_name: &str) -> bool {
         method_name,
         method::DAEMON_BT_GUARD_CLOUD_APPLY
             | method::DAEMON_BT_GUARD_EVIDENCE_DRAIN
+            | method::DAEMON_THROTTLE_SET
             | method::DAEMON_PLUGIN_INSTALL_PRIVATE
             | method::DAEMON_PLUGIN_REVOKE_PRIVATE
             | method::DAEMON_TASK_RENEW_OFFLINE
             | method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET
+            | method::DAEMON_TASK_CHECK_DELIVERY
+            // Only the agent's history session owns the snapshot and operation ID.
+            | method::DAEMON_TASK_RESULT_LIST
+            | method::DAEMON_TASK_RESULT_REMOVE
+            | method::DAEMON_TASK_RESULT_DECISION
     )
 }
 
@@ -3933,10 +4096,11 @@ mod tests {
         tokio::fs::create_dir_all(&dir)
             .await
             .expect("create token dir");
-        let first = load_or_create_bearer(&dir, None)
+        let store = crate::state::StateStore::open(dir.clone()).await.unwrap();
+        let first = load_or_create_bearer(&store, None)
             .await
             .expect("create token");
-        let second = load_or_create_bearer(&dir, None)
+        let second = load_or_create_bearer(&store, None)
             .await
             .expect("reload token");
         assert_eq!(first, second);
@@ -3952,6 +4116,24 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let path = dir.join("agent.token");
+        for invalid in [b" ".as_slice(), b"\xff"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(load_or_create_bearer(&store, None).await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        }
+        std::fs::remove_file(&path).unwrap();
+        let other = dir.join("unrelated");
+        std::fs::write(&other, b"keep").unwrap();
+        std::fs::hard_link(&other, &path).unwrap();
+        assert!(load_or_create_bearer(&store, None).await.is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+        drop(store);
+        let store = crate::state::StateStore::open(dir.clone()).await.unwrap();
+        assert!(load_or_create_bearer(&store, None).await.is_err());
+        assert!(!path.exists());
+        drop(store);
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             tracing::warn!(path = %dir.display(), %error, "bearer test cleanup failed");
         }
@@ -3971,6 +4153,7 @@ mod tests {
 
     struct TestGateway {
         service: Arc<GatewayService>,
+        api_host: Arc<crate::api_host::AgentApiHost>,
         state: Arc<tokio::sync::Mutex<crate::state::AgentState>>,
         store: Arc<crate::state::StateStore>,
         api_token: fluxdown_api::auth::TokenCell,
@@ -3987,6 +4170,85 @@ mod tests {
         tray_receipts: bool,
         daemon: Option<crate::daemon_client::DaemonClient>,
         daemon_config: Option<crate::daemon_client::DaemonClientConfig>,
+    }
+
+    #[tokio::test]
+    async fn api_host_result_removal_preserves_revision_and_never_falls_back_to_delete() {
+        use fluxdown_api::service::{ApiError, ApiHost};
+        use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject, method};
+        use serde_json::json;
+
+        async fn with_daemon(daemon: crate::daemon_client::DaemonClient) -> TestGateway {
+            TestGateway::new_bound_link(
+                "task_results",
+                false,
+                false,
+                "127.0.0.1:0",
+                false,
+                false,
+                GatewayTestExtras {
+                    daemon: Some(daemon),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+
+        let gateway = with_daemon(crate::daemon_client::DaemonClient::answering(
+            |name| match name {
+                method::DAEMON_TASK_RESULT_LIST => Ok(json!([["abc", 3, i64::MAX], ["abd", 1, 0]])),
+                method::DAEMON_TASK_RESULT_REMOVE => Err(RpcErrorObject::application(
+                    "result changed",
+                    RpcErrorData::new(ApplicationErrorCode::Conflict, false),
+                )),
+                _ => Ok(json!({})),
+            },
+        ))
+        .await;
+        let host = gateway.api_host.task_results().unwrap();
+        let results = host
+            .list_task_results()
+            .await
+            .expect("daemon result snapshot");
+        assert_eq!(
+            results,
+            [("abc".to_owned(), 3, i64::MAX), ("abd".to_owned(), 1, 0)]
+        );
+        assert!(matches!(
+            host.remove_task_result("abc", 3, i64::MAX).await,
+            Err(ApiError::Conflict(message)) if message == "result changed"
+        ));
+        drop(host);
+        gateway.finish().await;
+
+        let (daemon, calls) = crate::daemon_client::DaemonClient::recording();
+        let gateway = with_daemon(daemon).await;
+        let host = gateway.api_host.task_results().unwrap();
+        // An invalid snapshot must not silently become the empty agent projection.
+        assert!(host.list_task_results().await.is_err());
+        host.remove_task_result("abc", 3, i64::MAX)
+            .await
+            .expect("remove the observed result");
+        drop(host);
+        let operation = calls.lock().await[1].1.as_ref().unwrap()["operationId"].clone();
+        assert!(
+            !uuid::Uuid::parse_str(operation.as_str().unwrap())
+                .unwrap()
+                .is_nil()
+        );
+        assert_eq!(
+            calls.lock().await.as_slice(),
+            [
+                (method::DAEMON_TASK_RESULT_LIST.to_owned(), Some(json!({}))),
+                (
+                    method::DAEMON_TASK_RESULT_REMOVE.to_owned(),
+                    Some(
+                        json!({"taskId": "abc", "status": 3, "resultRevision": i64::MAX, "operationId": operation})
+                    ),
+                ),
+            ]
+        );
+        gateway.finish().await;
     }
 
     #[tokio::test]
@@ -4517,7 +4779,16 @@ mod tests {
                 gateway = gateway.with_link(link.clone());
             }
             if attach_logging {
-                gateway = gateway.with_logging_dir(dir.join("engine-data"));
+                let root = dir.join("engine-data");
+                let control = dir.join("control");
+                std::fs::create_dir(&root).unwrap();
+                gateway.log_settings = Some(super::LogSettings {
+                    provisioned: Some(
+                        crate::storage_fixture::provision(&control, &[(&root, &["logSettings"])])
+                            .unwrap(),
+                    ),
+                    root,
+                });
             }
             let service = Arc::new(gateway);
             let cancel = tokio_util::sync::CancellationToken::new();
@@ -4548,7 +4819,7 @@ mod tests {
                 listener,
                 None,
                 service.clone(),
-                api_host,
+                api_host.clone(),
                 api_config,
                 "test-official-bearer".to_owned(),
                 cancel.clone(),
@@ -4560,6 +4831,7 @@ mod tests {
                 .expect("initial gateway readiness");
             Self {
                 service,
+                api_host,
                 state,
                 store,
                 api_token,
@@ -4584,6 +4856,7 @@ mod tests {
         async fn finish(self) {
             let Self {
                 service,
+                api_host,
                 state,
                 store,
                 api_token: _,
@@ -4599,6 +4872,7 @@ mod tests {
                 .await
                 .expect("gateway owner join")
                 .expect("gateway owner shutdown");
+            drop(api_host);
             drop(service);
             drop(state);
             drop(store);
@@ -4714,6 +4988,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_settings_fence_blocks_agent_until_release() {
+        let harness = TestGateway::new_with_logging("log_level_busy").await;
+        let settings = harness.service.log_settings.as_ref().unwrap();
+        let held = settings
+            .provisioned
+            .as_ref()
+            .unwrap()
+            .acquire(&settings.root, fluxdown_storage_guard::Role::LogSettings)
+            .unwrap();
+        harness
+            .assert_log_level_rejected("debug", ApplicationErrorCode::Internal, None)
+            .await;
+        assert!(
+            !settings
+                .root
+                .join(fluxdown_logfile::startup::FILE_NAME)
+                .exists()
+        );
+        drop(held);
+        assert!(matches!(
+            harness.patch_log_level("warn").await,
+            RpcResponse::Success(_)
+        ));
+        assert_eq!(
+            fluxdown_logfile::startup::read_level(&settings.root).unwrap(),
+            Some(fluxdown_logfile::Level::Warn)
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
     async fn log_level_preference_patch_persists_and_projects() {
         let harness = TestGateway::new_with_logging("log_level_persists").await;
         let response = harness.patch_log_level(" debug ").await;
@@ -4748,7 +5053,13 @@ mod tests {
                 Some(crate::logging::LEVEL_PREF),
             )
             .await;
-        assert!(!harness.dir.join("engine-data").exists());
+        assert!(
+            !harness
+                .dir
+                .join("engine-data")
+                .join(fluxdown_logfile::startup::FILE_NAME)
+                .exists()
+        );
         harness.finish().await;
     }
 
@@ -6755,12 +7066,19 @@ mod tests {
         use fluxdown_protocol::method;
 
         let internal = [
+            method::AGENT_WEBHOOK_HISTORY,
+            method::DAEMON_WEBHOOK_CLEAR_DELIVERIES,
             method::DAEMON_BT_GUARD_CLOUD_APPLY,
             method::DAEMON_BT_GUARD_EVIDENCE_DRAIN,
             method::DAEMON_PLUGIN_INSTALL_PRIVATE,
+            method::DAEMON_THROTTLE_SET,
             method::DAEMON_PLUGIN_REVOKE_PRIVATE,
             method::DAEMON_TASK_RENEW_OFFLINE,
             method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
+            method::DAEMON_TASK_CHECK_DELIVERY,
+            method::DAEMON_TASK_RESULT_LIST,
+            method::DAEMON_TASK_RESULT_REMOVE,
+            method::DAEMON_TASK_RESULT_DECISION,
         ];
         let forwarded = [
             method::DAEMON_BT_GUARD_STATE,

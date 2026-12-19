@@ -46,7 +46,7 @@ pub(super) struct Resolved {
 }
 
 /// 落实 `daemon.plugin.resolveSource` 的结果：未命中返回 `Ok(None)`（按原链接继续，上下文不变）；
-/// 命中且成功时把解析返回的 Cookie / Referer / UA / 请求头覆盖合并进 `context`。
+/// 命中时采用已合并的完整上下文，不能恢复插件删除的字段。
 pub(super) fn apply(
     response: ResolveSourceResponse,
     context: &mut SourceContext,
@@ -85,18 +85,14 @@ pub(super) fn apply(
         .filter(|audio| !audio.is_empty())
         .map(|audio| super::http_source_url(Some(audio)).map_err(|_| source_unsupported()))
         .transpose()?;
-    if !cookies.trim().is_empty() {
-        context.cookies = cookies;
-        drop_header(&mut context.headers, "cookie");
-    }
-    if !referrer.trim().is_empty() {
-        context.referrer = referrer;
-        drop_header(&mut context.headers, "referer");
-    }
-    if !user_agent.trim().is_empty() {
-        context.user_agent = user_agent;
-        drop_header(&mut context.headers, "user-agent");
-    }
+    context.cookies = cookies;
+    context.referrer = referrer;
+    context.user_agent = user_agent;
+    // Basic was already included in the request passed to the resolver.
+    context.http_user.clear();
+    context.http_password.clear();
+    context.resolved = true;
+    context.headers.clear();
     for (name, value) in headers {
         drop_header(&mut context.headers, &name);
         context.headers.insert(name, value);

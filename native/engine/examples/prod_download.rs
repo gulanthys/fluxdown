@@ -61,15 +61,8 @@ async fn main() {
     }
 
     // 2. 真实 download_block_from_peer 逐个 HighID 源尝试，直到某个成功下块 0。
-    let dest = std::env::temp_dir().join("fluxdown_prod_probe.part");
-    // 预分配目标文件到全长（peer.rs 用 open+write，需文件存在）。
-    if let Err(error) = tokio::fs::write(&dest, vec![0u8; FILE_SIZE as usize]).await {
-        eprintln!(
-            "prepare peer download destination {}: {error}",
-            dest.display()
-        );
-        return;
-    }
+    let dest =
+        std::env::temp_dir().join(format!("fluxdown_prod_probe_{}.part", uuid::Uuid::new_v4()));
     let cancel = CancellationToken::new();
     let limiter = SpeedLimiter::new(0);
 
@@ -87,7 +80,6 @@ async fn main() {
                 FILE_SIZE,
                 PART_SIZE,
                 false,
-                &dest,
                 &cancel,
                 &limiter,
                 hc,
@@ -96,14 +88,18 @@ async fn main() {
         )
         .await;
         match r {
-            Ok(Ok((p, md4))) => {
-                let got = pg.lock().ok().and_then(|m| m.get(&0).copied()).unwrap_or(0);
-                println!(
-                    "  *** SUCCESS: block 0 downloaded from {} ({} bytes), md4={} ***",
-                    p,
-                    got,
-                    md4.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                );
+            Ok(Ok((p, bytes))) => {
+                use tokio::io::AsyncWriteExt;
+                let save = async {
+                    let mut file = tokio::fs::File::create_new(&dest).await?;
+                    file.write_all(&bytes).await?;
+                    file.sync_all().await
+                };
+                if let Err(error) = save.await {
+                    eprintln!("save block {}: {error}", dest.display());
+                    return;
+                }
+                println!("block 0 downloaded from {p} ({} bytes)", bytes.len());
                 println!(
                     "\n=== PRODUCTION PATH WORKS: real bytes downloaded to {} ===",
                     dest.display()

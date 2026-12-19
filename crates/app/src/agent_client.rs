@@ -145,6 +145,10 @@ pub(crate) fn capture_rpc_outcome_unknown(error: &RpcErrorData, unreceipted_wrap
     }
 }
 
+/// The projection binds the following destructive calls to its actual socket.
+#[derive(Clone, Default)]
+pub(crate) struct RedownloadSession(Arc<std::sync::OnceLock<Arc<()>>>);
+
 struct ClientCommand {
     // Classified before enqueueing; on a capable agent a mixed batch is indivisible.
     submission: SubmissionKind,
@@ -152,6 +156,7 @@ struct ClientCommand {
     params: Option<Value>,
     ack: oneshot::Sender<CaptureReply>,
     capture_boundary: Option<CaptureSendBoundary>,
+    redownload: Option<RedownloadSession>,
 }
 
 impl ClientCommand {
@@ -162,10 +167,20 @@ impl ClientCommand {
             params,
             ack,
             capture_boundary: None,
+            redownload: None,
         }
     }
 
-    fn for_connection(mut self, capture_batch: bool) -> Option<Self> {
+    fn for_connection(mut self, capture_batch: bool, connection: &Arc<()>) -> Option<Self> {
+        if let Some(session) = &self.redownload
+            && !Arc::ptr_eq(session.0.get_or_init(|| connection.clone()), connection)
+        {
+            let error = unavailable_error().with_reason(ErrorReason::RpcRequestNotSubmitted);
+            if self.ack.send(CaptureReply::Rpc(Err(error))).is_err() {
+                log::trace!("redownload receiver already released");
+            }
+            return None;
+        }
         if !capture_batch
             && self.method == method::AGENT_CAPTURE_SUBMIT
             && let Some(Value::Array(items)) = self
@@ -450,14 +465,15 @@ impl AgentClient {
         P: Serialize + Send + 'static,
         R: DeserializeOwned + Send + 'static,
     {
-        self.call_with_capture_boundary(method_name, params, None)
+        self.call_with_boundary(method_name, params, None, None)
     }
 
-    pub(crate) fn call_with_capture_boundary<P, R>(
+    pub(crate) fn call_with_boundary<P, R>(
         &self,
         method_name: &str,
         params: Option<P>,
         capture_boundary: Option<CaptureSendBoundary>,
+        redownload: Option<RedownloadSession>,
     ) -> AgentFuture<R>
     where
         P: Serialize + Send + 'static,
@@ -477,8 +493,15 @@ impl AgentClient {
                     error
                 }
             })?;
-            let reply =
-                enqueue_command(commands, method_name, params, false, capture_boundary).await;
+            let reply = enqueue_command(
+                commands,
+                method_name,
+                params,
+                false,
+                capture_boundary,
+                redownload,
+            )
+            .await;
             decode_reply(reply, receipt)
         })
     }
@@ -494,6 +517,7 @@ impl AgentClient {
             method_name.to_owned(),
             Some(params),
             gated,
+            None,
             None,
         )
         .await
@@ -581,10 +605,12 @@ async fn enqueue_command(
     params: Option<Value>,
     gated: bool,
     capture_boundary: Option<CaptureSendBoundary>,
+    redownload: Option<RedownloadSession>,
 ) -> CaptureReply {
     let (ack, response) = oneshot::channel();
     let mut command = ClientCommand::new(method_name, params, ack);
     command.capture_boundary = capture_boundary;
+    command.redownload = redownload;
     if gated {
         // All chunks and legacy fallbacks of a mixed open share the same gate.
         command.submission = SubmissionKind::InterruptOnUnknown;
@@ -1520,6 +1546,7 @@ async fn run_connected(
     let mut ui_ready_deadline = None;
     let mut owns_capture_launches = !acknowledge_ui_ready;
     let mut refreshing_capabilities = false;
+    let connection = Arc::new(());
     loop {
         if !refreshing_capabilities && acknowledge_ui_ready && load.is_none() {
             acknowledge_ui_ready = false;
@@ -1550,7 +1577,7 @@ async fn run_connected(
                     }
                     continue;
                 }
-                let Some(command) = command.for_connection(capture_batch) else { continue; };
+                let Some(command) = command.for_connection(capture_batch, &connection) else { continue; };
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
                 if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, Some(admission), (&submissions.gate, capture_batch)).await.is_err() {
@@ -1569,7 +1596,7 @@ async fn run_connected(
                     submissions.unsent.push_back(command);
                     continue;
                 }
-                let Some(command) = command.for_connection(capture_batch) else { continue; };
+                let Some(command) = command.for_connection(capture_batch, &connection) else { continue; };
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
                 if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, None, (&submissions.gate, capture_batch)).await.is_err() {
@@ -2174,6 +2201,26 @@ mod delivery_tests {
     use serde_json::{Value, json};
 
     use super::{CaptureReply, decode_reply, method, reply_lost_error};
+
+    #[test]
+    fn redownload_never_sends_restart_or_queued_create_on_a_new_connection() {
+        let session = super::RedownloadSession::default();
+        let original = std::sync::Arc::new(());
+        let next = std::sync::Arc::new(());
+        for method in [
+            method::DAEMON_TASK_EDIT_INFO,
+            method::DAEMON_TASK_RESTART_FILE,
+            method::DAEMON_TASK_CREATE,
+        ] {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let mut command = super::ClientCommand::new(method.into(), None, tx);
+            command.redownload = Some(session.clone());
+            let command = command.for_connection(true, &original).unwrap();
+            if method != method::DAEMON_TASK_EDIT_INFO {
+                assert!(command.for_connection(true, &next).is_none());
+            }
+        }
+    }
 
     #[test]
     fn dispatch_requires_a_usable_task_receipt() {

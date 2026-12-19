@@ -127,8 +127,8 @@ impl SpeedHistory {
     }
 }
 
-/// 下载中任务的内存历史；进度报告器写、daemon 查询读，落库与「重新下载」清空
-/// 都在同一把锁内完成，过期的落库不会让已清空的历史复活。
+/// 下载中或尚未落库的历史；进度报告器写、daemon 查询读，落库与「重新下载」
+/// 清空都在同一把锁内完成，过期的落库不会让已清空的历史复活。
 #[derive(Default)]
 pub struct SpeedHistoryLive {
     entries: tokio::sync::Mutex<HashMap<String, LiveEntry>>,
@@ -136,13 +136,41 @@ pub struct SpeedHistoryLive {
 
 struct LiveEntry {
     history: SpeedHistory,
-    /// 已计入历史的最后一秒边界。
-    last_tick: Instant,
+    /// 已计入历史的最后一秒边界；离开下载态即停表，即使落库失败。
+    last_tick: Option<Instant>,
     last_saved: Instant,
+    dirty: bool,
+}
+
+impl LiveEntry {
+    async fn persist(&mut self, db: &Db, task_id: &str) -> Result<(), DbError> {
+        if self.dirty {
+            save(db, task_id, &self.history).await?;
+            self.dirty = false;
+            if let Some(tick) = self.last_tick {
+                self.last_saved = tick;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 重下事务与历史落库互斥；事务未命中或失败时，旧任务仍持有未落库的采样。
+pub(crate) async fn with_reset<F: Future<Output = Result<bool, DbError>>>(
+    db: &Db,
+    task_id: &str,
+    reset: F,
+) -> Result<bool, DbError> {
+    let mut entries = db.speed_history_live().entries.lock().await;
+    let committed = reset.await?;
+    if committed {
+        entries.remove(task_id);
+    }
+    Ok(committed)
 }
 
 impl Db {
-    /// 任务的速度历史：下载中取内存最新值，否则读库；从未记录过为 `None`。
+    /// 任务的速度历史：优先取内存最新值（含停表后待重试的采样），否则读库。
     pub async fn task_speed_history(&self, task_id: &str) -> Result<Option<SpeedHistory>, DbError> {
         let entries = self.speed_history_live().entries.lock().await;
         if let Some(entry) = entries.get(task_id) {
@@ -153,69 +181,85 @@ impl Db {
 
     /// 清空任务的速度历史（「重新下载」从零开始）。
     pub async fn reset_task_speed_history(&self, task_id: &str) -> Result<(), DbError> {
-        let mut entries = self.speed_history_live().entries.lock().await;
-        entries.remove(task_id);
-        sqlx::query("DELETE FROM task_speed_history WHERE task_id = $1")
-            .bind(task_id)
-            .execute(self.pool())
-            .await?;
+        with_reset(self, task_id, async {
+            sqlx::query("DELETE FROM task_speed_history WHERE task_id = $1")
+                .bind(task_id)
+                .execute(self.pool())
+                .await?;
+            // 首次落库前也可能已有内存采样。
+            Ok(true)
+        })
+        .await?;
         Ok(())
     }
 
-    /// 把下载中任务的内存历史全部落库；停机前调用，免丢最近一个落库间隔。
+    /// 逐项结清活跃任务和停表后未写成的历史；单项失败不跳过其余任务。
     pub async fn flush_speed_history(&self) -> Result<(), DbError> {
-        let entries = self.speed_history_live().entries.lock().await;
-        for (task_id, entry) in entries.iter() {
-            save(self, task_id, &entry.history).await?;
+        let mut entries = self.speed_history_live().entries.lock().await;
+        let mut first_error = None;
+        for (task_id, entry) in entries.iter_mut() {
+            if let Err(error) = entry.persist(self, task_id).await {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        entries.retain(|_, entry| entry.last_tick.is_some() || entry.dirty);
+        first_error.map_or(Ok(()), Err)
     }
 }
 
 /// 进度报告器每处理一帧调用一次：下载态逐秒累计（首帧只起表），
-/// 离开下载态时落库并移出内存。错误只上报，不中断进度链路。
+/// 离开下载态时停表，落库成功才移出内存。错误只上报，不中断进度链路。
 pub(crate) async fn observe(db: &Db, task_id: &str, downloading: bool, bps: i64, now: Instant) {
     let mut entries = db.speed_history_live().entries.lock().await;
     if !downloading {
-        if let Some(entry) = entries.remove(task_id)
-            && let Err(error) = save(db, task_id, &entry.history).await
-        {
-            crate::logger::report_error("speed-history", "persist on stop", &error);
+        if let Some(entry) = entries.get_mut(task_id) {
+            entry.last_tick = None;
+            if let Err(error) = entry.persist(db, task_id).await {
+                crate::logger::report_error("speed-history", "persist on stop", &error);
+                return;
+            }
+            entries.remove(task_id);
         }
         return;
     }
     let Some(entry) = entries.get_mut(task_id) else {
-        // 读失败（含损坏数据）时从空历史起步并上报；后续落库覆盖不可读的旧行。
         let history = match load(db, task_id).await {
-            Ok(history) => history.unwrap_or_default(),
+            Ok(history) => history,
             Err(error) => {
+                // 未知基线不能当作零，下一帧重读，避免覆盖已有历史。
                 crate::logger::report_error("speed-history", "load", &error);
-                SpeedHistory::default()
+                return;
             }
         };
         entries.insert(
             task_id.to_owned(),
             LiveEntry {
-                history,
-                last_tick: now,
+                dirty: history.is_none(),
+                history: history.unwrap_or_default(),
+                last_tick: Some(now),
                 last_saved: now,
             },
         );
         return;
     };
-    let elapsed = now.saturating_duration_since(entry.last_tick).as_secs();
+    let Some(last_tick) = entry.last_tick else {
+        // 停表时的写入尚未成功，原地续用完整快照，不计暂停期间的空窗。
+        entry.last_tick = Some(now);
+        return;
+    };
+    let elapsed = now.saturating_duration_since(last_tick).as_secs();
     if elapsed == 0 {
         return;
     }
-    entry.last_tick += Duration::from_secs(elapsed);
+    entry.last_tick = Some(last_tick + Duration::from_secs(elapsed));
     for _ in 0..elapsed.min(MAX_GAP_SECS) {
         entry.history.push_second(bps);
     }
-    if now.saturating_duration_since(entry.last_saved) >= SAVE_INTERVAL {
-        entry.last_saved = now;
-        if let Err(error) = save(db, task_id, &entry.history).await {
-            crate::logger::report_error("speed-history", "persist", &error);
-        }
+    entry.dirty = true;
+    if now.saturating_duration_since(entry.last_saved) >= SAVE_INTERVAL
+        && let Err(error) = entry.persist(db, task_id).await
+    {
+        crate::logger::report_error("speed-history", "persist", &error);
     }
 }
 
@@ -287,7 +331,9 @@ async fn save(db: &Db, task_id: &str, history: &SpeedHistory) -> Result<(), DbEr
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{MAX_GAP_SECS, SPEED_HISTORY_MAX_POINTS, SpeedHistory, observe};
+    use super::{
+        MAX_GAP_SECS, SAVE_INTERVAL, SPEED_HISTORY_MAX_POINTS, SpeedHistory, load, observe,
+    };
     use crate::db::Db;
 
     #[test]
@@ -317,11 +363,9 @@ mod tests {
         assert_eq!(history.pending_secs, 0);
     }
 
-    #[tokio::test]
-    async fn observe_counts_download_seconds_persists_on_stop_and_resets() {
-        let db = Db::connect("sqlite::memory:").await.expect("db");
+    async fn insert_task(db: &Db, id: &str) {
         db.insert_task(
-            "t",
+            id,
             "http://example.com/file.bin",
             "file.bin",
             "/tmp",
@@ -334,6 +378,147 @@ mod tests {
         )
         .await
         .expect("insert task");
+    }
+
+    async fn reject_writes(db: &Db) {
+        sqlx::query(
+            "CREATE TRIGGER reject_history BEFORE INSERT ON task_speed_history \
+             WHEN NEW.task_id = 't' BEGIN SELECT RAISE(ABORT, 'history unavailable'); END",
+        )
+        .execute(db.pool())
+        .await
+        .expect("reject history writes");
+    }
+
+    async fn recover_writes(db: &Db) {
+        sqlx::query("DROP TRIGGER reject_history")
+            .execute(db.pool())
+            .await
+            .expect("restore history writes");
+    }
+
+    #[tokio::test]
+    async fn shutdown_retries_stopped_history_without_rewriting_flushed_tasks() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let start = Instant::now();
+        for id in ["t", "active"] {
+            insert_task(&db, id).await;
+            observe(&db, id, true, 0, start).await;
+            observe(&db, id, true, 100, start + Duration::from_secs(2)).await;
+        }
+        reject_writes(&db).await;
+        observe(&db, "t", false, 0, start + Duration::from_secs(3)).await;
+        assert_eq!(load(&db, "t").await.expect("rejected"), None);
+        assert!(db.flush_speed_history().await.is_err());
+        let active = load(&db, "active").await.expect("read").expect("flushed");
+        assert_eq!(active.points(), [100, 100]);
+
+        recover_writes(&db).await;
+        sqlx::query(
+            "CREATE TRIGGER reject_replay BEFORE UPDATE ON task_speed_history \
+             BEGIN SELECT RAISE(ABORT, 'clean history replayed'); END",
+        )
+        .execute(db.pool())
+        .await
+        .expect("reject duplicate updates");
+        db.flush_speed_history().await.expect("retry failed item");
+        db.flush_speed_history().await.expect("repeat drain");
+        observe(&db, "active", false, 0, start + Duration::from_secs(4)).await;
+        db.flush_speed_history().await.expect("after stop");
+        assert_eq!(load(&db, "t").await.expect("retried"), Some(active));
+    }
+
+    #[tokio::test]
+    async fn failed_periodic_save_and_stop_keep_only_download_seconds_on_resume() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        insert_task(&db, "t").await;
+        let start = Instant::now();
+        observe(&db, "t", true, 0, start).await;
+        reject_writes(&db).await;
+        let due = start + SAVE_INTERVAL;
+        observe(&db, "t", true, 100, due).await;
+        assert_eq!(load(&db, "t").await.expect("rejected"), None);
+        recover_writes(&db).await;
+        observe(&db, "t", true, 200, due + Duration::from_secs(1)).await;
+        let saved = load(&db, "t").await.expect("read").expect("retried");
+        assert_eq!(saved.active_secs, MAX_GAP_SECS as i64 + 1);
+
+        reject_writes(&db).await;
+        observe(&db, "t", true, 300, due + Duration::from_secs(2)).await;
+        observe(&db, "t", false, 0, due + Duration::from_secs(3)).await;
+        recover_writes(&db).await;
+        let resumed = due + Duration::from_secs(500);
+        observe(&db, "t", true, 400, resumed).await;
+        observe(&db, "t", true, 500, resumed + Duration::from_secs(1)).await;
+        db.flush_speed_history().await.expect("drain resumed");
+        let history = load(&db, "t").await.expect("read").expect("persisted");
+        assert_eq!(history.active_secs, saved.active_secs + 2);
+        assert_eq!(history.transferred_bytes, saved.transferred_bytes + 800);
+        assert_eq!(history.peak_bps, 500);
+    }
+
+    #[tokio::test]
+    async fn unreadable_history_is_not_overwritten_with_an_empty_baseline() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        insert_task(&db, "t").await;
+        let start = Instant::now();
+        observe(&db, "t", true, 0, start).await;
+        observe(&db, "t", true, 100, start + Duration::from_secs(1)).await;
+        observe(&db, "t", false, 0, start + Duration::from_secs(2)).await;
+
+        sqlx::query("UPDATE task_speed_history SET samples = 'broken' WHERE task_id = 't'")
+            .execute(db.pool())
+            .await
+            .expect("corrupt samples");
+        observe(&db, "t", true, 0, start + Duration::from_secs(3)).await;
+        observe(&db, "t", false, 0, start + Duration::from_secs(4)).await;
+        db.flush_speed_history().await.expect("drain");
+        assert!(db.task_speed_history("t").await.is_err());
+
+        sqlx::query("UPDATE task_speed_history SET samples = '[100]' WHERE task_id = 't'")
+            .execute(db.pool())
+            .await
+            .expect("repair samples");
+        observe(&db, "t", true, 0, start + Duration::from_secs(5)).await;
+        observe(&db, "t", true, 200, start + Duration::from_secs(6)).await;
+        db.flush_speed_history().await.expect("after repair");
+        let history = load(&db, "t").await.expect("read").expect("persisted");
+        assert_eq!(history.points(), [100, 200]);
+        assert_eq!(history.transferred_bytes, 300);
+    }
+
+    #[tokio::test]
+    async fn rejected_reset_preserves_unflushed_samples_until_committed_reset() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        insert_task(&db, "t").await;
+        let start = Instant::now();
+        observe(&db, "t", true, 0, start).await;
+        observe(&db, "t", true, 100, start + Duration::from_secs(1)).await;
+        db.flush_speed_history().await.expect("initial save");
+        observe(&db, "t", true, 200, start + Duration::from_secs(2)).await;
+        sqlx::query(
+            "CREATE TRIGGER reject_history BEFORE DELETE ON task_speed_history \
+             BEGIN SELECT RAISE(ABORT, 'reset rejected'); END",
+        )
+        .execute(db.pool())
+        .await
+        .expect("reject delete");
+        assert!(db.reset_task_speed_history("t").await.is_err());
+        db.flush_speed_history().await.expect("retain old run");
+        let history = load(&db, "t").await.expect("read").expect("persisted");
+        assert_eq!(history.points(), [100, 200]);
+
+        recover_writes(&db).await;
+        observe(&db, "t", true, 300, start + Duration::from_secs(3)).await;
+        db.reset_task_speed_history("t").await.expect("reset");
+        db.flush_speed_history().await.expect("after reset");
+        assert_eq!(load(&db, "t").await.expect("deleted"), None);
+    }
+
+    #[tokio::test]
+    async fn observe_counts_download_seconds_persists_on_stop_and_resets() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        insert_task(&db, "t").await;
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
 

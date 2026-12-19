@@ -25,6 +25,7 @@ fluxdown_api = { version = "0.1.0", path = "../api" }
 fluxdown_link = { version = "0.1.0", path = "../link" }
 fluxdown_logfile = { version = "0.1.0", path = "../logfile" }
 fluxdown_protocol = { path = "../protocol" }
+fluxdown_storage_guard = { version = "0.1.0", path = "../storage_guard" }
 fluxdown_ui_i18n = { version = "0.1.0", path = "../../crates/i18n", optional = true }
 fs2 = "0.4.3"
 futures-util = "0.3.32"

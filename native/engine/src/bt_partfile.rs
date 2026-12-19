@@ -108,52 +108,72 @@ pub struct PartsFileMeta {
     pub padding: bool,
 }
 
-/// 计算未选文件中被「需要的 piece」覆盖的字节区间。
-///
-/// librqbit 的 needed piece 集合 = 选中文件 piece_range 的并集
-/// （`compute_selected_pieces`）。未选文件只有首/尾 piece 可能与其他文件
-/// 共享（内部 piece 完全落在自身范围内），故每个未选文件最多产生两个区间；
-/// 若整个文件被单个边界 piece 覆盖，则区间即整个文件。
+/// 与未选文件共享的 piece 必然也是某个选中文件的首或尾 piece。
+fn selected_edges<'a>(ranges: impl Iterator<Item = &'a Range<u32>>) -> HashSet<u32> {
+    ranges
+        .filter(|range| !range.is_empty())
+        .flat_map(|range| [range.start, range.end - 1])
+        .collect()
+}
+
+/// 调用方已校验文件范围。只取首尾与选中文件共享的区间，同一 piece 只取一次。
+fn shared_ranges<'a>(
+    offset: u64,
+    len: u64,
+    pieces: &Range<u32>,
+    piece_length: u32,
+    edges: &'a HashSet<u32>,
+) -> impl Iterator<Item = (u64, u64)> + 'a {
+    let first = pieces.start;
+    let last = pieces.end.saturating_sub(1);
+    let nonempty = len != 0 && !pieces.is_empty();
+    [Some(first), (last != first).then_some(last)]
+        .into_iter()
+        .flatten()
+        .filter(move |p| nonempty && edges.contains(p))
+        .map(move |p| {
+            let piece_start = u64::from(p) * u64::from(piece_length);
+            let start = piece_start.max(offset);
+            let end = (piece_start + u64::from(piece_length)).min(offset + len);
+            (start - offset, end - start)
+        })
+}
+
 fn boundary_segments(
     files: &[PartsFileMeta],
     selected: &HashSet<usize>,
-    piece_length: u64,
+    piece_length: u32,
     total_length: u64,
-) -> Vec<(usize, u64, u64)> {
-    let sel_ranges: Vec<&Range<u32>> = files
-        .iter()
-        .enumerate()
-        .filter(|(id, f)| selected.contains(id) && !f.padding)
-        .map(|(_, f)| &f.piece_range)
-        .collect();
-    let needed = |p: u32| sel_ranges.iter().any(|r| r.contains(&p));
-
-    let mut out: Vec<(usize, u64, u64)> = Vec::new();
-    for (id, f) in files.iter().enumerate() {
-        if selected.contains(&id) || f.padding || f.len == 0 || f.piece_range.is_empty() {
-            continue;
-        }
-        let first = f.piece_range.start;
-        let last = f.piece_range.end - 1;
-        let mut candidates = vec![first];
-        if last != first {
-            candidates.push(last);
-        }
-        for p in candidates {
-            if !needed(p) {
-                continue;
-            }
-            let piece_start = u64::from(p) * piece_length;
-            let piece_end = (piece_start + piece_length).min(total_length);
-            let file_end = f.offset_in_torrent + f.len;
-            let start = piece_start.max(f.offset_in_torrent);
-            let end = piece_end.min(file_end);
-            if start < end {
-                out.push((id, start - f.offset_in_torrent, end - start));
-            }
-        }
+) -> Result<Vec<(usize, u64, u64)>, String> {
+    if piece_length == 0 {
+        return Err("zero piece length".to_string());
     }
-    out
+    let edges = selected_edges(selected.iter().map(|&id| &files[id].piece_range));
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    for (id, f) in files.iter().enumerate() {
+        let end = cursor.checked_add(f.len).ok_or("file extent overflow")?;
+        let piece = u64::from(piece_length);
+        if f.offset_in_torrent != cursor
+            || end > total_length
+            || (f.len != 0
+                && (u64::from(f.piece_range.start) != cursor / piece
+                    || u64::from(f.piece_range.end) != end.div_ceil(piece)))
+        {
+            return Err(format!("invalid torrent extent for file_id {id}"));
+        }
+        if !selected.contains(&id) && !f.padding {
+            for (offset, len) in shared_ranges(cursor, f.len, &f.piece_range, piece_length, &edges)
+            {
+                out.push((id, offset, len));
+            }
+        }
+        cursor = end;
+    }
+    if cursor != total_length {
+        return Err("torrent length mismatch".to_string());
+    }
+    Ok(out)
 }
 
 /// 边车写入请求（完成路径在 piece 重哈希通过后、staging 删除前构造）。
@@ -182,6 +202,9 @@ fn rel_path_string(dst: &Path, save_dir: &Path) -> Result<String, String> {
                 let s = s
                     .to_str()
                     .ok_or_else(|| format!("non-utf8 path component in '{}'", rel.display()))?;
+                if s.contains(['\\', ':', '\0']) {
+                    return Err(format!("unsafe path component in '{}'", rel.display()));
+                }
                 parts.push(s.to_string());
             }
             other => {
@@ -201,12 +224,7 @@ fn resolve_rel_path(rel: &str, save_dir: &Path) -> Result<PathBuf, String> {
     let mut path = save_dir.to_path_buf();
     let mut any = false;
     for comp in rel.split('/') {
-        if comp.is_empty()
-            || comp == "."
-            || comp == ".."
-            || comp.contains('\\')
-            || comp.contains(':')
-        {
+        if comp.is_empty() || comp == "." || comp == ".." || comp.contains(['\\', ':', '\0']) {
             return Err(format!("unsafe path component '{comp}' in '{rel}'"));
         }
         path.push(comp);
@@ -218,32 +236,54 @@ fn resolve_rel_path(rel: &str, save_dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 最终路径按完整相对路径去重；不同目录允许同名文件。
+fn unselected_length(selected: &[SelectedEntry], total_length: u64) -> Result<u64, String> {
+    if selected.is_empty() {
+        return Err("sidecar has no selected files".to_string());
+    }
+    let mut paths = HashSet::with_capacity(selected.len());
+    let mut remaining = total_length;
+    for entry in selected {
+        if !paths.insert(&entry.rel_path) {
+            return Err(format!("duplicate selected path '{}'", entry.rel_path));
+        }
+        remaining = remaining
+            .checked_sub(entry.len)
+            .ok_or("selected files exceed torrent length")?;
+    }
+    Ok(remaining)
+}
+
 /// 完成时写边车：提取边界字节 + 记录选中文件映射。
 ///
 /// 同步阻塞 I/O——调用方须置于 `spawn_blocking`。写入走临时文件 + rename，
 /// 失败只影响下次续种的体验（回退到无边车的旧行为），不阻塞完成。
 /// 返回写入的边界区间数。
 pub fn write_sidecar(req: &SidecarWriteRequest) -> Result<usize, String> {
-    let selected_ids: HashSet<usize> = req.selected.iter().map(|(id, _)| *id).collect();
-    let segs = boundary_segments(
-        &req.files,
-        &selected_ids,
-        u64::from(req.piece_length),
-        req.total_length,
-    );
-
+    let mut selected_ids = HashSet::with_capacity(req.selected.len());
     let mut selected_entries: Vec<SelectedEntry> = Vec::with_capacity(req.selected.len());
     for (id, dst) in &req.selected {
         let meta = req
             .files
             .get(*id)
             .ok_or_else(|| format!("selected file_id {id} out of range"))?;
+        if meta.padding || !selected_ids.insert(*id) {
+            return Err(format!("padding or duplicate selected file_id {id}"));
+        }
         selected_entries.push(SelectedEntry {
             file_id: *id,
             rel_path: rel_path_string(dst, &req.save_dir)?,
             len: meta.len,
         });
     }
+
+    unselected_length(&selected_entries, req.total_length)?;
+    let segs = boundary_segments(
+        &req.files,
+        &selected_ids,
+        req.piece_length,
+        req.total_length,
+    )?;
 
     // blob 偏移：按区间顺序累加。
     let mut segment_entries: Vec<SegmentEntry> = Vec::with_capacity(segs.len());
@@ -272,13 +312,11 @@ pub fn write_sidecar(req: &SidecarWriteRequest) -> Result<usize, String> {
         return Err("header too large".to_string());
     }
 
-    if let Some(parent) = req.sidecar_path.parent() {
-        crate::output::ensure_dir_sync(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp_path = req.sidecar_path.with_extension("parts.tmp");
-    let mut out =
-        File::create(&tmp_path).map_err(|e| format!("create '{}': {e}", tmp_path.display()))?;
-    let write_err = |e: std::io::Error| format!("write '{}': {e}", tmp_path.display());
+    let parent = req.sidecar_path.parent().ok_or("invalid sidecar path")?;
+    crate::output::ensure_dir_sync(parent).map_err(|e| e.to_string())?;
+    let mut out = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("create parts file in '{}': {e}", parent.display()))?;
+    let write_err = |e: std::io::Error| format!("write '{}': {e}", req.sidecar_path.display());
     out.write_all(PARTS_MAGIC).map_err(write_err)?;
     out.write_all(&header_len.to_le_bytes())
         .map_err(write_err)?;
@@ -286,7 +324,7 @@ pub fn write_sidecar(req: &SidecarWriteRequest) -> Result<usize, String> {
 
     // 逐区间从 staging 副产物拷贝字节。piece 重哈希已通过，读失败即异常，
     // 整体放弃（不写半截边车）。
-    let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut copy_buf = vec![0u8; blob_cursor.min(256 * 1024) as usize];
     for (id, offset, len) in &segs {
         let meta = &req.files[*id];
         let src_path = req.stage_dir.join(&meta.relative_path);
@@ -304,15 +342,9 @@ pub fn write_sidecar(req: &SidecarWriteRequest) -> Result<usize, String> {
             remaining -= chunk as u64;
         }
     }
-    out.sync_all().map_err(write_err)?;
-    drop(out);
-    std::fs::rename(&tmp_path, &req.sidecar_path).map_err(|e| {
-        format!(
-            "rename '{}' -> '{}': {e}",
-            tmp_path.display(),
-            req.sidecar_path.display()
-        )
-    })?;
+    out.as_file().sync_all().map_err(write_err)?;
+    out.persist(&req.sidecar_path)
+        .map_err(|e| format!("persist '{}': {e}", req.sidecar_path.display()))?;
     Ok(segs.len())
 }
 
@@ -341,10 +373,13 @@ struct SegSpec {
 }
 
 struct SeedLayout {
-    sidecar_path: PathBuf,
+    /// 与解析头部相同的打开对象；不能按文件名重新打开另一代边车。
+    blob: Option<File>,
     info_hash: String,
-    /// file_id → 最终磁盘绝对路径。
-    selected: HashMap<usize, PathBuf>,
+    piece_length: u32,
+    total_length: u64,
+    /// file_id → (最终磁盘绝对路径, 成员长度)。
+    selected: HashMap<usize, (PathBuf, u64)>,
     /// file_id → 边界区间（按 offset 升序）。
     parts: HashMap<usize, Vec<SegSpec>>,
     max_file_id: usize,
@@ -391,20 +426,23 @@ impl SidecarLayout {
         &self.inner.info_hash
     }
 
-    /// 选中文件 `file_id` 的最终磁盘路径。
-    pub fn selected_path(&self, file_id: usize) -> Option<&Path> {
-        self.inner.selected.get(&file_id).map(PathBuf::as_path)
+    pub(crate) fn selected_count(&self) -> usize {
+        self.inner.selected.len()
     }
 
-    /// 打开边界字节读取器（只读；无任何边界区间时不打开 blob）。
+    /// 选中文件 `file_id` 的最终磁盘路径。
+    pub fn selected_path(&self, file_id: usize) -> Option<&Path> {
+        self.inner
+            .selected
+            .get(&file_id)
+            .map(|(path, _)| path.as_path())
+    }
+
+    /// 交接已校验的边界字节读取器，无区间时不保留文件句柄。
     pub fn into_boundary_reader(self) -> std::io::Result<BoundaryReader> {
-        let blob = if self.inner.parts.values().any(|segs| !segs.is_empty()) {
-            Some(File::open(&self.inner.sidecar_path)?)
-        } else {
-            None
-        };
         Ok(BoundaryReader {
-            blob,
+            blob: self.inner.blob,
+            total_length: self.inner.total_length,
             parts: self.inner.parts,
         })
     }
@@ -413,13 +451,46 @@ impl SidecarLayout {
 /// 未选文件边界字节的只读来源（边车 blob）。
 pub struct BoundaryReader {
     blob: Option<File>,
+    total_length: u64,
     parts: HashMap<usize, Vec<SegSpec>>,
 }
 
 impl BoundaryReader {
+    /// 完整性校验不能把做种时允许的零填充空洞当作真实边界数据。
+    pub(crate) fn covers(&self, file_id: usize, offset: u64, len: u64) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.total_length {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let Some(segments) = self.parts.get(&file_id) else {
+            return false;
+        };
+        let mut cursor = offset;
+        for seg in segments {
+            if seg.offset > cursor {
+                return false;
+            }
+            // 加载时已检查末端不溢出且区间按起点递增。
+            cursor = cursor.max(seg.offset + seg.len);
+            if cursor >= end {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 读取未选文件 `file_id` 的 `[offset, offset+buf.len())`；未提取的空洞零填充
     /// （需要的边界 piece 不会落在空洞上，落上即哈希不符）。
     pub fn read(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            offset <= self.total_length && buf.len() as u64 <= self.total_length - offset,
+            "boundary read exceeds torrent length"
+        );
         let segments = self.parts.get(&file_id).map_or(&[][..], Vec::as_slice);
         match &self.blob {
             Some(blob) => read_parts_ranges(blob, segments, offset, buf).map(|_| ()),
@@ -432,7 +503,7 @@ impl BoundaryReader {
 }
 
 fn load_seed_layout(sidecar_path: &Path, save_dir: &Path) -> Result<Option<SeedLayout>, String> {
-    let mut f = match File::open(sidecar_path) {
+    let mut f = match fluxdown_storage_guard::open_regular(sidecar_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("open '{}': {e}", sidecar_path.display())),
@@ -461,46 +532,69 @@ fn load_seed_layout(sidecar_path: &Path, save_dir: &Path) -> Result<Option<SeedL
         .metadata()
         .map_err(|e| format!("stat '{}': {e}", sidecar_path.display()))?
         .len();
-    let blob_len = file_len.saturating_sub(blob_base);
-
-    let mut selected: HashMap<usize, PathBuf> = HashMap::with_capacity(header.selected.len());
+    let blob_len = file_len.checked_sub(blob_base).ok_or("truncated header")?;
+    if header.piece_length == 0 {
+        return Err("zero piece length".to_string());
+    }
+    let mut remaining = unselected_length(&header.selected, header.total_length)?;
+    let mut selected = HashMap::with_capacity(header.selected.len());
     let mut max_file_id = 0usize;
     for entry in &header.selected {
         let path = resolve_rel_path(&entry.rel_path, save_dir)?;
-        if selected.insert(entry.file_id, path).is_some() {
+        if selected.insert(entry.file_id, (path, entry.len)).is_some() {
             return Err(format!("duplicate selected file_id {}", entry.file_id));
         }
         max_file_id = max_file_id.max(entry.file_id);
     }
-    if selected.is_empty() {
-        return Err("sidecar has no selected files".to_string());
-    }
     let mut parts: HashMap<usize, Vec<SegSpec>> = HashMap::new();
+    let mut blob_cursor = 0;
     for entry in &header.segments {
         if selected.contains_key(&entry.file_id) {
             return Err(format!("segment for selected file_id {}", entry.file_id));
         }
-        let end = entry
-            .blob_offset
-            .checked_add(entry.len)
-            .ok_or("segment overflow")?;
-        if end > blob_len {
-            return Err(format!("segment beyond blob end ({end} > {blob_len})"));
+        if entry.len == 0 || entry.len > u64::from(header.piece_length) {
+            return Err(format!("invalid boundary length {}", entry.len));
         }
+        // v1 按写入顺序紧密排布，不能重叠、越界或留下无归属字节。
+        if entry.blob_offset != blob_cursor || entry.len > blob_len - blob_cursor {
+            return Err(format!("invalid blob range for file_id {}", entry.file_id));
+        }
+        blob_cursor += entry.len;
+        let end = entry
+            .offset
+            .checked_add(entry.len)
+            .ok_or("file range overflow")?;
+        let segs = parts.entry(entry.file_id).or_default();
+        let previous_end = match segs.as_slice() {
+            [] => 0,
+            [first] if first.offset == 0 && first.len <= entry.offset => first.len,
+            _ => {
+                return Err(format!(
+                    "invalid boundary ranges for file_id {}",
+                    entry.file_id
+                ));
+            }
+        };
+        // 未持有种子元数据时，每个未选文件至少占用其最后区间的末端偏移。
+        remaining = remaining
+            .checked_sub(end - previous_end)
+            .ok_or("boundary ranges exceed torrent length")?;
         max_file_id = max_file_id.max(entry.file_id);
-        parts.entry(entry.file_id).or_default().push(SegSpec {
+        segs.push(SegSpec {
             offset: entry.offset,
             len: entry.len,
             blob_pos: blob_base + entry.blob_offset,
         });
     }
-    for segs in parts.values_mut() {
-        segs.sort_by_key(|s| s.offset);
+    if blob_cursor != blob_len {
+        return Err("unexpected trailing blob data".to_string());
     }
 
     Ok(Some(SeedLayout {
-        sidecar_path: sidecar_path.to_path_buf(),
+        blob: (!parts.is_empty()).then_some(f),
         info_hash: header.info_hash,
+        piece_length: header.piece_length,
+        total_length: header.total_length,
         selected,
         parts,
         max_file_id,
@@ -525,8 +619,10 @@ fn load_seed_layout(sidecar_path: &Path, save_dir: &Path) -> Result<Option<SeedL
 #[derive(Clone)]
 enum FsMasqueradeFactory {
     Sidecar(PartsSeedStorageFactory),
-    #[cfg(windows)]
-    OriginalPaths(Option<Vec<usize>>),
+    OriginalPaths {
+        selected: Option<Vec<usize>>,
+        proof: Option<crate::bt_local_seed::MountProof>,
+    },
 }
 
 impl StorageFactory for FsMasqueradeFactory {
@@ -539,12 +635,14 @@ impl StorageFactory for FsMasqueradeFactory {
     ) -> anyhow::Result<Self::Storage> {
         match self {
             Self::Sidecar(factory) => Ok(Box::new(factory.create(shared, metadata)?)),
-            #[cfg(windows)]
-            Self::OriginalPaths(selected) => Ok(Box::new(PartsSeedStorage::from_paths(
-                shared,
-                metadata,
-                selected.as_deref(),
-            )?)),
+            Self::OriginalPaths { selected, proof } => {
+                let mut storage =
+                    PartsSeedStorage::from_paths(shared, metadata, selected.as_deref())?;
+                if let Some(proof) = proof {
+                    storage.mount = SeedMount::Local(Some(proof.clone()));
+                }
+                Ok(Box::new(storage))
+            }
         }
     }
 
@@ -558,12 +656,22 @@ impl StorageFactory for FsMasqueradeFactory {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn original_paths_seed_factory(selected: Option<Vec<usize>>) -> BoxStorageFactory {
-    Box::new(FsMasqueradeFactory::OriginalPaths(selected))
+    // rqbit 可在另一线程创建、初始化 storage；只在工厂创建时读取任务上下文。
+    Box::new(FsMasqueradeFactory::OriginalPaths {
+        selected,
+        proof: crate::bt_local_seed::mount_proof(),
+    })
 }
 
 impl PartsSeedStorageFactory {
+    pub(crate) fn matches_selection(&self, selected: &[usize]) -> bool {
+        self.inner.selected.len() == selected.len()
+            && selected
+                .iter()
+                .all(|id| self.inner.selected.contains_key(id))
+    }
+
     /// 供注入 `AddTorrentOptions.storage_factory`。
     pub fn into_boxed(self) -> BoxStorageFactory {
         Box::new(FsMasqueradeFactory::Sidecar(self))
@@ -596,31 +704,76 @@ impl StorageFactory for PartsSeedStorageFactory {
                 n
             );
         }
-        let mut slots: Vec<Slot> = Vec::with_capacity(n);
+        anyhow::ensure!(
+            self.inner.piece_length == metadata.lengths().default_piece_length()
+                && self.inner.total_length == metadata.lengths().total_length(),
+            "parts sidecar torrent length or piece length mismatch"
+        );
+        let edges = selected_edges(
+            self.inner
+                .selected
+                .keys()
+                .map(|&id| &metadata.file_infos[id].piece_range),
+        );
+        let mut slots = Vec::with_capacity(n);
         for (id, fi) in metadata.file_infos.iter().enumerate() {
-            if fi.attrs.padding {
-                slots.push(Slot::Padding);
-            } else if let Some(path) = self.inner.selected.get(&id) {
-                slots.push(Slot::Selected {
-                    path: path.clone(),
-                    file: RwLock::new(None),
-                });
-            } else {
-                slots.push(Slot::Parts {
-                    segments: Arc::new(self.inner.parts.get(&id).cloned().unwrap_or_default()),
-                });
-            }
+            slots.push(self.inner.slot(
+                id,
+                fi.attrs.padding,
+                fi.offset_in_torrent,
+                fi.len,
+                &fi.piece_range,
+                &edges,
+            )?);
         }
-        Ok(PartsSeedStorage {
-            slots,
-            blob_path: self.inner.sidecar_path.clone(),
-            blob: RwLock::new(None),
-            warned_uncovered: AtomicBool::new(false),
-        })
+        self.inner.storage(slots)
     }
 
     fn clone_box(&self) -> BoxStorageFactory {
         self.clone().into_boxed()
+    }
+}
+
+impl SeedLayout {
+    fn storage(&self, slots: Vec<Slot>) -> anyhow::Result<PartsSeedStorage> {
+        let blob = self.blob.as_ref().map(File::try_clone).transpose()?;
+        Ok(PartsSeedStorage::new(slots, blob))
+    }
+
+    /// v1 没有保存所有未选成员的长度，必须用真实种子核对完整的边界集合。
+    fn slot(
+        &self,
+        id: usize,
+        padding: bool,
+        offset: u64,
+        len: u64,
+        pieces: &Range<u32>,
+        edges: &HashSet<u32>,
+    ) -> anyhow::Result<Slot> {
+        if padding {
+            anyhow::ensure!(
+                !self.selected.contains_key(&id) && !self.parts.contains_key(&id),
+                "parts sidecar references padding file {id}"
+            );
+            return Ok(Slot::Padding);
+        }
+        if let Some((path, expected)) = self.selected.get(&id) {
+            anyhow::ensure!(*expected == len, "selected file {id} length mismatch");
+            return Ok(Slot::Selected {
+                path: path.clone(),
+                file: RwLock::new(None),
+            });
+        }
+        let segments = self.parts.get(&id).map_or(&[][..], Vec::as_slice);
+        let expected = shared_ranges(offset, len, pieces, self.piece_length, edges);
+        anyhow::ensure!(
+            expected.eq(segments.iter().map(|s| (s.offset, s.len))),
+            "parts sidecar boundary mismatch for file {id}"
+        );
+        Ok(Slot::Parts {
+            len,
+            segments: Arc::from(segments),
+        })
     }
 }
 
@@ -630,16 +783,23 @@ enum Slot {
         file: RwLock<Option<File>>,
     },
     Parts {
-        segments: Arc<Vec<SegSpec>>,
+        len: u64,
+        segments: Arc<[SegSpec]>,
     },
     Padding,
+}
+
+enum SeedMount {
+    Ordinary,
+    // None 表示只允许沿用已打开的句柄，不能退回普通续种重新按路径打开。
+    Local(Option<crate::bt_local_seed::MountProof>),
 }
 
 /// 做种专用 storage：选中文件按边车映射的最终路径打开（绝不创建），
 /// 未选文件路由到边车 blob，padding 恒零。
 pub struct PartsSeedStorage {
     slots: Vec<Slot>,
-    blob_path: PathBuf,
+    mount: SeedMount,
     blob: RwLock<Option<File>>,
     warned_uncovered: AtomicBool,
 }
@@ -682,7 +842,9 @@ fn read_parts_ranges(
     offset: u64,
     buf: &mut [u8],
 ) -> anyhow::Result<bool> {
-    let end = offset + buf.len() as u64;
+    let end = offset
+        .checked_add(buf.len() as u64)
+        .ok_or_else(|| anyhow::anyhow!("parts request range overflow"))?;
     let mut cur = offset;
     let mut had_gap = false;
     for seg in segments {
@@ -727,41 +889,58 @@ fn read_parts_ranges(
     Ok(had_gap)
 }
 
-#[cfg(unix)]
-fn write_parts_ranges(
-    blob: &File,
-    segments: &[SegSpec],
-    offset: u64,
-    buf: &[u8],
-) -> anyhow::Result<bool> {
-    let end = offset + buf.len() as u64;
-    let mut covered: u64 = 0;
-    for seg in segments {
-        let seg_end = seg.offset + seg.len;
-        let start = seg.offset.max(offset);
-        let stop = seg_end.min(end);
-        if start >= stop {
-            continue;
-        }
-        let (a, b) = (
-            usize::try_from(start - offset)?,
-            usize::try_from(stop - offset)?,
-        );
-        blob.write_all_at(&buf[a..b], seg.blob_pos + (start - seg.offset))?;
-        covered += stop - start;
-    }
-    Ok(covered < buf.len() as u64)
-}
-
 impl PartsSeedStorage {
-    #[cfg(windows)]
+    fn new(slots: Vec<Slot>, blob: Option<File>) -> Self {
+        Self {
+            slots,
+            mount: SeedMount::Ordinary,
+            blob: RwLock::new(blob),
+            warned_uncovered: AtomicBool::new(false),
+        }
+    }
+
+    fn original_slot(
+        id: usize,
+        selected: Option<&HashSet<usize>>,
+        len: u64,
+        path: PathBuf,
+    ) -> Slot {
+        // 文件存在不能证明归属；未选成员绝不打开、上传或删除同名邻居。
+        if selected.is_some_and(|ids| !ids.contains(&id)) {
+            Slot::Parts {
+                len,
+                segments: Arc::default(),
+            }
+        } else {
+            Slot::Selected {
+                path,
+                file: RwLock::new(None),
+            }
+        }
+    }
+
     pub(crate) fn from_paths(
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
         selected: Option<&[usize]>,
     ) -> anyhow::Result<Self> {
         let folder = shared.output_folder();
-        let selected = selected.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+        let selected = selected
+            .map(|ids| {
+                let mut members = HashSet::with_capacity(ids.len());
+                for &id in ids {
+                    anyhow::ensure!(
+                        metadata
+                            .file_infos
+                            .get(id)
+                            .is_some_and(|fi| !fi.attrs.padding)
+                            && members.insert(id),
+                        "invalid or duplicate selected file_id {id}"
+                    );
+                }
+                Ok::<_, anyhow::Error>(members)
+            })
+            .transpose()?;
         let mut slots = Vec::with_capacity(metadata.file_infos.len());
         for (id, info) in metadata.file_infos.iter().enumerate() {
             if info.attrs.padding {
@@ -776,24 +955,14 @@ impl PartsSeedStorage {
                 "unsafe torrent path: {}",
                 rel.display()
             );
-            let path = folder.join(rel);
-            if selected.as_ref().is_some_and(|ids| !ids.contains(&id)) && !path.try_exists()? {
-                slots.push(Slot::Parts {
-                    segments: Arc::new(Vec::new()),
-                });
-            } else {
-                slots.push(Slot::Selected {
-                    path,
-                    file: RwLock::new(None),
-                });
-            }
+            slots.push(Self::original_slot(
+                id,
+                selected.as_ref(),
+                info.len,
+                folder.join(rel),
+            ));
         }
-        Ok(Self {
-            slots,
-            blob_path: PathBuf::new(),
-            blob: RwLock::new(None),
-            warned_uncovered: AtomicBool::new(false),
-        })
+        Ok(Self::new(slots, None))
     }
 
     fn warn_uncovered_once(&self, file_id: usize, offset: u64, len: usize, op: &str) {
@@ -811,6 +980,44 @@ impl PartsSeedStorage {
             .ok_or_else(|| anyhow::anyhow!("parts blob not opened (storage taken?)"))?;
         f(file)
     }
+
+    fn init_selected(&mut self) -> anyhow::Result<()> {
+        let SeedMount::Local(proof) = &mut self.mount else {
+            return Self::open_selected(&self.slots, None);
+        };
+        let proof = proof
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("local seed storage cannot be reopened"))?;
+        // 失败时丢弃整组句柄；不能读取部分通过的成员，也不能再次领取证明。
+        let slots = std::mem::take(&mut self.slots);
+        Self::open_selected(&slots, Some(proof))?;
+        self.slots = slots;
+        Ok(())
+    }
+
+    fn open_selected(
+        slots: &[Slot],
+        proof: Option<crate::bt_local_seed::MountProof>,
+    ) -> anyhow::Result<()> {
+        let mut claimed = proof.map(|proof| proof.claim()).transpose()?;
+        // 选中文件：只打开、绝不创建。缺失/被移动 → 直接失败，续种走
+        // 「本地数据不完整」的既有失败路径，不落任何新文件。
+        for slot in slots {
+            if let Slot::Selected { path, file } = slot {
+                let f = fluxdown_storage_guard::open_regular(path)
+                    .map_err(|e| anyhow::anyhow!("open final file '{}': {e}", path.display()))?;
+                fluxdown_storage_guard::single_identity(&f)?;
+                if let Some(claimed) = &mut claimed {
+                    claimed.verify_opened(path, &f)?;
+                }
+                *file.write().map_err(|_| poisoned())? = Some(f);
+            }
+        }
+        if let Some(claimed) = claimed {
+            claimed.finish()?;
+        }
+        Ok(())
+    }
 }
 
 impl TorrentStorage for PartsSeedStorage {
@@ -819,33 +1026,7 @@ impl TorrentStorage for PartsSeedStorage {
         _shared: &ManagedTorrentShared,
         _metadata: &TorrentMetadata,
     ) -> anyhow::Result<()> {
-        // 选中文件：只打开、绝不创建。缺失/被移动 → 直接失败，续种走
-        // 「本地数据不完整」的既有失败路径，不落任何新文件。
-        for slot in &self.slots {
-            if let Slot::Selected { path, file } = slot {
-                let f = File::options()
-                    .read(true)
-                    .write(cfg!(not(windows)))
-                    .open(path)
-                    .map_err(|e| anyhow::anyhow!("open final file '{}': {e}", path.display()))?;
-                *file.write().map_err(|_| poisoned())? = Some(f);
-            }
-        }
-        let needs_blob = self
-            .slots
-            .iter()
-            .any(|s| matches!(s, Slot::Parts { segments } if !segments.is_empty()));
-        if needs_blob {
-            let f = File::options()
-                .read(true)
-                .write(cfg!(not(windows)))
-                .open(&self.blob_path)
-                .map_err(|e| {
-                    anyhow::anyhow!("open parts sidecar '{}': {e}", self.blob_path.display())
-                })?;
-            *self.blob.write().map_err(|_| poisoned())? = Some(f);
-        }
-        Ok(())
+        self.init_selected()
     }
 
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
@@ -857,7 +1038,15 @@ impl TorrentStorage for PartsSeedStorage {
                     .ok_or_else(|| anyhow::anyhow!("file '{}' not opened", path.display()))?;
                 pread_file(f, offset, buf)
             }
-            Some(Slot::Parts { segments }) => {
+            Some(Slot::Parts { len, segments }) => {
+                anyhow::ensure!(
+                    offset <= *len && buf.len() as u64 <= *len - offset,
+                    "boundary read exceeds file {file_id}"
+                );
+                if segments.is_empty() {
+                    buf.fill(0);
+                    return Ok(());
+                }
                 let had_gap =
                     self.blob_read(|blob| read_parts_ranges(blob, segments, offset, buf))?;
                 if had_gap {
@@ -873,45 +1062,17 @@ impl TorrentStorage for PartsSeedStorage {
         }
     }
 
-    #[cfg(unix)]
-    fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
-        match self.slots.get(file_id) {
-            Some(Slot::Selected { file, path }) => {
-                let guard = file.read().map_err(|_| poisoned())?;
-                let f = guard
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("file '{}' not opened", path.display()))?;
-                f.write_all_at(buf, offset)?;
-                Ok(())
-            }
-            Some(Slot::Parts { segments }) => {
-                let dropped =
-                    self.blob_read(|blob| write_parts_ranges(blob, segments, offset, buf))?;
-                if dropped {
-                    self.warn_uncovered_once(file_id, offset, buf.len(), "write");
-                }
-                Ok(())
-            }
-            Some(Slot::Padding) => Ok(()),
-            None => anyhow::bail!("no such file_id {file_id}"),
-        }
-    }
-
-    #[cfg(not(unix))]
     fn pwrite_all(&self, _file_id: usize, _offset: u64, _buf: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("completed torrent storage is read-only")
     }
 
     fn remove_file(&self, file_id: usize, _filename: &Path) -> anyhow::Result<()> {
-        // 删除任务（含文件）时按映射删真实产物；未选文件本就不存在。
-        match self.slots.get(file_id) {
-            Some(Slot::Selected { path, .. }) => match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(anyhow::anyhow!("remove '{}': {e}", path.display())),
-            },
-            _ => Ok(()),
-        }
+        // Only the manager's retirement permit can authorize removal.
+        anyhow::ensure!(
+            !matches!(self.slots.get(file_id), Some(Slot::Selected { .. })),
+            "completed torrent storage is read-only"
+        );
+        Ok(())
     }
 
     fn remove_directory_if_empty(&self, _path: &Path) -> anyhow::Result<()> {
@@ -945,6 +1106,11 @@ impl TorrentStorage for PartsSeedStorage {
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        let mount = match &self.mount {
+            SeedMount::Ordinary => SeedMount::Ordinary,
+            SeedMount::Local(None) => SeedMount::Local(None),
+            SeedMount::Local(Some(_)) => anyhow::bail!("local seed storage not initialized"),
+        };
         let slots = self
             .slots
             .iter()
@@ -954,7 +1120,8 @@ impl TorrentStorage for PartsSeedStorage {
                         path: path.clone(),
                         file: RwLock::new(file.write().map_err(|_| poisoned())?.take()),
                     },
-                    Slot::Parts { segments } => Slot::Parts {
+                    Slot::Parts { len, segments } => Slot::Parts {
+                        len: *len,
                         segments: Arc::clone(segments),
                     },
                     Slot::Padding => Slot::Padding,
@@ -963,7 +1130,7 @@ impl TorrentStorage for PartsSeedStorage {
             .collect::<anyhow::Result<Vec<Slot>>>()?;
         Ok(Box::new(Self {
             slots,
-            blob_path: self.blob_path.clone(),
+            mount,
             blob: RwLock::new(self.blob.write().map_err(|_| poisoned())?.take()),
             warned_uncovered: AtomicBool::new(self.warned_uncovered.load(Ordering::Relaxed)),
         }))
@@ -974,9 +1141,11 @@ impl TorrentStorage for PartsSeedStorage {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{
-        PartsFileMeta, SegSpec, SidecarWriteRequest, boundary_segments, load_seed_factory,
-        read_parts_ranges, resolve_rel_path, sidecar_path, write_sidecar,
+        PARTS_MAGIC, PARTS_VERSION, PartsFileMeta, PartsHeader, PartsSeedStorage, SegSpec,
+        SegmentEntry, SelectedEntry, SidecarWriteRequest, boundary_segments, load_seed_factory,
+        load_sidecar_layout, read_parts_ranges, resolve_rel_path, sidecar_path, write_sidecar,
     };
+    use librqbit::storage::TorrentStorage;
     use std::collections::HashSet;
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
@@ -1029,7 +1198,7 @@ mod tests {
         // C 从 piece 4 开始不与 B 共享 → 只提取 A 的 2 字节。
         let files = abc_files();
         let selected: HashSet<usize> = [1].into_iter().collect();
-        let segs = boundary_segments(&files, &selected, 4, 24);
+        let segs = boundary_segments(&files, &selected, 4, 24).unwrap();
         assert_eq!(segs, vec![(0usize, 8u64, 2u64)]);
     }
 
@@ -1060,7 +1229,7 @@ mod tests {
             },
         ];
         let selected: HashSet<usize> = [0].into_iter().collect();
-        let segs = boundary_segments(&files, &selected, 16, 13);
+        let segs = boundary_segments(&files, &selected, 16, 13).unwrap();
         assert_eq!(segs, vec![(1, 0, 4), (2, 0, 3)]);
     }
 
@@ -1070,7 +1239,11 @@ mod tests {
         files[0].padding = true;
         let selected: HashSet<usize> = [1].into_iter().collect();
         // A 变 padding → 不提取。
-        assert!(boundary_segments(&files, &selected, 4, 24).is_empty());
+        assert!(
+            boundary_segments(&files, &selected, 4, 24)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1110,7 +1283,10 @@ mod tests {
         assert_eq!(write_sidecar(&req).unwrap(), 1);
 
         let factory = load_seed_factory(&sidecar, &save).unwrap().unwrap();
-        assert_eq!(factory.inner.selected.get(&1), Some(&save.join("B.bin")));
+        assert_eq!(
+            factory.inner.selected.get(&1),
+            Some(&(save.join("B.bin"), 6))
+        );
         let segs = factory.inner.parts.get(&0).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!((segs[0].offset, segs[0].len), (8, 2));
@@ -1128,24 +1304,244 @@ mod tests {
         assert!(had_gap);
         assert_eq!(&buf, &[0, 0, b'8', b'9']);
 
-        #[cfg(unix)]
-        {
-            use super::write_parts_ranges;
-            // 覆盖内写入生效，区间外丢弃。
-            let fw = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&sidecar)
-                .unwrap();
-            let dropped = write_parts_ranges(&fw, segs, 8, b"XY").unwrap();
-            assert!(!dropped);
-            let dropped = write_parts_ranges(&fw, segs, 0, b"zz").unwrap();
-            assert!(dropped);
-            let mut buf = [0u8; 2];
-            read_parts_ranges(&fw, segs, 8, &mut buf).unwrap();
-            assert_eq!(&buf, b"XY");
-        }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sidecar_write_rejects_conflicting_selection_before_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path();
+        let mut req = SidecarWriteRequest {
+            sidecar_path: save.join("task.parts"),
+            info_hash_hex: "aa".repeat(20),
+            piece_length: 4,
+            total_length: 24,
+            files: abc_files(),
+            selected: vec![(2, save.join("C.bin"))],
+            save_dir: save.to_owned(),
+            stage_dir: save.join("stage"),
+        };
+        assert_eq!(write_sidecar(&req).unwrap(), 0);
+        let original = std::fs::read(&req.sidecar_path).unwrap();
+        for selected in [
+            vec![],
+            vec![(2, save.join("C.bin")), (2, save.join("other.bin"))],
+            vec![(0, save.join("C.bin")), (1, save.join("C.bin"))],
+        ] {
+            req.selected = selected;
+            assert!(write_sidecar(&req).is_err());
+        }
+        req.selected = vec![(2, save.join("C.bin"))];
+        req.files[2].padding = true;
+        assert!(write_sidecar(&req).is_err());
+        req.files[2].padding = false;
+        req.files[2].len = u64::MAX;
+        assert!(write_sidecar(&req).is_err());
+        assert_eq!(std::fs::read(&req.sidecar_path).unwrap(), original);
+    }
+
+    fn header_with_boundary() -> PartsHeader {
+        PartsHeader {
+            version: PARTS_VERSION,
+            info_hash: "aa".repeat(20),
+            piece_length: 4,
+            total_length: 24,
+            selected: vec![SelectedEntry {
+                file_id: 1,
+                rel_path: "B.bin".to_string(),
+                len: 6,
+            }],
+            segments: vec![SegmentEntry {
+                file_id: 0,
+                offset: 8,
+                len: 2,
+                blob_offset: 0,
+            }],
+        }
+    }
+
+    fn store_header(path: &Path, header: &PartsHeader, blob: &[u8]) {
+        let json = serde_json::to_vec(header).unwrap();
+        let mut contents = PARTS_MAGIC.to_vec();
+        contents.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
+        contents.extend(json);
+        contents.extend_from_slice(blob);
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn sidecar_rejects_ambiguous_members_and_invalid_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("task.parts");
+        let reject = |header: &PartsHeader, blob: &[u8]| {
+            store_header(&sidecar, header, blob);
+            assert!(
+                load_sidecar_layout(&sidecar, dir.path()).is_err(),
+                "{header:?}"
+            );
+        };
+        let mut header = header_with_boundary();
+        header.selected.push(SelectedEntry {
+            file_id: 2,
+            rel_path: "B.bin".to_string(),
+            len: 8,
+        });
+        reject(&header, b"89");
+        header.selected[1].rel_path = "other/B.bin".to_string();
+        header.selected[1].file_id = 1;
+        reject(&header, b"89");
+        let mut header = header_with_boundary();
+        reject(&header, b"8");
+        reject(&header, b"890");
+        header.segments[0].file_id = 1;
+        reject(&header, b"89");
+        header.segments[0].file_id = 0;
+        header.segments[0].len = 0;
+        reject(&header, b"");
+        header.segments[0].len = 5;
+        reject(&header, b"12345");
+        header.segments[0].len = 2;
+        for offset in [17, u64::MAX] {
+            header.segments[0].offset = offset;
+            reject(&header, b"89");
+        }
+        header.segments[0].offset = 0;
+        header.segments.push(SegmentEntry {
+            file_id: 0,
+            offset: 1,
+            len: 1,
+            blob_offset: 2,
+        });
+        reject(&header, b"890");
+        header.segments[1].offset = 8;
+        header.segments[1].blob_offset = 1;
+        reject(&header, b"89");
+    }
+
+    #[test]
+    fn boundary_reads_stay_on_validated_file_after_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("task.parts");
+        let header = header_with_boundary();
+        store_header(&sidecar, &header, b"89");
+        let layout = load_sidecar_layout(&sidecar, dir.path()).unwrap().unwrap();
+        let factory = load_seed_factory(&sidecar, dir.path()).unwrap().unwrap();
+        std::fs::rename(&sidecar, dir.path().join("old.parts")).unwrap();
+        store_header(&sidecar, &header, b"XY");
+        let reader = layout.into_boundary_reader().unwrap();
+        assert!(reader.covers(0, 8, 2));
+        assert!(reader.covers(0, 9, 1));
+        assert!(!reader.covers(0, 7, 2));
+        assert!(!reader.covers(0, 9, 2));
+        assert!(!reader.covers(2, 8, 2));
+        assert!(!reader.covers(0, 8, u64::MAX));
+        let mut buf = [0; 2];
+        reader.read(0, 8, &mut buf).unwrap();
+        assert_eq!(&buf, b"89");
+        assert!(reader.read(0, u64::MAX, &mut buf).is_err());
+
+        let edges = HashSet::from([2, 3]);
+        let inner = &factory.inner;
+        assert!(inner.slot(1, false, 10, 7, &(2..5), &edges).is_err());
+        assert!(inner.slot(1, true, 10, 6, &(2..4), &edges).is_err());
+        assert!(inner.slot(0, false, 0, 9, &(0..3), &edges).is_err());
+        assert!(inner.slot(0, true, 0, 10, &(0..3), &edges).is_err());
+        let slot = inner.slot(0, false, 0, 10, &(0..3), &edges).unwrap();
+        let storage = inner.storage(vec![slot]).unwrap();
+        let taken = storage.take().unwrap();
+        buf.fill(0);
+        taken.pread_exact(0, 8, &mut buf).unwrap();
+        assert_eq!(&buf, b"89");
+        assert!(taken.pread_exact(0, u64::MAX, &mut buf).is_err());
+        assert!(taken.pread_exact(0, 9, &mut buf).is_err());
+        assert!(taken.pwrite_all(0, 8, b"AB").is_err());
+        reader.read(0, 8, &mut buf).unwrap();
+        assert_eq!(&buf, b"89");
+        assert!(std::fs::read(&sidecar).unwrap().ends_with(b"XY"));
+    }
+
+    #[test]
+    fn boundary_coverage_spans_adjacent_ranges_but_not_internal_holes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.parts");
+        let mut header = header_with_boundary();
+        header.segments[0].offset = 0;
+        header.segments.push(SegmentEntry {
+            file_id: 0,
+            offset: 2,
+            len: 2,
+            blob_offset: 2,
+        });
+        for (offset, covered) in [(2, true), (6, false)] {
+            header.segments[1].offset = offset;
+            store_header(&path, &header, b"abcd");
+            let reader = load_sidecar_layout(&path, dir.path())
+                .unwrap()
+                .unwrap()
+                .into_boundary_reader()
+                .unwrap();
+            assert_eq!(reader.covers(0, 1, offset), covered);
+            assert!(reader.covers(0, offset, 2));
+        }
+    }
+
+    #[test]
+    fn original_paths_do_not_read_or_remove_unselected_neighbor() {
+        let dir = tempfile::tempdir().unwrap();
+        let neighbor = dir.path().join("A.bin");
+        std::fs::write(&neighbor, b"user data").unwrap();
+        let slot =
+            PartsSeedStorage::original_slot(0, Some(&HashSet::from([1])), 9, neighbor.clone());
+        let storage = PartsSeedStorage::new(vec![slot], None);
+        let mut buf = [0xff; 9];
+        storage.pread_exact(0, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0; 9]);
+        assert_eq!(storage.file_length(0).unwrap(), None);
+        storage.remove_file(0, &neighbor).unwrap();
+        let selected = PartsSeedStorage::original_slot(0, None, 9, neighbor.clone());
+        let storage = PartsSeedStorage::new(vec![selected], None);
+        assert!(storage.remove_file(0, &neighbor).is_err());
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"user data");
+    }
+
+    #[test]
+    fn original_paths_transfer_opened_members_without_reading_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.bin");
+        std::fs::write(&path, b"old").unwrap();
+        let selected = HashSet::from([0]);
+        let slots = vec![
+            PartsSeedStorage::original_slot(0, Some(&selected), 3, path.clone()),
+            PartsSeedStorage::original_slot(1, Some(&selected), 3, dir.path().join("missing")),
+            super::Slot::Padding,
+        ];
+        let mut storage = PartsSeedStorage::new(slots, None);
+        storage.init_selected().unwrap();
+        std::fs::rename(&path, dir.path().join("old.bin")).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+
+        let taken = storage.take().unwrap();
+        let mut buf = [0xff; 3];
+        assert!(storage.pread_exact(0, 0, &mut buf).is_err());
+        taken.pread_exact(0, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"old");
+        for id in [1, 2] {
+            buf.fill(0xff);
+            taken.pread_exact(id, 0, &mut buf).unwrap();
+            assert_eq!(buf, [0; 3]);
+        }
+    }
+
+    #[test]
+    fn spent_local_mount_cannot_reopen_selected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.bin");
+        std::fs::write(&path, b"new").unwrap();
+        let slot = PartsSeedStorage::original_slot(0, None, 3, path);
+        let mut storage = PartsSeedStorage::new(vec![slot], None);
+        storage.mount = super::SeedMount::Local(None);
+        assert!(storage.init_selected().is_err());
+        assert!(storage.file_length(0).is_err());
     }
 
     #[test]

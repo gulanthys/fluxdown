@@ -76,9 +76,11 @@ pub(super) async fn detect(
     dest: &Path,
     target_len: u64,
     require_existing: bool,
+    guard: &crate::temp_file_guard::TempFileGuard,
 ) -> Result<FileLayout, DownloadError> {
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || probe_unix(&dest, target_len, require_existing))
+    let guard = guard.clone();
+    tokio::task::spawn_blocking(move || probe_unix(&dest, target_len, require_existing, &guard))
         .await
         .map_err(|e| DownloadError::Other(format!("layout probe task panicked: {e}")))?
         .map_err(DownloadError::Io)
@@ -90,24 +92,27 @@ pub(super) async fn detect(
     _dest: &Path,
     _target_len: u64,
     _require_existing: bool,
+    _guard: &crate::temp_file_guard::TempFileGuard,
 ) -> Result<FileLayout, DownloadError> {
     Ok(FileLayout::Preallocated)
 }
 
 #[cfg(unix)]
-fn probe_unix(dest: &Path, target_len: u64, require_existing: bool) -> std::io::Result<FileLayout> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+fn probe_unix(
+    dest: &Path,
+    target_len: u64,
+    require_existing: bool,
+    guard: &crate::temp_file_guard::TempFileGuard,
+) -> std::io::Result<FileLayout> {
+    use crate::temp_file_guard::WriteMode;
+    use std::os::unix::fs::MetadataExt;
 
-    let file = std::fs::OpenOptions::new()
-        .create(!require_existing)
-        .write(true)
-        .truncate(false)
-        .custom_flags(if require_existing {
-            libc::O_NOFOLLOW
-        } else {
-            0
-        })
-        .open(dest)?;
+    let mode = if require_existing {
+        WriteMode::Existing
+    } else {
+        WriteMode::Prepare
+    };
+    let file = guard.open_blocking(dest, mode, false)?;
     let before = file.metadata()?;
     if before.len() >= target_len {
         return Ok(FileLayout::Preallocated);
@@ -145,7 +150,12 @@ mod tests {
         let path = dir.join("payload.bin");
         std::fs::write(&path, b"partial-data").unwrap();
 
-        let layout = detect(&path, 64 * 1024 * 1024, false).await.unwrap();
+        let guard = crate::temp_file_guard::TempFileGuard::acquire(&path, "layout")
+            .await
+            .unwrap();
+        let layout = detect(&path, 64 * 1024 * 1024, false, &guard)
+            .await
+            .unwrap();
 
         assert_eq!(layout, FileLayout::Preallocated);
         assert_eq!(std::fs::read(&path).unwrap(), b"partial-data");

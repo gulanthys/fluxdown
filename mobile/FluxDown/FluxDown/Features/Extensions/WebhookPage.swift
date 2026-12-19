@@ -174,12 +174,6 @@ private struct WebhookContent: View {
                 }
             }
             .disabled(readOnly || model.simulating)
-            Button(role: .destructive) {
-                Task { await model.clearDeliveries() }
-            } label: {
-                Label(L("webhookLogClear"), systemImage: FluxSymbol.delete)
-            }
-            .disabled(readOnly || log.isEmpty || model.clearing)
         } header: {
             HStack {
                 Text(L("webhookDeliveryLog"))

@@ -376,10 +376,12 @@ jobs:
       - name: Local agent and daemon end-to-end tests
         if: matrix.name == 'agent'
         run: |
-          cargo build --locked -p fluxdown_daemon --bin fluxdownd
-          FLUXDOWN_TEST_DAEMON_BIN="$PWD/target/debug/fluxdownd" \
+          harness=$(cargo test --locked -p fluxdown_daemon --test daemon --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "daemon" and .profile.test) | .executable')
+          test -x "$harness"
+          FLUXDOWN_TEST_DAEMON_HARNESS="$harness" \
             cargo nextest run --locked -p fluxdown_agent --test local_stack_recovery --run-ignored=only \
-            -E 'test(=scheduled_quit_stops_daemon_then_agent_and_tells_clients_not_to_reconnect) | test(=rss_image_proxy_denial_survives_daemon_and_agent_transports)'
+            -E 'not test(=provisioned_agent)'
 
   web:
     name: Web SPA (lint + test + build)

@@ -14,14 +14,47 @@ use crate::downloader::{
     RequestSpec, TEMP_EXT,
 };
 use crate::events::EventSink;
-use crate::hls_downloader::{SEGMENT_HEADER_TIMEOUT, SEGMENT_IDLE_TIMEOUT, SMALL_REQUEST_TIMEOUT};
+use crate::file_hash::PersistentFileVersion;
 use crate::http_request::RequestTrace;
 use crate::logger::log_info;
+use crate::media::{
+    SEGMENT_HEADER_TIMEOUT, SEGMENT_IDLE_TIMEOUT, SMALL_REQUEST_TIMEOUT, build_audio_path,
+    effective_ffmpeg, ffmpeg_usable, record_audio_output,
+};
 use crate::model::HlsQualityOption;
 use crate::naming::{extract_from_url, sanitize_filename};
 use crate::output;
 use crate::selection::SelectionOutcome;
+use crate::temp_file_guard::TempFileGuard;
+use crate::temp_file_guard::media::{MediaFile, MediaWriter};
 use crate::transfer_activity::{TaskRuntime, TaskSegment, TransferTracker};
+
+fn dash_sample(db: &crate::db::Db) -> ProgressUpdate {
+    let meter = db.received_meter();
+    ProgressUpdate {
+        transfer_bytes: meter.map(|input| input.total()),
+        receipt: meter.map(|input| input.sample()),
+        ..Default::default()
+    }
+}
+
+// 轨道校验、直链和 MPD 分片共用原始正文边界。仅旧消费者单独计量校验流量。
+fn dash_body<'a>(
+    response: reqwest::Response,
+    db: &'a crate::db::Db,
+    legacy_verification: Option<&'a AtomicI64>,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin + Send + 'a {
+    let meter = db.received_meter();
+    crate::downloader::response_stream(response).inspect(move |result| {
+        if let Ok(chunk) = result {
+            if let Some(input) = meter {
+                input.record(chunk.len());
+            } else if let Some(received) = legacy_verification {
+                received.fetch_add(chunk.len() as i64, Ordering::Relaxed);
+            }
+        }
+    })
+}
 
 fn dash_runtime(task_id: &str, state: &ProgressState) -> TaskRuntime {
     TaskRuntime {
@@ -56,13 +89,6 @@ const MAX_SEGMENTS: usize = 100_000;
 /// 走 segment_coordinator 多段并发下载；否则保持单流。与 advisor 的
 /// SINGLE_SEGMENT_THRESHOLD 对齐（2MB 以下拆分无收益）。
 const MULTI_SEGMENT_TRACK_THRESHOLD: i64 = 2 * 1024 * 1024;
-
-pub fn is_dash_url(url: &str) -> bool {
-    let path = url.split('?').next().unwrap_or(url);
-    let path = path.split('#').next().unwrap_or(path);
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".mpd")
-}
 
 #[derive(Clone)]
 struct DashSegment {
@@ -162,16 +188,9 @@ impl SegmentDownloadContext<'_> {
         range: Option<&str>,
         trace: &mut RequestTrace,
     ) -> Result<reqwest::Response, SendFailure> {
-        // 刷新改写了任务 URL 时，发往起跑 URL 的请求改走新地址。
-        let routed = self.spec.route_url(url);
-        let req = dash_get(
-            self.client,
-            used,
-            self.reference_url,
-            routed.as_deref().unwrap_or(url),
-            range,
-        );
+        let req = dash_get(self.client, used, self.reference_url, url, range);
         tokio::select! {
+            biased;
             _ = self.cancel_token.cancelled() => Err(SendFailure::Abort(DownloadError::Cancelled)),
             sent = tokio::time::timeout(header_timeout, req.send_tracked(trace)) => match sent {
                 Ok(Ok(resp)) => Ok(resp),
@@ -183,61 +202,98 @@ impl SegmentDownloadContext<'_> {
         }
     }
 
+    async fn report_progress(&self, state: &mut ProgressState) -> Result<(), DownloadError> {
+        if state.last_report.elapsed().as_millis() < 200 {
+            return Ok(());
+        }
+        // Local backpressure must not extend a cancelled transfer or run a remote idle clock.
+        let permit = tokio::select! {
+            biased;
+            _ = self.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
+            result = self.progress_tx.reserve() => result.map_err(|_| {
+                tracing::debug!("download progress receiver closed");
+                DownloadError::Cancelled
+            })?,
+        };
+        permit.send(ProgressUpdate {
+            task_id: self.task_id.to_owned(),
+            downloaded_bytes: state.downloaded_bytes,
+            total_bytes: state.total_bytes,
+            status: 1,
+            segment_details: (!state.geometry.is_empty()).then(|| state.geometry.clone()),
+            runtime: Some(dash_runtime(self.task_id, state)),
+            ..dash_sample(self.db)
+        });
+        state.last_report = std::time::Instant::now();
+        Ok(())
+    }
+
     /// 发请求并返回响应（不判定状态码）。中性 UA 脱困与插件凭据刷新各至多重发一次。
     async fn send(
         &self,
         kind: DashRequest,
         url: &str,
         range: Option<&str>,
-    ) -> Result<reqwest::Response, SendFailure> {
+    ) -> Result<(reqwest::Response, Arc<RequestSpec>), SendFailure> {
         let (what, header_timeout) = match kind {
             DashRequest::Manifest => ("DASH manifest", SMALL_REQUEST_TIMEOUT),
             DashRequest::TrackProbe => ("DASH probe", SMALL_REQUEST_TIMEOUT),
             DashRequest::Segment => ("DASH segment", SEGMENT_HEADER_TIMEOUT),
         };
-        let mut used = self.spec.current();
         let mut retried_ua = false;
         let mut refreshed = false;
         loop {
+            let (used, routed, _) = self.spec.snapshot(url);
             let mut trace = RequestTrace::default();
             let resp = self
-                .send_once(&used, what, header_timeout, url, range, &mut trace)
+                .send_once(
+                    &used,
+                    what,
+                    header_timeout,
+                    routed.as_deref().unwrap_or(url),
+                    range,
+                    &mut trace,
+                )
                 .await?;
             if resp.status().is_success() {
-                match kind {
-                    DashRequest::Segment => self.spec.confirm(&used),
-                    // 证明当前凭据有效，但首个数据请求仍可在普通 403 时切换 UA。
-                    DashRequest::Manifest | DashRequest::TrackProbe => {
-                        self.spec.confirm_metadata(&used);
-                    }
-                }
-                self.spec
-                    .persist_confirmed_ua(&used, self.db, self.task_id)
-                    .await;
-                return Ok(resp);
+                return Ok((resp, used));
             }
             if !retried_ua
-                && let Some(neutral) = self
+                && self
                     .spec
                     .escape_bot_challenge(&used, &resp, &trace, self.db, self.task_id)
                     .await
+                    .is_some()
             {
                 retried_ua = true;
-                used = neutral;
-            } else if !refreshed
-                && let Some(fresh) = self
-                    .spec
-                    .refresh_after_rejection(&used, resp.status())
-                    .await
-                    .map_err(SendFailure::Abort)?
-            {
-                refreshed = true;
-                used = fresh;
+            } else if refreshed {
+                return Ok((resp, used));
             } else {
-                return Ok(resp);
+                match self.spec.retry_rejected(&used, resp).await {
+                    Ok(Some(response)) => return Ok((response, used)),
+                    Ok(None) => refreshed = true,
+                    Err(DownloadError::Request(error)) if error.is_status() => {
+                        if self.offline_pair && matches!(kind, DashRequest::Segment) {
+                            return Err(SendFailure::Abort(error.into()));
+                        }
+                        return Err(SendFailure::Transient(error.into()));
+                    }
+                    Err(error) => return Err(SendFailure::Abort(error)),
+                }
             }
         }
     }
+}
+
+fn audio_identity(p: &DownloadParams, base: &RequestSpec) -> Arc<DownloadSpec> {
+    Arc::new(
+        DownloadSpec::new(base.clone())
+            .with_connection_cap(p.connection_cap)
+            .with_refresher(crate::intercept::Refresher::for_params(
+                p,
+                crate::intercept::ProtocolKind::Dash,
+            )),
+    )
 }
 
 fn request_ctx<'a>(
@@ -283,9 +339,8 @@ pub(crate) async fn run_dash_download_with_identity(
                     let total = replaced.map_or(total, |(_, size)| size);
                     params
                         .db
-                        .update_task_status(&params.task_id, 3, "")
+                        .complete_transfer(&params.task_id, total)
                         .await
-                        .map(|()| total)
                         .map_err(DownloadError::Db)
                 }
                 Err(error) => Err(error),
@@ -376,29 +431,43 @@ pub(crate) async fn run_dash_download_with_identity(
     }
 }
 
-/// mux 使用的 ffmpeg 路径：manager 解析注入的组件路径，缺省回退 PATH 名。
-pub(crate) fn effective_ffmpeg(p: &DownloadParams) -> &Path {
-    p.ffmpeg_path.as_deref().unwrap_or(Path::new("ffmpeg"))
+#[derive(Debug)]
+enum TrackOutput {
+    Video(Arc<Path>),
+    Audio(output::AudioTrack),
 }
 
-/// `ffmpeg -version` 能在 5 秒内正常退出即视为可用。
-///
-/// 用于在下载开始前决定是否值得下载独立音轨 / 走 ffmpeg 流复制——可用性在
-/// 收尾阶段才暴露会白白浪费整条音轨的流量。
-pub(crate) async fn ffmpeg_usable(ffmpeg: &Path) -> bool {
-    let mut cmd = tokio::process::Command::new(ffmpeg);
-    crate::proc::no_console_window(&mut cmd);
-    let run = cmd
-        .arg("-version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .status();
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), run).await,
-        Ok(Ok(status)) if status.success()
-    )
+impl TrackOutput {
+    fn into_video(self) -> Result<Arc<Path>, DownloadError> {
+        match self {
+            Self::Video(path) => Ok(path),
+            Self::Audio(_) => Err(DownloadError::Other("expected a DASH video track".into())),
+        }
+    }
+
+    fn into_audio(self) -> Result<output::AudioTrack, DownloadError> {
+        match self {
+            Self::Audio(track) => Ok(track),
+            Self::Video(_) => Err(DownloadError::Other("expected a DASH audio track".into())),
+        }
+    }
+}
+
+async fn finish_audio(
+    p: &DownloadParams,
+    audio: output::AudioTrack,
+    mux_succeeded: bool,
+) -> Result<(), DownloadError> {
+    if mux_succeeded {
+        if let Err(error) = audio.retire(&p.db, &p.task_id, None).await {
+            crate::logger::report_warning("dash-download", "retire_audio", &error);
+        }
+    } else {
+        audio.verify().await?;
+        tracing::warn!(task_id = %p.task_id, "DASH mux failed; keeping separate audio and video");
+        record_audio_output(&p.db, &p.task_id, audio.path()).await?;
+    }
+    Ok(())
 }
 
 /// 两轨（或唯一视频轨）落盘后的收尾：插件 `remux` 阶段 → 按输出方案合并 / 转封装 →
@@ -408,16 +477,13 @@ pub(crate) async fn ffmpeg_usable(ffmpeg: &Path) -> bool {
 async fn finish_output(
     p: &DownloadParams,
     raw_video: Arc<Path>,
-    audio: Option<&Path>,
+    audio_track: Option<&output::AudioTrack>,
     total_bytes: i64,
 ) -> Result<(Arc<Path>, bool), DownloadError> {
-    use crate::media_output::{
-        MuxInputs, OutputPlan, Produced, SourceFormat, StageInput, StageOutcome,
-    };
+    use crate::media_output::{MuxInputs, OutputPlan, SourceFormat, StageInput, StageOutcome};
 
     let dest = raw_video.as_ref();
-    let checkpoint = dash_resume_key(&p.task_id);
-
+    let audio = audio_track.map(output::AudioTrack::path);
     let save_dir = dest
         .parent()
         .ok_or_else(|| DownloadError::Other(format!("invalid output path: {}", dest.display())))?;
@@ -429,19 +495,22 @@ async fn finish_output(
         .to_string();
     let global = OutputPlan::load(&p.db).await;
     let source = SourceFormat::sniff(dest).await;
-    let avoid = crate::media_output::sibling_avoid(p).await;
+    let avoid = crate::media_output::sibling_avoid(p).await?;
     // ffmpeg 只在需要时探测：无插件参与且方案用不到 ffmpeg 时不起进程。
     let wants_stage = crate::intercept::wants(
         p.interceptor.as_ref(),
         crate::intercept::InterceptStage::Remux,
     );
     let mut ffmpeg: Option<Option<&Path>> = None;
-    let candidate = effective_ffmpeg(p);
+    let candidate = effective_ffmpeg(p.ffmpeg_path.as_deref());
     if wants_stage {
         ffmpeg = Some(ffmpeg_usable(candidate).await.then_some(candidate));
     }
 
-    let (plan, workspace) = match crate::media_output::plugin_stage(
+    if let Some(track) = audio_track {
+        track.verify().await?;
+    }
+    let stage = crate::media_output::plugin_stage(
         p,
         StageInput {
             protocol: crate::intercept::ProtocolKind::Dash,
@@ -456,22 +525,23 @@ async fn finish_output(
         &global,
         &p.cancel_token,
     )
-    .await?
-    {
+    .await?;
+    if let Some(track) = audio_track {
+        track.verify().await?;
+    }
+    let (plan, workspace) = match stage {
         StageOutcome::Plan { plan, workspace } => (plan, workspace),
         StageOutcome::Product(product) => {
-            let (path, _) =
-                crate::media_output::adopt_product(p, save_dir, product, Some(dest), &avoid)
-                    .await?;
-            if path.as_ref() != dest {
-                remove_file_logged(dest).await;
-            }
-            if let Some(audio) = audio
-                && let Err(error) =
-                    output::remove_muxed_audio(&p.db, &p.task_id, audio, false).await
-            {
-                crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-            }
+            let gate = ReusePublication::lock(&p.db).await;
+            let path = output::publication::publish_dash(
+                p,
+                &gate,
+                product.verified_source(&gate).await?,
+                dest,
+                &product.file_name,
+                &avoid,
+            )
+            .await?;
             return Ok((path, true));
         }
     };
@@ -488,13 +558,16 @@ async fn finish_output(
     if ffmpeg.is_none() && needs_ffmpeg {
         steps = crate::media_output::plan_steps(&plan, &global, source, audio.is_some(), false);
     }
+    if let Some(track) = audio_track {
+        track.verify().await?;
+    }
     let produced = crate::media_output::produce(
         &MuxInputs {
+            db: &p.db,
             task_id: &p.task_id,
             video: dest,
             audio,
             work_dir: save_dir,
-            stem: &stem,
             ffmpeg,
             expected_bytes: u64::try_from(total_bytes).unwrap_or(0),
             cancel: &p.cancel_token,
@@ -511,7 +584,11 @@ async fn finish_output(
             produced
         }
         Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-        Err(error) if audio.is_some() => {
+        Err(error) => {
+            let Some(track) = audio_track else {
+                return Err(error);
+            };
+            track.verify().await?;
             log_info!(
                 "[dash-download] task {} audio+video mux failed: {}",
                 p.task_id,
@@ -519,84 +596,20 @@ async fn finish_output(
             );
             return Ok((raw_video, false));
         }
-        Err(error) => return Err(error),
     };
+    if let Some(track) = audio_track {
+        track.verify().await?;
+    }
     let current_ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let (src, ext) = match produced {
-        Produced::Keep { ext: Some(ext) } if !ext.eq_ignore_ascii_case(current_ext) => {
-            (dest.to_path_buf(), ext.to_string())
-        }
-        Produced::Keep { .. } => return Ok((raw_video, true)),
-        Produced::File { path, ext } => (path, ext),
+    let Some(ext) = produced.conversion_ext(current_ext) else {
+        return Ok((raw_video, true));
     };
     let desired = format!("{stem}.{ext}");
     let publication = ReusePublication::lock(&p.db).await;
     publication.ensure_not_moving(dest).await?;
-    let final_path = if desired == file_name {
-        publication.ensure_not_moving(&src).await?;
-        crate::media_output::replace_dash_raw_track(&p.db, &checkpoint, &src, dest).await?;
-        raw_video
-    } else {
-        let chosen = match crate::downloader::claim_output_name_locked(
-            &publication,
-            &src,
-            save_dir,
-            &desired,
-            &p.overwrite,
-            &avoid,
-            false,
-        )
-        .await
-        {
-            Ok(chosen) => chosen,
-            Err(error) => {
-                // 产物占名失败：清理临时产物，视频轨原样保留。
-                if src != dest {
-                    remove_file_logged(&src).await;
-                }
-                return Err(error);
-            }
-        };
-        let path = save_dir.join(&chosen);
-        let size = tokio::fs::metadata(&path)
-            .await
-            .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
-            .unwrap_or(total_bytes);
-        // The final filename and its finalized checkpoint must change together.
-        if let Err(error) =
-            p.db.record_dash_final_output(&p.task_id, &chosen, size, &checkpoint)
-                .await
-        {
-            // 任务记录仍指向原名：撤回改名（原样定稿）或移除产物，避免留下孤儿文件。
-            if src == dest {
-                if let Err(rename_error) = crate::downloader::claim_rename(&path, dest).await {
-                    crate::logger::report_warning(
-                        "dash-download",
-                        "restore_output_name",
-                        &rename_error,
-                    );
-                }
-            } else {
-                remove_file_logged(&path).await;
-            }
-            return Err(error.into());
-        }
-        if src != dest {
-            remove_file_logged(dest).await;
-        }
-        log_info!(
-            "[dash-download] task {} output finalized as '{}'",
-            p.task_id,
-            chosen
-        );
-        publication.protect_intermediate(path)
-    };
-    drop(publication);
-    if let Some(audio) = audio
-        && let Err(error) = output::remove_muxed_audio(&p.db, &p.task_id, audio, false).await
-    {
-        crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-    }
+    let src = produced.verified_source(dest).await?;
+    let final_path =
+        output::publication::publish_dash(p, &publication, src, dest, &desired, &avoid).await?;
     Ok((final_path, true))
 }
 
@@ -625,7 +638,7 @@ async fn run_dash_download_inner(
             error_message: String::new(),
             file_name: p.file_name.clone(),
             segment_details: None,
-            ..Default::default()
+            ..dash_sample(&p.db)
         })
         .await
         .is_err()
@@ -674,7 +687,7 @@ async fn run_dash_download_inner(
     if mpd
         .mpdtype
         .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("dynamic"))
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("dynamic"))
     {
         return Err(DownloadError::Other(
             "暂不支持直播（type=dynamic）的 DASH 清单".to_string(),
@@ -812,7 +825,7 @@ async fn run_dash_download_inner(
             error_message: String::new(),
             file_name: actual_name.clone(),
             segment_details: None,
-            ..Default::default()
+            ..dash_sample(&p.db)
         })
         .await
         .is_err()
@@ -831,6 +844,9 @@ async fn run_dash_download_inner(
         geometry: Vec::new(),
     };
 
+    // Both tracks inherit the accepted manifest identity. Video responses cannot
+    // close the audio track's first-data window or confirm its credentials.
+    let manifest_identity = spec.current();
     let (video_bytes, dest_path) = download_track(
         p,
         &spec,
@@ -844,6 +860,7 @@ async fn run_dash_download_inner(
         "",
     )
     .await?;
+    let dest_path = dest_path.into_video()?;
 
     if video_bytes > 0 {
         progress_state.geometry = vec![crate::downloader::SegmentProgressInfo {
@@ -883,11 +900,12 @@ async fn run_dash_download_inner(
                 None
             } else {
                 let audio_path = build_audio_path(&dest_path);
+                let audio_spec = audio_identity(p, &manifest_identity);
                 // Keep the audio checkpoint and partial if this transfer fails.
                 Some(
                     download_track(
                         p,
-                        &spec,
+                        &audio_spec,
                         &p.url,
                         &audio_init,
                         &audio_segments,
@@ -897,7 +915,8 @@ async fn run_dash_download_inner(
                         DashTrack::Audio,
                         "",
                     )
-                    .await?,
+                    .await
+                    .inspect_err(|_| *failed_audio = true)?,
                 )
             }
         }
@@ -909,10 +928,10 @@ async fn run_dash_download_inner(
     // --- 输出：插件 remux 阶段 → 音视频合并 / 转封装（按输出容器设置）---
     // ffmpeg 缺失或全部封装失败时保留双文件（用户可手动合并）。
     let audio_bytes = audio_track.as_ref().map_or(0, |(bytes, _)| *bytes);
-    let audio_path = audio_track
-        .as_ref()
+    let audio = audio_track
         .filter(|(bytes, _)| *bytes > 0)
-        .map(|(_, path)| path.as_ref());
+        .map(|(_, track)| track.into_audio())
+        .transpose()?;
     if audio_bytes > 0 {
         let total_downloaded = video_bytes + audio_bytes;
         if let Err(e) = p.db.update_task_status(&p.task_id, 5, "").await {
@@ -927,7 +946,7 @@ async fn run_dash_download_inner(
                 error_message: String::new(),
                 file_name: String::new(),
                 segment_details: None,
-                ..Default::default()
+                ..dash_sample(&p.db)
             })
             .await
             .is_err()
@@ -935,11 +954,20 @@ async fn run_dash_download_inner(
             tracing::debug!("download progress receiver closed");
         }
     }
+    // The published video can change while audio downloads or credentials refresh.
+    let checkpoint = load_dash_checkpoint(p).await?;
+    let version = checkpoint.version(DashTrack::Video)?;
+    verify_done_track(&dest_path, version).await?;
+    if let Some(track) = &audio {
+        if &track.version()? != checkpoint.version(DashTrack::Audio)? {
+            return Err(invalid_dash_checkpoint());
+        }
+        track.verify().await?;
+    }
     let (dest_path, mux_succeeded) =
-        finish_output(p, dest_path, audio_path, video_bytes + audio_bytes).await?;
-    if !mux_succeeded && let Some(audio_path) = audio_path {
-        tracing::warn!(task_id = %p.task_id, "DASH mux failed; keeping separate audio and video");
-        record_audio_output(p, audio_path).await?;
+        finish_output(p, dest_path, audio.as_ref(), video_bytes + audio_bytes).await?;
+    if let Some(audio) = audio {
+        finish_audio(p, audio, mux_succeeded).await?;
     }
 
     // 上报大小（BUG-DASH-MUX-SIZE-MISMATCH）：
@@ -1012,8 +1040,13 @@ async fn probe_track(
     // 轨自身即同源基准：探测按该轨的请求身份发出，不做跨源凭据过滤。
     let ctx = request_ctx(p, spec, url);
     match ctx.send(DashRequest::TrackProbe, url, Some("0-0")).await {
-        Ok(resp) if resp.status().is_success() => {
-            let mut probe = track_probe_from_headers(resp.status(), resp.headers());
+        Ok((resp, used)) if resp.status().is_success() => {
+            let Some(mut probe) = track_probe_from_headers(resp.status(), resp.headers()) else {
+                return Ok(TrackProbe {
+                    transport: Some(DownloadError::Other("invalid DASH probe response".into())),
+                    ..TrackProbe::default()
+                });
+            };
             if resp.status() == reqwest::StatusCode::OK
                 && let Some((path, video)) = saved_video
             {
@@ -1037,12 +1070,22 @@ async fn probe_track(
                     }
                 }
             }
+            if p.cancel_token.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            spec.confirm_metadata(&used);
             Ok(probe)
         }
-        Ok(resp) => Ok(TrackProbe {
+        Ok((resp, _)) => Ok(TrackProbe {
             rejected: Some(resp.status()),
             ..TrackProbe::default()
         }),
+        Err(SendFailure::Transient(DownloadError::Request(error))) if error.is_status() => {
+            Ok(TrackProbe {
+                rejected: error.status(),
+                ..TrackProbe::default()
+            })
+        }
         Err(SendFailure::Transient(error)) => Ok(TrackProbe {
             transport: Some(error),
             ..TrackProbe::default()
@@ -1064,11 +1107,7 @@ async fn full_track_matches(
         return Ok(false);
     }
     let mut file = BufReader::new(File::open(path).await?);
-    let raw = response.bytes_stream().inspect(|result| {
-        if let Ok(chunk) = result {
-            received.fetch_add(chunk.len() as i64, Ordering::Relaxed);
-        }
-    });
+    let raw = dash_body(response, &p.db, Some(received));
     let mut stream = crate::downloader::maybe_decompress_stream(raw, encoding);
     let period = std::time::Duration::from_millis(200);
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -1118,55 +1157,71 @@ async fn report_track_verification(
     received: &AtomicI64,
     active: bool,
 ) {
-    if p.progress_tx
-        .send(ProgressUpdate {
-            task_id: p.task_id.clone(),
-            downloaded_bytes: retained,
-            transfer_bytes: Some(received.load(Ordering::Relaxed)),
-            end_transfer_measurement: !active,
-            status: 1,
-            runtime: Some(TaskRuntime {
-                task_id: p.task_id.clone(),
-                sampled_at_ms: chrono::Utc::now().timestamp_millis(),
-                sample_sequence: crate::transfer_activity::next_sample_sequence(),
-                active_transfers: Some(u32::from(active)),
-                parallelism_limit: Some(1),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await
-        .is_err()
-    {
-        tracing::debug!("download progress receiver closed");
+    // Sampling must not block an in-flight network read. The final cumulative
+    // measurement still goes through the reliable queue after the read ends.
+    let permit = if active {
+        match p.progress_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("download progress receiver closed");
+                return;
+            }
+        }
+    } else {
+        let Ok(permit) = p.progress_tx.reserve().await else {
+            tracing::debug!("download progress receiver closed");
+            return;
+        };
+        permit
+    };
+    let mut sample = dash_sample(&p.db);
+    if sample.receipt.is_none() {
+        sample.transfer_bytes = Some(received.load(Ordering::Relaxed));
+        sample.end_transfer_measurement = !active;
     }
+    permit.send(ProgressUpdate {
+        task_id: p.task_id.clone(),
+        downloaded_bytes: retained,
+        status: 1,
+        runtime: Some(TaskRuntime {
+            task_id: p.task_id.clone(),
+            sampled_at_ms: chrono::Utc::now().timestamp_millis(),
+            sample_sequence: crate::transfer_activity::next_sample_sequence(),
+            active_transfers: Some(u32::from(active)),
+            parallelism_limit: Some(1),
+            ..Default::default()
+        }),
+        ..sample
+    });
 }
 
 fn track_probe_from_headers(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
-) -> TrackProbe {
-    // Only a response to the requested byte proves the representation's length.
-    let len = (status == reqwest::StatusCode::PARTIAL_CONTENT)
-        .then(|| headers.get(reqwest::header::CONTENT_RANGE))
-        .flatten()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once('/'))
-        .filter(|(range, _)| range.eq_ignore_ascii_case("bytes 0-0"))
-        .and_then(|(_, total)| total.parse::<i64>().ok())
-        .filter(|n| *n > 0);
+) -> Option<TrackProbe> {
+    // A malformed partial response proves neither credentials nor a safe resume length.
+    let len = match status {
+        reqwest::StatusCode::PARTIAL_CONTENT => checked_partial(headers, "0-0")?.1,
+        reqwest::StatusCode::OK if valid_full_response(headers) => None,
+        _ => return None,
+    };
     let last_modified = headers
         .get(reqwest::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    TrackProbe {
+    Some(TrackProbe {
         len,
-        verified_full_len: None,
         last_modified,
-        rejected: None,
-        transport: None,
-    }
+        ..TrackProbe::default()
+    })
+}
+
+enum CoordinatedTrack {
+    Done(i64, TrackOutput),
+    // Keep the bound entry reserved until the single-stream writer takes over.
+    RetrySingle(TempFileGuard),
 }
 
 /// 轨对模式的单轨下载调度：优先多段并发，条件不满足或多段被服务器拒绝时
@@ -1190,8 +1245,9 @@ async fn download_track_best_effort(
     progress_base: i64,
     pair_total: i64,
     progress_state: &mut ProgressState,
-) -> Result<(i64, Arc<Path>), DownloadError> {
+) -> Result<(i64, TrackOutput), DownloadError> {
     let track_len = probe.len;
+    let _coordinated_lease;
     if let Some(len) = track_len
         && len > MULTI_SEGMENT_TRACK_THRESHOLD
         && p.spec.is_get_like()
@@ -1208,35 +1264,16 @@ async fn download_track_best_effort(
             pair_total,
             &probe.last_modified,
         )
-        .await
+        .await?
         {
-            Ok(done) => return Ok(done),
-            // 与 HTTP 路径相同的三类"多段不可行"错误 → 清理多段残留（段行 +
-            // 预分配临时文件）后回退单流；其余错误（取消/IO/磁盘满等）原样上抛
-            // ——取消时段行与临时文件由 coordinated 路径【保留】以支持真续传。
-            Err(
-                error @ (DownloadError::RangeNotSupported(_)
-                | DownloadError::VersionChanged(_)
-                | DownloadError::RangeMisaligned(_)),
-            ) => {
-                log_info!(
-                    "[dash-download] task {} track multi-segment aborted ({}) — \
-                     falling back to single-stream",
-                    p.task_id,
-                    error
-                );
+            CoordinatedTrack::Done(bytes, path) => return Ok((bytes, path)),
+            CoordinatedTrack::RetrySingle(lease) => {
+                _coordinated_lease = lease;
                 p.db.delete_segments(&p.task_id).await?;
-                let temp = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
-                match tokio::fs::remove_file(&temp).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(DownloadError::Io(e)),
-                }
             }
-            Err(e) => return Err(e),
         }
     } else {
-        // 暂停不能落进破坏性单流回退（清行 + File::create 截断 temp）。
+        // 暂停不能落进破坏性单流回退（清行 + 截断 temp）。
         if p.cancel_token.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
@@ -1306,15 +1343,15 @@ async fn download_track_coordinated(
     progress_base: i64,
     pair_total: i64,
     last_modified: &str,
-) -> Result<(i64, Arc<Path>), DownloadError> {
-    let temp_path = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
-    let _audio_lease = if role == DashTrack::Audio {
-        let legacy_checkpoint =
-            may_resume_legacy_audio && p.db.has_segment_checkpoint(&p.task_id).await?;
-        Some(output::reserve_audio_partial(&p.db, &p.task_id, &temp_path, legacy_checkpoint).await?)
-    } else {
-        None
-    };
+) -> Result<CoordinatedTrack, DownloadError> {
+    let temp_path = track_stage_path(p, dest_path)?;
+    let legacy_checkpoint = role == DashTrack::Audio
+        && may_resume_legacy_audio
+        && p.db.has_segment_checkpoint(&p.task_id).await?;
+    let lease = reserve_track(p, &temp_path, role, legacy_checkpoint).await?;
+    // The coordinator reopens this object for layout, allocation and workers.
+    // Bind even a newly created entry before any of those opens can resize it.
+    drop(MediaFile::open(&lease, &temp_path).await?);
 
     let seg_count = if p.segment_count > 0 {
         p.segment_count
@@ -1384,6 +1421,7 @@ async fn download_track_coordinated(
     )
     .await;
 
+    MediaFile::verify(&lease, &temp_path).await?;
     if result.is_err() && role == DashTrack::Audio {
         p.db.checkpoint_audio_partial(&p.task_id, &temp_path)
             .await?;
@@ -1402,7 +1440,20 @@ async fn download_track_coordinated(
                 last_modified,
             )
             .await?;
-            Ok((final_total, final_path))
+            Ok(CoordinatedTrack::Done(final_total, final_path))
+        }
+        Err(
+            error @ (DownloadError::RangeNotSupported(_)
+            | DownloadError::VersionChanged(_)
+            | DownloadError::RangeMisaligned(_)),
+        ) => {
+            log_info!(
+                "[dash-download] task {} track multi-segment aborted ({}) — \
+                 falling back to single-stream",
+                p.task_id,
+                error
+            );
+            Ok(CoordinatedTrack::RetrySingle(lease))
         }
         // 取消 = 暂停：保留段行 + 临时文件，resume 经 coordinator
         // resume-from-rows 真续传（ephemeral 直链过期无妨——resume 重新
@@ -1417,8 +1468,7 @@ async fn download_track_coordinated(
 ///   `create_new` 占名不覆盖同名旧文件；原名被占时 dedup 换名并把新文件名写回 DB
 ///   （完成信号随后上报）。清单视频可替换本任务的旧文件；直链轨对续传不能仅凭
 ///   `is_resume` 覆盖一个未通过校验的视频。
-/// - 音频轨使用视频的伴生名并登记实际产物；续传只可替换已登记的本任务音频。
-///   其他文件仍用排他占名，不得覆盖。
+/// - 音频轨排他占名。旧登记只能证明名字，不能授权删除该位置现在的文件。
 async fn finalize_track_rename(
     p: &DownloadParams,
     temp: &Path,
@@ -1427,21 +1477,15 @@ async fn finalize_track_rename(
     video_checkpoint: Option<&DashCheckpoint>,
     bytes: i64,
     last_modified: &str,
-) -> Result<Arc<Path>, DownloadError> {
+) -> Result<TrackOutput, DownloadError> {
     if role == DashTrack::Audio {
         let publication = ReusePublication::lock(&p.db).await;
         publication.ensure_not_moving(temp).await?;
         publication.ensure_not_moving(dest).await?;
-        let name = output::file_name(dest)?;
-        if p.is_resume && p.db.audio_output_name(&p.task_id).await? == name {
-            match publication.remove_unlinked_file(dest).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        output::publish_audio(&p.db, &p.task_id, temp, dest).await?;
-        return Ok(publication.protect_intermediate(dest.to_path_buf()));
+        let path = publication.protect_intermediate(dest.to_path_buf());
+        return output::publish_audio(&p.db, &publication, &p.task_id, temp, path, bytes)
+            .await
+            .map(TrackOutput::Audio);
     }
 
     let (Some(save_dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str()))
@@ -1451,45 +1495,22 @@ async fn finalize_track_rename(
             dest.display()
         )));
     };
-    let avoid: std::collections::HashSet<String> =
-        p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
-            .await
-            .map(|names| names.into_iter().map(|n| n.to_lowercase()).collect())
-            .unwrap_or_default();
     let publication = ReusePublication::lock(&p.db).await;
-    let chosen = crate::downloader::claim_output_name_locked(
+    let avoid = crate::media_output::sibling_avoid(p).await?;
+    let chosen = output::publication::install_video(
+        p,
         &publication,
         temp,
-        save_dir,
         name,
-        &if p.is_resume {
-            if video_checkpoint.is_some() {
-                crate::file_exists::OverwritePolicy::Any
-            } else {
-                crate::file_exists::OverwritePolicy::Never
-            }
-        } else {
-            p.overwrite.clone()
-        },
         &avoid,
-        !p.is_resume,
+        bytes,
+        (
+            video_checkpoint.map(DashCheckpoint::encode).transpose()?,
+            last_modified,
+        ),
     )
     .await?;
     let track = save_dir.join(&chosen);
-    // The actual filename and raw-track checkpoint must describe the same file.
-    let recorded = if let Some(checkpoint) = video_checkpoint {
-        p.db.record_dash_video_output(&p.task_id, &chosen, &checkpoint.encode())
-            .await
-    } else {
-        p.db.record_dash_pair_video_output(&p.task_id, &track, bytes, last_modified)
-            .await
-    };
-    if let Err(error) = recorded {
-        if let Err(rollback) = crate::downloader::claim_rename(&track, temp).await {
-            crate::logger::report_error("dash-download", "roll back video publication", &rollback);
-        }
-        return Err(error.into());
-    }
     if chosen != name {
         log_info!(
             "[dash-download] task {} destination '{}' is taken; finalized as '{}'",
@@ -1498,7 +1519,7 @@ async fn finalize_track_rename(
             chosen
         );
     }
-    Ok(publication.protect_intermediate(track))
+    Ok(TrackOutput::Video(publication.protect_intermediate(track)))
 }
 
 /// Resume only from a regular file still available for this worker to remux.
@@ -1568,7 +1589,7 @@ async fn run_track_pair_inner(
     let legacy_audio = if !offline && matches!(&video_checkpoint, DashPairVideoCheckpoint::Legacy) {
         let audio_path = build_audio_path(&dest_path);
         let name = output::file_name(&audio_path)?;
-        let partial_path = audio_path.with_file_name(format!("{name}{TEMP_EXT}"));
+        let partial_path = track_stage_path(p, &audio_path)?;
         audio_partial.strip_suffix(TEMP_EXT) == Some(name)
             || (p.db.audio_output_name(&p.task_id).await? == name
                 && output::regular_file_bytes(&audio_path).await?.is_some())
@@ -1600,7 +1621,7 @@ async fn run_track_pair_inner(
                 let bytes = if let Some(video) = &validated {
                     Some(video.bytes)
                 } else if unverified.is_some() || legacy_audio {
-                    let video_temp = dest_path.with_file_name(format!("{auto_name}{TEMP_EXT}"));
+                    let video_temp = track_stage_path(p, &dest_path)?;
                     if tokio::fs::try_exists(video_temp).await? {
                         None
                     } else {
@@ -1618,6 +1639,14 @@ async fn run_track_pair_inner(
         } else {
             (None, None)
         };
+
+    // An audio-only renewal did not issue a fresh primary URL. Its raw
+    // video may have disappeared between installation and worker admission.
+    if offline && validated.is_none() && p.db.offline_audio_only(&p.task_id).await? {
+        return Err(DownloadError::Other(
+            "retained offline video unavailable; full pair renewal required".into(),
+        ));
+    }
 
     // 只更新文件名，不触碰 total_bytes：resume 再入时 total 已是有意义的
     // 轨对合计，若像旧代码那样 update_task_file_info(name, 0) 会在任一
@@ -1642,7 +1671,7 @@ async fn run_track_pair_inner(
             error_message: String::new(),
             file_name: auto_name.clone(),
             segment_details: None,
-            ..Default::default()
+            ..dash_sample(&p.db)
         })
         .await
         .is_err()
@@ -1687,7 +1716,8 @@ async fn run_track_pair_inner(
             "video track length could not be verified: retained direct-pair checkpoints".into(),
         ));
     }
-    let mut audio_probe = probe_track(p, spec, audio_url, None)
+    let audio_spec = audio_identity(p, &p.spec);
+    let mut audio_probe = probe_track(p, &audio_spec, audio_url, None)
         .await
         .inspect_err(|_| *failed_audio = true)?;
     if p.cancel_token.is_cancelled() {
@@ -1766,35 +1796,19 @@ async fn run_track_pair_inner(
                     downloaded_bytes: v,
                     active: Some(false),
                 }]),
-                ..Default::default()
+                ..dash_sample(&p.db)
             })
             .await
             .is_err()
         {
             tracing::debug!("download progress receiver closed");
         }
-        (v, track)
+        (v, TrackOutput::Video(track))
     } else {
         if !audio_partial.is_empty() || legacy_audio {
-            // The video must not consume audio's rows. Unlink only the currently
-            // associated partial, and only while no other task claims it.
             let audio_path = build_audio_path(&dest_path);
-            let name = output::file_name(&audio_path)?;
-            let path = audio_path.with_file_name(format!("{name}{TEMP_EXT}"));
-            let name = output::file_name(&path)?;
-            if audio_partial == name {
-                let _lease =
-                    crate::temp_file_guard::TempFileGuard::acquire(&path, &p.task_id).await?;
-                let owners = p.db.list_task_ids_by_file(&p.save_dir, name).await?;
-                if matches!(owners.as_slice(), [owner] if owner == &p.task_id) {
-                    match tokio::fs::remove_file(&path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-            p.db.discard_dash_audio_checkpoint(&p.task_id).await?;
+            let path = track_stage_path(p, &audio_path)?;
+            output::discard_dash_audio(&p.db, &p.task_id, &path, &audio_partial).await?;
         }
         download_track_best_effort(
             p,
@@ -1813,6 +1827,7 @@ async fn run_track_pair_inner(
     };
     // 多段/跳过路径不经 progress_state 累计（coordinator 自行上报），此处校准
     // 基线，保证音频轨阶段的单流进度上报包含视频轨已下字节。
+    let dest_path = dest_path.into_video()?;
     progress_state.downloaded_bytes = progress_state.downloaded_bytes.max(video_bytes);
     if video_bytes > 0 {
         progress_state.geometry = vec![crate::downloader::SegmentProgressInfo {
@@ -1826,7 +1841,7 @@ async fn run_track_pair_inner(
 
     let audio_path = build_audio_path(&dest_path);
     // mux 阶段取消后，已登记的音轨可以复用；不能仅凭同名和大小认领音频。
-    let audio_temp = PathBuf::from(format!("{}{}", audio_path.display(), TEMP_EXT));
+    let audio_temp = track_stage_path(p, &audio_path)?;
     let owns_audio = p.db.audio_output_name(&p.task_id).await? == output::file_name(&audio_path)?;
     let resume_audio = match audio_len {
         Some(bytes) if owns_audio && !tokio::fs::try_exists(&audio_temp).await? => {
@@ -1836,17 +1851,20 @@ async fn run_track_pair_inner(
         }
         _ => None,
     };
-    let (audio_bytes, audio_path) = if let Some((a, track)) = resume_audio {
+    let (audio_bytes, audio) = if let Some((a, track)) = resume_audio {
         log_info!(
             "[dash-download] task {} audio track already complete ({} bytes) — skipping",
             p.task_id,
             a
         );
-        (a, track)
+        (
+            a,
+            TrackOutput::Audio(output::AudioTrack::resumed(track).await?),
+        )
     } else {
         download_track_best_effort(
             p,
-            spec,
+            &audio_spec,
             audio_url,
             &audio_seg,
             &audio_path,
@@ -1862,6 +1880,7 @@ async fn run_track_pair_inner(
         .await
         .inspect_err(|_| *failed_audio = true)?
     };
+    let audio = audio.into_audio()?;
     // 终态校准：任务级总大小 = 两轨实际字节合计。coordinator 的任务级写入已被
     // owns_task_total=false 门控，此处是唯一权威落点——同时兜住「探测失败、
     // 前面从未写过 total」的路径（此时 DB 里还是旧值/0）。
@@ -1887,7 +1906,7 @@ async fn run_track_pair_inner(
                     downloaded_bytes: pair_actual,
                     active: Some(false),
                 }]),
-                ..Default::default()
+                ..dash_sample(&p.db)
             })
             .await
             .is_err()
@@ -1912,7 +1931,7 @@ async fn run_track_pair_inner(
                 error_message: String::new(),
                 file_name: String::new(),
                 segment_details: None,
-                ..Default::default()
+                ..dash_sample(&p.db)
             })
             .await
             .is_err()
@@ -1923,7 +1942,7 @@ async fn run_track_pair_inner(
     let (dest_path, mux_succeeded) = finish_output(
         p,
         dest_path,
-        (audio_bytes > 0).then_some(audio_path.as_ref()),
+        (audio_bytes > 0).then_some(&audio),
         video_bytes + audio_bytes,
     )
     .await?;
@@ -1933,9 +1952,8 @@ async fn run_track_pair_inner(
         crate::db::Db::DASH_FINALIZED_CHECKPOINT,
     )
     .await?;
-    if !mux_succeeded {
-        tracing::warn!(task_id = %p.task_id, "DASH direct-track mux failed; keeping separate audio and video");
-        record_audio_output(p, &audio_path).await?;
+    if audio_bytes > 0 {
+        finish_audio(p, audio, mux_succeeded).await?;
     }
 
     if p.use_server_time {
@@ -1988,32 +2006,6 @@ fn track_pair_mtime_targets<'a>(
         video_last_modified
     };
     vec![(dest.to_path_buf(), merged)]
-}
-
-pub(crate) fn build_audio_path(video_path: &Path) -> PathBuf {
-    let stem = video_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("video");
-    let file_name = format!("{}.audio.m4a", stem);
-    match video_path.parent() {
-        Some(parent) => parent.join(file_name),
-        None => PathBuf::from(file_name),
-    }
-}
-
-pub(crate) async fn record_audio_output(
-    p: &DownloadParams,
-    audio: &Path,
-) -> Result<(), DownloadError> {
-    let name = audio
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            DownloadError::Other(format!("invalid audio output: {}", audio.display()))
-        })?;
-    p.db.add_task_artifact(&p.task_id, name).await?;
-    Ok(())
 }
 
 /// `selectPeriod` 阶段：多 Period 且有插件声明时让插件选择要下载的 Period，
@@ -2108,11 +2100,62 @@ async fn pick_variant(
 
 /// `a-b` 形式的 Range 转为 `{offset, length}`；解析失败为 `None`。
 fn parse_byte_range(range: &str) -> Option<crate::intercept::ctx::ByteRangeCtx> {
-    let (a, b) = range.trim().split_once('-')?;
-    let offset: u64 = a.trim().parse().ok()?;
-    let end: u64 = b.trim().parse().ok()?;
-    let length = end.checked_sub(offset)?.checked_add(1)?;
+    let (a, b) = range.split_once('-')?;
+    let offset = decimal(a)?;
+    let end = decimal(b)?.checked_add(1)?;
+    let length = end.checked_sub(offset).filter(|n| *n > 0)?;
     Some(crate::intercept::ctx::ByteRangeCtx { offset, length })
+}
+
+fn decimal(value: &str) -> Option<u64> {
+    if !value.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn valid_full_response(headers: &reqwest::header::HeaderMap) -> bool {
+    !headers.contains_key(reqwest::header::CONTENT_RANGE)
+        && crate::downloader::unsupported_content_encoding(headers).is_none()
+}
+
+/// Validate both ends before accepting a probe or writing an MPD byte range.
+/// An unknown total is legal, but does not authorize coordinated resume.
+fn checked_partial(
+    headers: &reqwest::header::HeaderMap,
+    expected: &str,
+) -> Option<(u64, Option<i64>)> {
+    use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE};
+    let mut ranges = headers.get_all(CONTENT_RANGE).iter();
+    let (unit, value) = ranges.next()?.to_str().ok()?.split_once(' ')?;
+    let (actual, total) = value.split_once('/')?;
+    let wanted = parse_byte_range(expected)?;
+    if ranges.next().is_some()
+        || !unit.eq_ignore_ascii_case("bytes")
+        || parse_byte_range(actual)? != wanted
+        || headers
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return None;
+    }
+    let mut lengths = headers.get_all(CONTENT_LENGTH).iter();
+    if let Some(length) = lengths.next()
+        && (lengths.next().is_some() || decimal(length.to_str().ok()?)? != wanted.length)
+    {
+        return None;
+    }
+    let total = if total == "*" {
+        None
+    } else {
+        let n = decimal(total)?;
+        if n < wanted.offset + wanted.length {
+            return None;
+        }
+        Some(i64::try_from(n).ok()?)
+    };
+    Some((wanted.length, total))
 }
 
 /// `segments` 阶段：按插件的 drop 结果删除媒体分片（init 不在列表内，天然保留），
@@ -2184,11 +2227,16 @@ async fn fetch_and_parse_mpd(
 ) -> Result<(dash_mpd::MPD, String, bytes::Bytes), DownloadError> {
     // 请求的就是用户提交的清单 URL 本身：它同时是同源判定基准。
     let ctx = request_ctx(p, spec, &p.url);
-    let resp = ctx
+    let (resp, used) = ctx
         .send(DashRequest::Manifest, &p.url, None)
         .await
-        .map_err(SendFailure::into_error)?
-        .error_for_status()?;
+        .map_err(SendFailure::into_error)?;
+    let resp = resp.error_for_status()?;
+    if resp.status() != reqwest::StatusCode::OK || !valid_full_response(resp.headers()) {
+        return Err(DownloadError::Other(
+            "invalid DASH manifest response".into(),
+        ));
+    }
     // 返回重定向后的最终 URL:调用方据此解析相对 BaseURL(RFC 3986 §5.1)。
     let final_url = resp.url().to_string();
     let bytes = tokio::select! {
@@ -2207,6 +2255,10 @@ async fn fetch_and_parse_mpd(
         .map_err(|e| DownloadError::Other(format!("MPD utf8 error: {e}")))?;
     let mpd =
         dash_mpd::parse(&xml).map_err(|e| DownloadError::Other(format!("MPD parse error: {e}")))?;
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    spec.confirm_metadata(&used);
     Ok((mpd, final_url, bytes))
 }
 
@@ -2957,31 +3009,48 @@ impl TrackProgress {
 
     fn decode(s: &str) -> Option<Self> {
         let mut it = s.split(':');
-        match it.next()? {
-            "done" => Some(Self::Done {
+        let progress = match it.next()? {
+            "done" => Self::Done {
                 bytes: it.next()?.parse().ok()?,
                 fingerprint: u64::from_str_radix(it.next()?, 16).ok()?,
-            }),
-            "seg" => Some(Self::Partial {
+            },
+            "seg" => Self::Partial {
                 idx: it.next()?.parse().ok()?,
                 bytes: it.next()?.parse().ok()?,
                 fingerprint: u64::from_str_radix(it.next()?, 16).ok()?,
-            }),
-            _ => None,
-        }
+            },
+            _ => return None,
+        };
+        it.next().is_none().then_some(progress)
     }
 }
 
-/// MPD 下载的续传检查点:`dash1;v=<进度>;a=<进度>`。一个任务要么是 HLS 要么是
-/// DASH,故复用 `hls_resume_<id>` 这一任务级 config 键,任务删除时由 DB 层一并清理。
+/// Keep `dash1;v=done:` first for unfinished_dash_paths. Versions describe the
+/// actual published objects, not the stages from before installation.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 struct DashCheckpoint {
     video: Option<TrackProgress>,
     audio: Option<TrackProgress>,
+    video_version: Option<PersistentFileVersion>,
+    audio_version: Option<PersistentFileVersion>,
+}
+
+fn invalid_dash_checkpoint() -> DownloadError {
+    DownloadError::Other("invalid or unverified DASH track checkpoint".into())
+}
+
+async fn verify_done_track(
+    path: &Path,
+    version: &PersistentFileVersion,
+) -> Result<(), DownloadError> {
+    if PersistentFileVersion::capture(path).await?.as_ref() != Some(version) {
+        return Err(DownloadError::Other("completed DASH track changed".into()));
+    }
+    Ok(())
 }
 
 impl DashCheckpoint {
-    fn encode(&self) -> String {
+    fn encode(&self) -> Result<String, DownloadError> {
         let mut out = String::from("dash1");
         if let Some(v) = &self.video {
             out.push_str(";v=");
@@ -2991,23 +3060,60 @@ impl DashCheckpoint {
             out.push_str(";a=");
             out.push_str(&a.encode());
         }
-        out
-    }
-
-    fn parse(s: &str) -> Self {
-        let mut cp = Self::default();
-        let mut parts = s.split(';');
-        if parts.next() != Some("dash1") {
-            return cp;
-        }
-        for part in parts {
-            if let Some(v) = part.strip_prefix("v=") {
-                cp.video = TrackProgress::decode(v);
-            } else if let Some(a) = part.strip_prefix("a=") {
-                cp.audio = TrackProgress::decode(a);
+        for (key, version) in [(";vv=", &self.video_version), (";av=", &self.audio_version)] {
+            if let Some(version) = version {
+                out.push_str(key);
+                out.push_str(&serde_json::to_string(version).map_err(std::io::Error::other)?);
             }
         }
-        cp
+        Ok(out)
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let mut parts = s.strip_prefix("dash1;")?.split(';');
+        let mut cp = Self {
+            video: Some(TrackProgress::decode(parts.next()?.strip_prefix("v=")?)?),
+            ..Self::default()
+        };
+        for part in parts {
+            match part.split_once('=')? {
+                ("a", value) if cp.audio.is_none() => {
+                    cp.audio = Some(TrackProgress::decode(value)?);
+                }
+                ("vv", value) if cp.video_version.is_none() => {
+                    cp.video_version = Some(serde_json::from_str(value).ok()?);
+                }
+                ("av", value) if cp.audio_version.is_none() => {
+                    cp.audio_version = Some(serde_json::from_str(value).ok()?);
+                }
+                _ => return None,
+            }
+        }
+        for (progress, version) in [
+            (&cp.video, &cp.video_version),
+            (&cp.audio, &cp.audio_version),
+        ] {
+            match (progress, version) {
+                (Some(TrackProgress::Done { bytes, .. }), Some(version))
+                    if i64::try_from(version.len()).ok() == Some(*bytes) => {}
+                (Some(TrackProgress::Partial { bytes, idx, .. }), None)
+                    if *bytes >= 0 && (*idx > 0 || *bytes == 0) => {}
+                (None, None) => {}
+                _ => return None,
+            }
+        }
+        if cp.audio.is_some() && cp.video_version.is_none() {
+            return None;
+        }
+        Some(cp)
+    }
+
+    fn version(&self, track: DashTrack) -> Result<&PersistentFileVersion, DownloadError> {
+        match track {
+            DashTrack::Video => self.video_version.as_ref(),
+            DashTrack::Audio => self.audio_version.as_ref(),
+        }
+        .ok_or_else(invalid_dash_checkpoint)
     }
 
     fn get(&self, track: DashTrack) -> Option<&TrackProgress> {
@@ -3030,18 +3136,17 @@ fn dash_resume_key(task_id: &str) -> String {
 }
 
 async fn load_dash_checkpoint(p: &DownloadParams) -> Result<DashCheckpoint, DownloadError> {
-    Ok(p.db
-        .get_config(&dash_resume_key(&p.task_id))
-        .await?
-        .map(|s| DashCheckpoint::parse(&s))
-        .unwrap_or_default())
+    match p.db.get_config(&dash_resume_key(&p.task_id)).await? {
+        Some(value) => DashCheckpoint::parse(&value).ok_or_else(invalid_dash_checkpoint),
+        None => Ok(DashCheckpoint::default()),
+    }
 }
 
 async fn save_dash_checkpoint(
     p: &DownloadParams,
     cp: &DashCheckpoint,
 ) -> Result<(), DownloadError> {
-    p.db.set_config(&dash_resume_key(&p.task_id), &cp.encode())
+    p.db.set_config(&dash_resume_key(&p.task_id), &cp.encode()?)
         .await?;
     Ok(())
 }
@@ -3066,6 +3171,33 @@ fn segments_fingerprint(init_seg: &Option<DashSegment>, media_segs: &[DashSegmen
     hash
 }
 
+fn track_stage_path(p: &DownloadParams, dest: &Path) -> std::io::Result<PathBuf> {
+    let name = output::file_name(dest)?;
+    p.db.stage_path(&p.task_id, dest.with_file_name(format!("{name}{TEMP_EXT}")))
+}
+
+async fn reserve_track(
+    p: &DownloadParams,
+    path: &Path,
+    role: DashTrack,
+    legacy_audio: bool,
+) -> Result<TempFileGuard, DownloadError> {
+    if role == DashTrack::Audio {
+        output::reserve_audio_partial(&p.db, &p.task_id, path, legacy_audio).await
+    } else {
+        output::ensure_parent(path).await?;
+        TempFileGuard::acquire(path, &p.task_id).await
+    }
+}
+
+struct TrackWriter {
+    writer: MediaWriter,
+    checkpoint: DashCheckpoint,
+    fingerprint: u64,
+    start_idx: usize,
+    bytes: i64,
+}
+
 /// `resume_track = Some(_)`(MPD 路径)时按段持久化检查点,暂停/出错后保留
 /// 临时文件供续传;`None`(轨对单流回退)保持出错即清理的旧行为。
 #[allow(clippy::too_many_arguments)]
@@ -3080,31 +3212,99 @@ async fn download_track(
     resume_track: Option<DashTrack>,
     role: DashTrack,
     last_modified: &str,
-) -> Result<(i64, Arc<Path>), DownloadError> {
-    // 薄包装: 计算临时文件路径;无检查点的轨道在内部任意错误路径(取消/分段
-    // 失败/flush/rename)退出后统一 best-effort 异步清理 .fdownloading 临时文件,
-    // 避免泄漏。带检查点的轨道保留它:检查点只记录已完整落盘的段,续传时
-    // 会截断到该偏移,丢弃半截数据。
-    let temp_path = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
+) -> Result<(i64, TrackOutput), DownloadError> {
     let started = std::time::Instant::now();
-    let _audio_lease = if role == DashTrack::Audio {
-        Some(
-            output::reserve_audio_partial(
-                &p.db,
-                &p.task_id,
-                &temp_path,
-                resume_track.is_some_and(|track| track == DashTrack::Audio)
-                    && matches!(
-                        load_dash_checkpoint(p).await?.get(DashTrack::Audio),
-                        Some(TrackProgress::Partial { .. })
-                    ),
-            )
-            .await?,
-        )
+    let mut checkpoint = if resume_track.is_some() {
+        load_dash_checkpoint(p).await?
     } else {
-        None
+        DashCheckpoint::default()
     };
+    let saved = resume_track.and_then(|track| checkpoint.get(track));
+    let fingerprint = segments_fingerprint(init_seg, media_segs);
+    if let Some(TrackProgress::Done {
+        bytes,
+        fingerprint: fp,
+    }) = saved
+    {
+        if *fp != fingerprint {
+            return Err(invalid_dash_checkpoint());
+        }
+        let version = checkpoint.version(role)?;
+        let track = lease_existing_track(p, dest_path, *bytes)
+            .await?
+            .ok_or_else(invalid_dash_checkpoint)?;
+        let track = match role {
+            DashTrack::Video => {
+                verify_done_track(&track, version).await?;
+                TrackOutput::Video(track)
+            }
+            DashTrack::Audio => {
+                let audio = output::AudioTrack::resumed(track).await?;
+                if &audio.version()? != version
+                    || p.db.audio_output_name(&p.task_id).await? != output::file_name(dest_path)?
+                {
+                    return Err(invalid_dash_checkpoint());
+                }
+                audio.verify().await?;
+                TrackOutput::Audio(audio)
+            }
+        };
+        progress_state.downloaded_bytes += *bytes;
+        return Ok((*bytes, track));
+    }
+
+    // 单流回退出错只清理已授权的本轨临时件；有检查点则保留，续传时丢弃半截数据。
+    let temp_path = track_stage_path(p, dest_path)?;
+    let legacy_audio = resume_track == Some(DashTrack::Audio)
+        && matches!(saved, Some(TrackProgress::Partial { .. }));
+    let lease = reserve_track(p, &temp_path, role, legacy_audio).await?;
+    let partial = MediaFile::open(&lease, &temp_path).await?;
+    let (start_idx, bytes) = match saved {
+        Some(TrackProgress::Partial {
+            idx,
+            bytes,
+            fingerprint: fp,
+        }) if *fp == fingerprint
+            && *idx <= init_seg.iter().count() + media_segs.len()
+            && *bytes > 0
+            && partial.len >= *bytes as u64 =>
+        {
+            log_info!(
+                "[dash-download] task {} resuming track from segment {} ({} bytes)",
+                p.task_id,
+                idx,
+                bytes
+            );
+            (*idx, *bytes)
+        }
+        _ => (0, 0),
+    };
+    if bytes == 0
+        && saved.is_some()
+        && let Some(track) = resume_track
+    {
+        // A failed first segment must not leave a stale offset for the next run.
+        checkpoint.set(
+            track,
+            TrackProgress::Partial {
+                idx: 0,
+                bytes: 0,
+                fingerprint,
+            },
+        );
+        save_dash_checkpoint(p, &checkpoint).await?;
+    }
+    // Only a successfully authorized writer can enter failure cleanup.
+    let writer = partial.start(bytes as u64).await?;
+    progress_state.downloaded_bytes += bytes;
     let result = download_track_inner(
+        TrackWriter {
+            writer,
+            checkpoint,
+            fingerprint,
+            start_idx,
+            bytes,
+        },
         p,
         spec,
         reference_url,
@@ -3118,19 +3318,38 @@ async fn download_track(
         last_modified,
     )
     .await;
-    if result.is_err() && resume_track.is_some() && role == DashTrack::Audio {
-        p.db.checkpoint_audio_partial(&p.task_id, &temp_path)
-            .await?;
-    }
-    if result.is_err() && resume_track.is_none() {
-        if role == DashTrack::Audio {
-            if let Err(error) =
-                output::remove_muxed_audio(&p.db, &p.task_id, &temp_path, true).await
-            {
-                crate::logger::report_warning("dash-download", "remove_temporary_audio", &error);
+    if result.is_err() {
+        // Publication may already have moved the file. Never clean or checkpoint
+        // another object, and preserve the original transfer/publication error.
+        match (role, resume_track) {
+            (DashTrack::Audio, None) => {
+                let cleanup = async {
+                    output::AudioTrack::partial(&lease, &temp_path)
+                        .await?
+                        .retire(&p.db, &p.task_id, None)
+                        .await
+                };
+                if let Err(error) = cleanup.await {
+                    crate::logger::report_warning(
+                        "dash-download",
+                        "remove_temporary_audio",
+                        &error,
+                    );
+                }
             }
-        } else {
-            remove_file_logged(&temp_path).await;
+            (DashTrack::Audio, Some(_)) | (DashTrack::Video, None) => {
+                if let Err(error) = MediaFile::verify(&lease, &temp_path).await {
+                    crate::logger::report_warning("dash-download", "verify_failed_track", &error);
+                    return result;
+                }
+                if role == DashTrack::Audio {
+                    p.db.checkpoint_audio_partial(&p.task_id, &temp_path)
+                        .await?;
+                } else {
+                    remove_file_logged(&temp_path).await;
+                }
+            }
+            (DashTrack::Video, Some(_)) => {}
         }
     }
     tracing::info!(
@@ -3154,6 +3373,7 @@ async fn download_track(
 
 #[allow(clippy::too_many_arguments)]
 async fn download_track_inner(
+    writer: TrackWriter,
     p: &DownloadParams,
     spec: &std::sync::Arc<DownloadSpec>,
     reference_url: &str,
@@ -3165,72 +3385,15 @@ async fn download_track_inner(
     resume_track: Option<DashTrack>,
     role: DashTrack,
     last_modified: &str,
-) -> Result<(i64, Arc<Path>), DownloadError> {
-    output::ensure_parent(temp_path).await?;
-
-    let fingerprint = segments_fingerprint(init_seg, media_segs);
-    let total_segments = init_seg.iter().count() + media_segs.len();
-    let mut checkpoint = DashCheckpoint::default();
-    let mut start_idx = 0usize;
-    let mut total_track: i64 = 0;
-    let mut resumed_file: Option<File> = None;
-
-    if let Some(track) = resume_track {
-        checkpoint = load_dash_checkpoint(p).await?;
-        match checkpoint.get(track) {
-            Some(TrackProgress::Done {
-                bytes,
-                fingerprint: fp,
-            }) if *fp == fingerprint => {
-                // 整轨已完成并改名:以磁盘实际大小核对后直接跳过,避免暂停在音频
-                // 阶段时重下整条视频轨。
-                if let Some(track) = lease_existing_track(p, dest_path, *bytes).await? {
-                    if role == DashTrack::Audio {
-                        p.db.record_audio_output(&p.task_id, output::file_name(dest_path)?)
-                            .await?;
-                    }
-                    progress_state.downloaded_bytes += *bytes;
-                    return Ok((*bytes, track));
-                }
-            }
-            Some(TrackProgress::Partial {
-                idx,
-                bytes,
-                fingerprint: fp,
-            }) if *fp == fingerprint && *idx <= total_segments && *bytes > 0 => {
-                let on_disk = tokio::fs::metadata(temp_path)
-                    .await
-                    .ok()
-                    .and_then(|m| i64::try_from(m.len()).ok())
-                    .unwrap_or(0);
-                // 磁盘不足检查点记录的字节数(上次崩溃丢了缓冲)时无法续传。
-                if on_disk >= *bytes {
-                    let mut f = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .open(temp_path)
-                        .await?;
-                    f.set_len(*bytes as u64).await?;
-                    f.seek(std::io::SeekFrom::Start(*bytes as u64)).await?;
-                    resumed_file = Some(f);
-                    start_idx = *idx;
-                    total_track = *bytes;
-                    progress_state.downloaded_bytes += *bytes;
-                    log_info!(
-                        "[dash-download] task {} resuming track from segment {} ({} bytes)",
-                        p.task_id,
-                        idx,
-                        bytes
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut file = match resumed_file {
-        Some(f) => f,
-        None => File::create(temp_path).await?,
-    };
+) -> Result<(i64, TrackOutput), DownloadError> {
+    let TrackWriter {
+        writer,
+        mut checkpoint,
+        fingerprint,
+        start_idx,
+        bytes: mut total_track,
+    } = writer;
+    let mut file = writer.file;
 
     let ctx = request_ctx(p, spec, reference_url);
 
@@ -3298,31 +3461,7 @@ async fn download_track_inner(
             save_dash_checkpoint(p, &checkpoint).await?;
         }
 
-        if progress_state.last_report.elapsed().as_millis() >= 200 {
-            if p.progress_tx
-                .send(ProgressUpdate {
-                    task_id: p.task_id.clone(),
-                    downloaded_bytes: progress_state.downloaded_bytes,
-                    total_bytes: progress_state.total_bytes,
-                    status: 1,
-                    error_message: String::new(),
-                    file_name: String::new(),
-                    segment_details: if progress_state.geometry.is_empty() {
-                        None
-                    } else {
-                        Some(progress_state.geometry.clone())
-                    },
-                    runtime: Some(dash_runtime(&p.task_id, progress_state)),
-                    ..Default::default()
-                })
-                .await
-                .is_err()
-            {
-                tracing::debug!("download progress receiver closed");
-                return Err(DownloadError::Cancelled);
-            }
-            progress_state.last_report = std::time::Instant::now();
-        }
+        ctx.report_progress(progress_state).await?;
 
         if progress_state.last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
             // 使用单调写入，同上原因（BUG-DASH-RESUME-FULL-REDOWNLOAD）。
@@ -3334,6 +3473,7 @@ async fn download_track_inner(
 
     file.flush().await?;
     drop(file);
+    MediaFile::verify(&writer.lease, temp_path).await?;
 
     if let Some(track) = resume_track {
         checkpoint.set(
@@ -3356,6 +3496,10 @@ async fn download_track_inner(
     )
     .await?;
     if resume_track == Some(DashTrack::Audio) {
+        let TrackOutput::Audio(audio) = &final_path else {
+            return Err(invalid_dash_checkpoint());
+        };
+        checkpoint.audio_version = Some(audio.version()?);
         save_dash_checkpoint(p, &checkpoint).await?;
     }
 
@@ -3382,17 +3526,13 @@ async fn download_segment_with_retry(
         let progress_snapshot = progress_state.downloaded_bytes;
         let geometry_len = progress_state.geometry.len();
 
-        let outcome = match open_segment(ctx, url, range).await {
-            Ok(resp) => stream_segment(ctx, resp, range, file, speed_limiter, progress_state).await,
-            // 取消 / 插件要求中止：不是瞬时错误，不进入重试。
-            Err(SendFailure::Abort(e)) => return Err(e),
-            Err(SendFailure::Transient(e)) => Err(e),
-        };
-        match outcome {
+        match transfer_segment(ctx, url, range, file, speed_limiter, progress_state).await {
             Ok(written) => return Ok(written),
-            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-            Err(DownloadError::Db(error)) => return Err(DownloadError::Db(error)),
-            Err(e) => {
+            Err(SendFailure::Abort(e)) => return Err(e),
+            Err(SendFailure::Transient(e @ (DownloadError::Cancelled | DownloadError::Db(_)))) => {
+                return Err(e);
+            }
+            Err(SendFailure::Transient(e)) => {
                 file.set_len(start_pos).await?;
                 file.seek(std::io::SeekFrom::Start(start_pos)).await?;
                 progress_state.downloaded_bytes = progress_snapshot;
@@ -3437,28 +3577,48 @@ async fn download_segment_with_retry(
     }
 }
 
-/// 发出分片请求并取得成功响应（身份脱困由共享发送路径处理）。
-async fn open_segment(
+/// Only a complete, validated segment can close this track's first-data window.
+async fn transfer_segment(
     ctx: &SegmentDownloadContext<'_>,
     url: &str,
     range: Option<&str>,
-) -> Result<reqwest::Response, SendFailure> {
+    file: &mut File,
+    speed_limiter: &crate::speed_limiter::SpeedLimiter,
+    progress_state: &mut ProgressState,
+) -> Result<i64, SendFailure> {
+    if range.is_some_and(|r| parse_byte_range(r).is_none()) {
+        return Err(SendFailure::Abort(DownloadError::Other(
+            "invalid DASH segment range".into(),
+        )));
+    }
     // 等待响应头设上限:挂起的连接按 stalled 报错,复用段重试与 auto-retry。
-    ctx.send(DashRequest::Segment, url, range)
-        .await?
-        .error_for_status()
-        .map_err(|error| {
-            let expired = ctx.offline_pair
-                && matches!(
-                    error.status().map(|status| status.as_u16()),
-                    Some(401 | 403 | 404 | 410)
-                );
-            if expired {
-                SendFailure::Abort(error.into())
-            } else {
-                SendFailure::Transient(error.into())
-            }
-        })
+    let (response, used) = ctx.send(DashRequest::Segment, url, range).await?;
+    let response = response.error_for_status().map_err(|error| {
+        let expired = ctx.offline_pair
+            && matches!(
+                error.status().map(|status| status.as_u16()),
+                Some(401 | 403 | 404 | 410)
+            );
+        if expired {
+            SendFailure::Abort(error.into())
+        } else {
+            SendFailure::Transient(error.into())
+        }
+    })?;
+    if ctx.cancel_token.is_cancelled() {
+        return Err(SendFailure::Abort(DownloadError::Cancelled));
+    }
+    let written = stream_segment(ctx, response, range, file, speed_limiter, progress_state)
+        .await
+        .map_err(SendFailure::Transient)?;
+    if ctx.cancel_token.is_cancelled() {
+        return Err(SendFailure::Abort(DownloadError::Cancelled));
+    }
+    ctx.spec.confirm(&used);
+    ctx.spec
+        .persist_confirmed_ua(&used, ctx.db, ctx.task_id)
+        .await;
+    Ok(written)
 }
 
 /// Stream a single segment's response directly to file with speed limiting and
@@ -3471,17 +3631,22 @@ async fn stream_segment(
     speed_limiter: &crate::speed_limiter::SpeedLimiter,
     progress_state: &mut ProgressState,
 ) -> Result<i64, DownloadError> {
-    // Range 请求必须返回 206 Partial Content。若服务器/中间代理忽略 Range 返回
-    // 200 全量响应，本函数会把整份资源写入文件——而这些 range 段会被拼接到同一
-    // 文件，导致重复/超长内容，文件损坏且不可播放。这里显式拒绝非 206 响应，让
-    // download_segment_with_retry 重试或最终失败（与 segment_coordinator.rs 的
-    // 既有防护对齐）。SegmentTemplate 路径 range 恒为 None，不受影响（F029/F032）。
-    if range.is_some() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(DownloadError::Other(format!(
-            "DASH range segment expected 206 Partial Content, got {}",
-            resp.status()
-        )));
-    }
+    let range_len = match range {
+        Some(expected) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => Some(
+            checked_partial(resp.headers(), expected)
+                .ok_or_else(|| DownloadError::Other("invalid DASH Content-Range".into()))?
+                .0,
+        ),
+        None if resp.status() == reqwest::StatusCode::OK && valid_full_response(resp.headers()) => {
+            None
+        }
+        _ => {
+            return Err(DownloadError::Other(format!(
+                "unexpected DASH segment response: {}",
+                resp.status()
+            )));
+        }
+    };
 
     // Transparently decompress if the server returned compressed content.
     let encoding = crate::downloader::detect_content_encoding(resp.headers());
@@ -3492,23 +3657,12 @@ async fn stream_segment(
         );
     }
 
-    // 提前 EOF 截断防护（F032）：仅当无 Content-Encoding（写入字节数即原始字节数）
-    // 且服务器声明了 Content-Length、且非 Range 段时，记录期望字节数；EOF 后断言
-    // written == expected。压缩段解压后 written 必然 != 压缩后的 content_length，
-    // 故必须跳过，否则会误伤合法压缩分段。Range 段已由上方 206 校验把关，且其
-    // content_length 语义为区间长度，这里不重复断言以避免与解压/区间逻辑纠缠。
-    let expected_len: Option<u64> = if encoding.is_none() && range.is_none() {
-        resp.content_length()
-    } else {
-        None
-    };
-
+    // Chunked ranges still have an exact length. Compressed full responses
+    // have no known decoded length.
+    let expected_len = range_len.or_else(|| resp.content_length().filter(|_| encoding.is_none()));
     let geometry_index = progress_state.geometry.len() as i32;
     let geometry_pos = progress_state.downloaded_bytes;
-    if let Some(length) = resp
-        .content_length()
-        .filter(|_| encoding.is_none())
-        .and_then(|n| i64::try_from(n).ok())
+    if let Some(length) = expected_len.and_then(|n| i64::try_from(n).ok())
         && length > 0
     {
         progress_state
@@ -3521,7 +3675,7 @@ async fn stream_segment(
                 active: Some(true),
             });
     }
-    let raw_stream = resp.bytes_stream();
+    let raw_stream = dash_body(resp, ctx.db, None);
     let mut stream = crate::downloader::maybe_decompress_stream(raw_stream, encoding);
     let mut written: i64 = 0;
 
@@ -3529,6 +3683,7 @@ async fn stream_segment(
         let chunk = {
             let _transfer = progress_state.tracker.start(geometry_index);
             tokio::select! {
+                biased;
                 _ = ctx.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
                 c = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, stream.next()) => match c {
                     Ok(c) => c,
@@ -3551,9 +3706,15 @@ async fn stream_segment(
 
         let mut offset = 0usize;
         let chunk_len = chunk_data.len();
+        if expected_len.is_some_and(|n| chunk_len as u64 > n - written as u64) {
+            return Err(DownloadError::Other(
+                "DASH segment exceeds its length".into(),
+            ));
+        }
         while offset < chunk_len {
             let remaining = (chunk_len - offset) as u64;
             let allowed = tokio::select! {
+                biased;
                 _ = ctx.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
                 a = speed_limiter.consume(remaining) => a.min(remaining),
             };
@@ -3575,32 +3736,7 @@ async fn stream_segment(
 
         // 块级进度上报（200ms 节流）：track-pair 模式整轨即单 segment，若只在
         // segment 完成后上报，UI 将全程无进度（BUG：YouTube 240MB 轨 0% 挂满全场）。
-        if progress_state.last_report.elapsed().as_millis() >= 200 {
-            if ctx
-                .progress_tx
-                .send(ProgressUpdate {
-                    task_id: ctx.task_id.to_string(),
-                    downloaded_bytes: progress_state.downloaded_bytes,
-                    total_bytes: progress_state.total_bytes,
-                    status: 1,
-                    error_message: String::new(),
-                    file_name: String::new(),
-                    segment_details: if progress_state.geometry.is_empty() {
-                        None
-                    } else {
-                        Some(progress_state.geometry.clone())
-                    },
-                    runtime: Some(dash_runtime(ctx.task_id, progress_state)),
-                    ..Default::default()
-                })
-                .await
-                .is_err()
-            {
-                tracing::debug!("download progress receiver closed");
-                return Err(DownloadError::Cancelled);
-            }
-            progress_state.last_report = std::time::Instant::now();
-        }
+        ctx.report_progress(progress_state).await?;
         // 块级 DB 持久化（5s 节流，单调写入防进度回退）。
         if progress_state.last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
             ctx.db
@@ -3620,11 +3756,14 @@ async fn stream_segment(
     {
         segment.active = Some(false);
     }
+    if written == 0 {
+        return Err(DownloadError::Other("empty DASH segment".into()));
+    }
     if let Some(expected) = expected_len
         && written as u64 != expected
     {
         return Err(DownloadError::Other(format!(
-            "DASH segment truncated: wrote {written} bytes but Content-Length declared {expected}"
+            "DASH segment truncated: wrote {written} bytes but expected {expected}"
         )));
     }
 
@@ -3634,7 +3773,8 @@ async fn stream_segment(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{build_from_template, is_dash_url, resolve_url_template};
+    use super::{build_from_template, resolve_url_template};
+    use crate::source_kind::is_dash_url;
 
     /// 构造一个仅含 SegmentTimeline 的最小 SegmentTemplate，用于驱动
     /// build_from_template 的 r=-1 末段计数测试。
@@ -4087,6 +4227,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dash_video_preserves_candidate_when_reservations_are_unreadable() {
+        let dir = scratch_dir("reservation_failure");
+        let db = dash_db(&dir).await;
+        let p = dash_params(
+            "http://127.0.0.1:1/video",
+            &dir,
+            &db,
+            std::sync::Arc::new(crate::intercept::NoopInterceptor),
+            false,
+        );
+        let temp = dir.join("video.part");
+        let dest = dir.join("out.mp4");
+        std::fs::write(&temp, b"raw").unwrap();
+        db.close().await;
+        assert!(crate::media_output::sibling_avoid(&p).await.is_err());
+        let result =
+            super::finalize_track_rename(&p, &temp, &dest, super::DashTrack::Video, None, 3, "")
+                .await;
+        assert!(matches!(result, Err(super::DownloadError::Db(_))));
+        assert_eq!(std::fs::read(&temp).unwrap(), b"raw");
+        assert!(!dest.try_exists().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn dash_remux_preserves_product_referenced_by_completed_reuse() {
         use crate::intercept::InterceptStage::Remux;
         use crate::intercept::drive::tests::{ScriptedInterceptor, entry};
@@ -4148,6 +4313,154 @@ mod tests {
         }
     }
 
+    async fn metered_dash(
+        url: &str,
+        dir: &std::path::Path,
+    ) -> (
+        crate::db::Db,
+        crate::downloader::DownloadParams,
+        tokio::sync::mpsc::Receiver<super::ProgressUpdate>,
+    ) {
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task(
+            "t-dash",
+            url,
+            "out.mp4",
+            &dir.to_string_lossy(),
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await
+        .unwrap();
+        let mut p = dash_params(url, dir, &db, crate::intercept::noop(), true);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let generation = u64::try_from(p.spawn_gen).expect("nonnegative fixture generation");
+        p.db = db.claim_run(&p.task_id, generation).await.unwrap();
+        p.db.bind_run_progress(tx.downgrade()).unwrap();
+        p.progress_tx = tx;
+        (db, p, rx)
+    }
+
+    async fn finish_metered_dash(
+        db: crate::db::Db,
+        p: crate::downloader::DownloadParams,
+        mut rx: tokio::sync::mpsc::Receiver<super::ProgressUpdate>,
+    ) -> Vec<super::ProgressUpdate> {
+        let samples = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let reporter = tokio::spawn(
+            crate::download_manager::OrderedProgress::new(rx).report(db, p.sink.clone()),
+        );
+        p.db.release_run().await.unwrap();
+        drop(p);
+        reporter.await.unwrap();
+        samples
+    }
+
+    #[tokio::test]
+    async fn dash_input_keeps_rejected_compressed_bytes_but_excludes_restored_progress() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, p, rx) = metered_dash("https://example.test/m.mpd", dir.path()).await;
+        let spec = run_spec(&p);
+        let ctx = super::request_ctx(&p, &spec, &p.url);
+        let path = dir.path().join("segment");
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        let mut state = fresh_progress();
+        state.downloaded_bytes = 40;
+        let invalid = http::Response::builder()
+            .status(200)
+            .header("Content-Encoding", "gzip")
+            .body(bytes::Bytes::from_static(b"not gzip"))
+            .unwrap();
+        assert!(matches!(
+            super::stream_segment(
+                &ctx,
+                invalid.into(),
+                None,
+                &mut file,
+                &p.speed_limiter,
+                &mut state,
+            )
+            .await,
+            Err(super::DownloadError::Io(_))
+        ));
+        state.last_report -= std::time::Duration::from_secs(1);
+        let retry = http::Response::builder()
+            .status(206)
+            .header("Content-Range", "bytes 0-1/2")
+            .body(bytes::Bytes::from_static(b"ok"))
+            .unwrap();
+        let written = super::stream_segment(
+            &ctx,
+            retry.into(),
+            Some("0-1"),
+            &mut file,
+            &p.speed_limiter,
+            &mut state,
+        )
+        .await
+        .unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+        assert_eq!(written, 2);
+        assert_eq!(std::fs::read(path).unwrap(), b"ok");
+        let samples = finish_metered_dash(db, p, rx).await;
+        let sample = samples.last().unwrap();
+        assert_eq!(sample.downloaded_bytes, 42);
+        assert_eq!(sample.transfer_bytes, Some(10));
+        assert!(sample.receipt.is_some());
+        assert!(!sample.end_transfer_measurement);
+    }
+
+    #[tokio::test]
+    async fn dash_input_spans_compressed_video_revalidation_and_direct_audio() {
+        use std::io::Write;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"raw video").unwrap();
+        let compressed = encoder.finish().unwrap();
+        let wire_video = compressed.len() as i64;
+        let (address, _) = serve_with_headers(move |request| match request_target(request) {
+            "/video" => (200, "Content-Encoding: gzip\r\n".into(), compressed.clone()),
+            "/audio" => (200, String::new(), b"audio".to_vec()),
+            _ => (404, String::new(), Vec::new()),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, mut p, rx) = metered_dash(&format!("http://{address}/video"), dir.path()).await;
+        p.ffmpeg_path = Some(dir.path().join("no-ffmpeg"));
+        let video = dir.path().join("out.mp4");
+        std::fs::write(&video, b"raw video").unwrap();
+        p.db.record_dash_pair_video_output(&p.task_id, &video, 9, "")
+            .await
+            .unwrap();
+        let audio_url = format!("http://{address}/audio");
+        p.audio_url = Some(audio_url.clone());
+        super::run_track_pair_inner(&p, &run_spec(&p), &audio_url, &mut false)
+            .await
+            .unwrap();
+        let samples = finish_metered_dash(db, p, rx).await;
+        assert_eq!(samples[0].downloaded_bytes, 9);
+        assert_eq!(samples[0].transfer_bytes, Some(0));
+        assert!(samples.iter().any(|sample| {
+            sample.downloaded_bytes == 9 && sample.transfer_bytes == Some(wire_video)
+        }));
+        let last = samples.last().unwrap();
+        assert_eq!(last.status, 5);
+        assert_eq!(last.downloaded_bytes, 14);
+        assert_eq!(last.transfer_bytes, Some(wire_video + 5));
+        assert!(
+            samples
+                .iter()
+                .all(|sample| { sample.receipt.is_some() && !sample.end_transfer_measurement })
+        );
+    }
+
     /// 与 `run_dash_download_inner` 相同的运行级请求身份。
     fn run_spec(p: &crate::downloader::DownloadParams) -> std::sync::Arc<super::DownloadSpec> {
         std::sync::Arc::new(super::DownloadSpec::new(p.spec.clone()).with_refresher(
@@ -4200,6 +4513,34 @@ mod tests {
             Err(super::DownloadError::Cancelled)
         ));
         assert_eq!(registered, "out.audio.m4a.fdownloading");
+    }
+
+    #[tokio::test]
+    async fn resumed_audio_publication_preserves_replacement_and_partial() {
+        let dir = scratch_dir("audio_replaced");
+        let db = dash_db(&dir).await;
+        let p = dash_params(
+            "http://localhost/video",
+            &dir,
+            &db,
+            std::sync::Arc::new(crate::intercept::NoopInterceptor),
+            true,
+        );
+        let dest = dir.join("out.audio.m4a");
+        let temp = dir.join("out.audio.m4a.fdownloading");
+        db.record_audio_output(&p.task_id, "out.audio.m4a")
+            .await
+            .unwrap();
+        std::fs::write(&dest, b"replacement").unwrap();
+        std::fs::write(&temp, b"track").unwrap();
+        assert!(
+            super::finalize_track_rename(&p, &temp, &dest, super::DashTrack::Audio, None, 5, "")
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(dest).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(temp).unwrap(), b"track");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -4473,6 +4814,143 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dash_private_staging_ignores_same_named_external_partials() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let save = tempfile::tempdir()?;
+        let container = std::fs::File::open(data.path())?;
+        let workspace = fluxdown_storage_guard::Workspace::bind(data.path(), &container)?;
+        let (db, _guard) = crate::db::Db::open_in_container(data.path(), workspace).await?;
+        let url = "http://127.0.0.1:1/m.mpd";
+        let p = dash_params(url, save.path(), &db, crate::intercept::noop(), false);
+        db.insert_task(&p.task_id, url, "out.mp4", &p.save_dir, 0, 0, "", "", "", 0)
+            .await?;
+        p.cancel_token.cancel();
+        let video = save.path().join("out.mp4");
+        let audio = super::build_audio_path(&video);
+        for (role, dest) in [(DashTrack::Video, video), (DashTrack::Audio, audio)] {
+            let public = std::path::PathBuf::from(format!("{}{}", dest.display(), super::TEMP_EXT));
+            std::fs::write(&public, b"ALIEN")?;
+            let result = super::download_track(
+                &p,
+                &run_spec(&p),
+                url,
+                &None,
+                &[seg(url, None)],
+                &dest,
+                &mut fresh_progress(),
+                Some(role),
+                role,
+                "",
+            )
+            .await;
+            assert!(matches!(result, Err(super::DownloadError::Cancelled)));
+            let stage = db.stage_path(&p.task_id, public.clone())?;
+            assert!(db.staging().unwrap().contains(&stage)?);
+            assert_eq!(std::fs::metadata(stage)?.len(), 0);
+            assert_eq!(std::fs::read(public)?, b"ALIEN");
+        }
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_binding_dash_rejects_hardlinks_before_resume_reset_or_cleanup() {
+        for resume in [false, true] {
+            let dir = scratch_dir("binding");
+            let db = dash_db(&dir).await;
+            let url = "http://127.0.0.1:1/video";
+            let p = dash_params(url, &dir, &db, crate::intercept::noop(), resume);
+            let dest = dir.join("out.mp4");
+            let temp = dir.join(format!("out.mp4{}", super::TEMP_EXT));
+            let other = dir.join("other");
+            std::fs::write(&other, b"unrelated bytes").unwrap();
+            std::fs::hard_link(&other, &temp).unwrap();
+            let segments = [seg(url, None), seg(url, None)];
+            let mut checkpoint = DashCheckpoint::default();
+            if resume {
+                checkpoint.set(
+                    DashTrack::Video,
+                    TrackProgress::Partial {
+                        idx: 1,
+                        bytes: 3,
+                        fingerprint: segments_fingerprint(&None, &segments),
+                    },
+                );
+                super::save_dash_checkpoint(&p, &checkpoint).await.unwrap();
+            }
+            // A regression must stop before making any request, even without a server.
+            p.cancel_token.cancel();
+            let result = super::download_track(
+                &p,
+                &run_spec(&p),
+                url,
+                &None,
+                &segments,
+                &dest,
+                &mut fresh_progress(),
+                resume.then_some(DashTrack::Video),
+                DashTrack::Video,
+                "",
+            )
+            .await;
+            let retained = std::fs::read(&temp);
+            let unrelated = std::fs::read(&other).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(matches!(
+                result,
+                Err(super::DownloadError::Io(error))
+                    if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+            assert_eq!(retained.unwrap(), b"unrelated bytes");
+            assert_eq!(unrelated, b"unrelated bytes");
+            assert_eq!(super::load_dash_checkpoint(&p).await.unwrap(), checkpoint);
+        }
+    }
+
+    #[tokio::test]
+    async fn media_binding_dash_resumes_on_the_verified_handle_without_retaining_the_tail() {
+        let (address, hits) = serve(std::sync::Arc::new(|_| (200, b"next".to_vec()))).await;
+        let dir = scratch_dir("resume_tail");
+        let db = dash_db(&dir).await;
+        let url = format!("http://{address}/m.mpd");
+        let p = dash_params(&url, &dir, &db, crate::intercept::noop(), true);
+        let dest = dir.join("out.mp4");
+        let temp = dir.join(format!("out.mp4{}", super::TEMP_EXT));
+        std::fs::write(&temp, b"first-incomplete-segment").unwrap();
+        let segments = manifest_segments(address);
+        let mut checkpoint = DashCheckpoint::default();
+        checkpoint.set(
+            DashTrack::Video,
+            TrackProgress::Partial {
+                idx: 1,
+                bytes: 5,
+                fingerprint: segments_fingerprint(&None, &segments),
+            },
+        );
+        super::save_dash_checkpoint(&p, &checkpoint).await.unwrap();
+        let (bytes, path) = super::download_track(
+            &p,
+            &run_spec(&p),
+            &url,
+            &None,
+            &segments,
+            &dest,
+            &mut fresh_progress(),
+            Some(DashTrack::Video),
+            DashTrack::Video,
+            "",
+        )
+        .await
+        .unwrap();
+        let output = std::fs::read(path.into_video().unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(bytes, 9);
+        assert_eq!(output, b"firstnext");
+        assert_eq!(hit_targets(&hits), ["/s1.m4s"]);
+    }
+
     #[tokio::test]
     async fn dash_rewrite_keeps_resume_fingerprint() {
         let handler: Handler = std::sync::Arc::new(|request| match request_target(request) {
@@ -4569,13 +5047,336 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dash_site_ua_can_fall_back_on_metadata_or_first_segment() {
-        let uses_site_ua = |request: &str| {
-            request
+    async fn dash_dynamic_manifest_preserves_static_tracks_even_on_fresh_start() {
+        for (resume, kind) in [(false, "dynamic"), (true, " DyNaMiC ")] {
+            let (address, hits) = serve(std::sync::Arc::new(move |_| {
+                let manifest = format!(
+                    r#"<MPD type="{kind}"><Period><AdaptationSet contentType="video">
+                    <Representation id="v"><SegmentList><SegmentURL media="live.m4s"/>
+                    </SegmentList></Representation></AdaptationSet></Period></MPD>"#
+                );
+                (200, manifest.into_bytes())
+            }))
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let db = dash_db(dir.path()).await;
+            let p = dash_params(
+                &format!("http://{address}/m.mpd"),
+                dir.path(),
+                &db,
+                crate::intercept::noop(),
+                resume,
+            );
+            let key = super::dash_resume_key(&p.task_id);
+            let saved = "dash1;v=done:5:ab;a=seg:1:3:cd";
+            db.set_config(&key, saved).await.unwrap();
+            let video = dir.path().join("out.mp4");
+            let audio = dir.path().join("out.audio.m4a.fdownloading");
+            std::fs::write(&video, b"video").unwrap();
+            std::fs::write(&audio, b"old").unwrap();
+
+            super::run_dash_download(p).await;
+
+            let task = db.load_task_by_id("t-dash").await.unwrap().unwrap();
+            assert_eq!(task.status, 4);
+            assert!(
+                task.error_message.contains("type=dynamic"),
+                "{}",
+                task.error_message
+            );
+            assert_eq!(hit_targets(&hits), ["/m.mpd"]);
+            assert_eq!(db.get_config(&key).await.unwrap().as_deref(), Some(saved));
+            assert_eq!(std::fs::read(video).unwrap(), b"video");
+            assert_eq!(std::fs::read(audio).unwrap(), b"old");
+            db.close().await;
+        }
+    }
+
+    const STATIC_PAIR: &[u8] = br#"<MPD type="static"><Period>
+        <AdaptationSet contentType="video"><Representation id="v">
+        <SegmentList><SegmentURL media="video"/></SegmentList>
+        </Representation></AdaptationSet>
+        <AdaptationSet contentType="audio"><Representation id="a">
+        <SegmentList><SegmentURL media="a0"/><SegmentURL media="a1"/></SegmentList>
+        </Representation></AdaptationSet></Period></MPD>"#;
+
+    #[tokio::test]
+    async fn dash_static_reopen_checks_video_before_resuming_audio_and_before_mux()
+    -> anyhow::Result<()> {
+        #[derive(Clone, Copy)]
+        enum Replacement {
+            None,
+            BeforeResume,
+            DuringAudio,
+        }
+
+        for replacement in [
+            Replacement::None,
+            Replacement::BeforeResume,
+            Replacement::DuringAudio,
+        ] {
+            let dir = tempfile::tempdir()?;
+            let video = dir.path().join("out.mp4");
+            let replace = {
+                let video = video.clone();
+                move || {
+                    std::fs::rename(&video, video.with_extension("original"))?;
+                    std::fs::write(&video, b"ALIEN")
+                }
+            };
+            let replace_during_audio = replace.clone();
+            let expired = std::sync::atomic::AtomicBool::new(true);
+            let (address, hits) = serve(std::sync::Arc::new(move |request| {
+                match request_target(request) {
+                    "/m.mpd" => (200, STATIC_PAIR.to_vec()),
+                    "/video" => (200, b"video".to_vec()),
+                    "/a0" => (200, b"audio".to_vec()),
+                    "/a1" if expired.swap(false, std::sync::atomic::Ordering::Relaxed) => {
+                        (403, Vec::new())
+                    }
+                    "/a1" => {
+                        if matches!(replacement, Replacement::DuringAudio) {
+                            replace_during_audio().unwrap();
+                        }
+                        (200, b"tail".to_vec())
+                    }
+                    _ => (404, Vec::new()),
+                }
+            }))
+            .await;
+            let url = format!("http://{address}/m.mpd");
+            let id = "t-dash";
+            let key = super::dash_resume_key(id);
+            let saved = {
+                let db = crate::db::Db::open(dir.path()).await?;
+                db.insert_task(
+                    id,
+                    &url,
+                    "out.mp4",
+                    &dir.path().to_string_lossy(),
+                    0,
+                    0,
+                    "",
+                    "",
+                    "",
+                    0,
+                )
+                .await?;
+                let p = dash_params(
+                    &url,
+                    dir.path(),
+                    &db,
+                    refresh_interceptor(true, Err("audio expired")),
+                    false,
+                );
+                let mut failed_audio = false;
+                let error = super::run_dash_download_inner(&p, None, &mut failed_audio)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    failed_audio && error.to_string().contains("audio expired"),
+                    "{error}"
+                );
+                let saved = db.get_config(&key).await?.unwrap();
+                assert!(saved.starts_with("dash1;v=done:5:"));
+                db.close().await;
+                saved
+            };
+            if matches!(replacement, Replacement::BeforeResume) {
+                replace()?;
+            }
+            let db = crate::db::Db::open(dir.path()).await?;
+            let mut p = dash_params(&url, dir.path(), &db, crate::intercept::noop(), true);
+            p.ffmpeg_path = Some(dir.path().join("no-ffmpeg"));
+            let result = super::run_dash_download_inner(&p, None, &mut false).await;
+            let mut expected = vec!["/m.mpd", "/video", "/a0", "/a1", "/m.mpd"];
+            if !matches!(replacement, Replacement::BeforeResume) {
+                expected.push("/a1");
+            }
+            assert_eq!(hit_targets(&hits), expected);
+            match replacement {
+                Replacement::None => {
+                    let (bytes, output) = result.unwrap();
+                    assert_eq!(bytes, 14);
+                    assert_eq!(std::fs::read(output)?, b"video");
+                    assert_eq!(
+                        std::fs::read(super::build_audio_path(&video))?,
+                        b"audiotail"
+                    );
+                    assert!(db.get_config(&key).await?.is_none());
+                }
+                Replacement::BeforeResume | Replacement::DuringAudio => {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("completed DASH track changed"),
+                        "{error}"
+                    );
+                    assert_eq!(std::fs::read(&video)?, b"ALIEN");
+                    assert_eq!(std::fs::read(video.with_extension("original"))?, b"video");
+                    let retained = db.get_config(&key).await?.unwrap();
+                    if matches!(replacement, Replacement::BeforeResume) {
+                        assert_eq!(retained, saved);
+                        let partial = db.audio_partial_name(id).await?;
+                        assert_eq!(std::fs::read(dir.path().join(partial))?, b"audio");
+                    } else {
+                        let done = DashCheckpoint::parse(&retained).unwrap();
+                        assert_eq!(
+                            done.video_version,
+                            DashCheckpoint::parse(&saved).unwrap().video_version
+                        );
+                        assert!(done.audio_version.is_some());
+                        assert_eq!(
+                            std::fs::read(super::build_audio_path(&video))?,
+                            b"audiotail"
+                        );
+                    }
+                }
+            }
+            db.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dash_expired_mpd_audio_resumes_without_refetching_video_or_audio_prefix() {
+        let handler: Handler = std::sync::Arc::new(|request| match request_target(request) {
+            "/m.mpd" => (200, STATIC_PAIR.to_vec()),
+            "/video" => (200, b"video".to_vec()),
+            "/a0" => (200, b"audio".to_vec()),
+            "/a1" => (403, Vec::new()),
+            _ => (404, Vec::new()),
+        });
+        let (address, hits) = serve(handler).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dash_db(dir.path()).await;
+        for resume in [false, true] {
+            let p = dash_params(
+                &format!("http://{address}/m.mpd"),
+                dir.path(),
+                &db,
+                refresh_interceptor(true, Err("audio expired")),
+                resume,
+            );
+            let mut failed_audio = false;
+            let error = super::run_dash_download_inner(&p, None, &mut failed_audio)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("audio expired"), "{error}");
+            assert!(failed_audio);
+            let checkpoint = super::load_dash_checkpoint(&p).await.unwrap();
+            assert!(matches!(
+                checkpoint.video,
+                Some(TrackProgress::Done { bytes: 5, .. })
+            ));
+            assert!(matches!(
+                checkpoint.audio,
+                Some(TrackProgress::Partial {
+                    idx: 1,
+                    bytes: 5,
+                    ..
+                })
+            ));
+            assert_eq!(std::fs::read(dir.path().join("out.mp4")).unwrap(), b"video");
+            let partial = db.audio_partial_name(&p.task_id).await.unwrap();
+            assert_eq!(std::fs::read(dir.path().join(partial)).unwrap(), b"audio");
+        }
+        assert_eq!(
+            hit_targets(&hits),
+            ["/m.mpd", "/video", "/a0", "/a1", "/m.mpd", "/a1"]
+        );
+        db.close().await;
+    }
+
+    fn use_site_ua(p: &mut crate::downloader::DownloadParams, address: std::net::SocketAddr) {
+        p.client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("dash-ua.test", address)
+            .build()
+            .expect("client");
+        p.spec.site_user_agent_rules = crate::site_user_agent::Rules::parse(
+            r#"[{"domain":"dash-ua.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
+        )
+        .expect("site UA rules");
+    }
+
+    fn uses_site_ua(request: &str) -> bool {
+        request
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("user-agent: Site-UA"))
+    }
+
+    #[tokio::test]
+    async fn dash_site_ua_audio_retry_is_independent_of_completed_video() {
+        let (address, hits) = serve(std::sync::Arc::new(|request| {
+            let probe = request
                 .lines()
-                .any(|line| line.eq_ignore_ascii_case("user-agent: Site-UA"))
-        };
-        for rejected_path in ["/m.mpd", "/track", "/s0.m4s"] {
+                .any(|line| line.eq_ignore_ascii_case("Range: bytes=0-0"));
+            if request_target(request) == "/audio" && !probe {
+                (403, Vec::new())
+            } else {
+                (200, b"video".to_vec())
+            }
+        }))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dash_db(dir.path()).await;
+        let origin = format!("http://dash-ua.test:{}", address.port());
+        let mut p = dash_params(
+            &format!("{origin}/video"),
+            dir.path(),
+            &db,
+            crate::intercept::noop(),
+            false,
+        );
+        use_site_ua(&mut p, address);
+        p.audio_url = Some(format!("{origin}/audio"));
+        p.spec.offline_delivery = Some(Vec::new().into());
+        let original = db.load_task_request_context(&p.task_id).await.unwrap();
+        for resume in [false, true] {
+            p.is_resume = resume;
+            let mut failed_audio = false;
+            let error = super::run_dash_download_inner(&p, None, &mut failed_audio)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("403"), "{error}");
+            assert!(failed_audio);
+            assert_eq!(std::fs::read(dir.path().join("out.mp4")).unwrap(), b"video");
+            assert_eq!(
+                db.load_task_request_context(&p.task_id).await.unwrap(),
+                original
+            );
+        }
+        db.close().await;
+        // The second run trusts the verified offline video. Each audio probe
+        // still starts with the site UA; only its failed data request retries.
+        let raw = hits.lock().unwrap();
+        let mut requests = raw.iter().map(|r| (request_target(r), uses_site_ua(r)));
+        for expected in [
+            ("/video", true),
+            ("/audio", true),
+            ("/video", true),
+            ("/audio", true),
+            ("/audio", false),
+            ("/audio", true),
+            ("/audio", true),
+            ("/audio", false),
+        ] {
+            assert_eq!(requests.next(), Some(expected));
+        }
+        assert_eq!(requests.next(), None);
+    }
+
+    #[tokio::test]
+    async fn dash_site_ua_can_fall_back_on_metadata_or_first_segment() {
+        for (rejected_path, referer, expected_referer) in [
+            (
+                "/m.mpd",
+                "http://page.test/watch",
+                Some("http://page.test/watch"),
+            ),
+            ("/track", "https://page.test/watch", None),
+            ("/s0.m4s", "", None),
+        ] {
             let (address, hits) = serve(std::sync::Arc::new(move |request| {
                 let path = request_target(request);
                 if path == rejected_path && uses_site_ua(request) {
@@ -4597,15 +5398,9 @@ mod tests {
                 crate::intercept::noop(),
                 false,
             );
-            p.client = reqwest::Client::builder()
-                .no_proxy()
-                .resolve("dash-ua.test", address)
-                .build()
-                .expect("client");
-            p.spec.site_user_agent_rules = crate::site_user_agent::Rules::parse(
-                r#"[{"domain":"dash-ua.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
-            )
-            .expect("site UA rules");
+            use_site_ua(&mut p, address);
+            p.spec.referrer = referer.into();
+            p.spec.pins.referrer = true;
             let original = db
                 .load_task_request_context(&p.task_id)
                 .await
@@ -4619,12 +5414,22 @@ mod tests {
                 .await
                 .expect("track probe");
             let ctx = super::request_ctx(&p, &spec, &p.url);
+            let mut file = tokio::fs::File::create(dir.join("segments")).await.unwrap();
+            let mut progress = fresh_progress();
             for path in ["/s0.m4s", "/s1.m4s"] {
-                super::open_segment(&ctx, &format!("{origin}{path}"), None)
-                    .await
-                    .map_err(super::SendFailure::into_error)
-                    .expect("segment");
+                super::transfer_segment(
+                    &ctx,
+                    &format!("{origin}{path}"),
+                    None,
+                    &mut file,
+                    &p.speed_limiter,
+                    &mut progress,
+                )
+                .await
+                .map_err(super::SendFailure::into_error)
+                .expect("segment");
             }
+            drop(file);
 
             let mut expected = vec!["/m.mpd", "/track", "/s0.m4s", "/s1.m4s"];
             let retry_at = expected
@@ -4641,6 +5446,14 @@ mod tests {
             );
             {
                 let raw = hits.lock().expect("hits lock");
+                for request in raw.iter() {
+                    let mut sent = request.lines().filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("referer").then(|| value.trim())
+                    });
+                    assert_eq!(sent.next(), expected_referer);
+                    assert_eq!(sent.next(), None);
+                }
                 assert!(raw[..=retry_at].iter().all(|request| uses_site_ua(request)));
                 assert!(
                     raw[retry_at + 1..]
@@ -4653,6 +5466,112 @@ mod tests {
             db.close().await;
             std::fs::remove_dir_all(&dir).expect("remove DASH fixture directory");
         }
+    }
+
+    #[tokio::test]
+    async fn dash_invalid_data_keeps_first_segment_ua_retry_open() {
+        let (address, hits) = serve_response(|request| {
+            let path = request_target(request);
+            if path == "/wrong" {
+                return b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/9\r\nContent-Length: 2\r\nConnection: close\r\n\r\nXX".to_vec();
+            }
+            if path == "/short" || path == "/long" {
+                let body = if path == "/short" { "X" } else { "XYZ" };
+                return format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-5/9\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+            }
+            if uses_site_ua(request) {
+                return b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+            }
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: Bytes 4-5/*\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_vec()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dash_db(dir.path()).await;
+        let origin = format!("http://dash-ua.test:{}", address.port());
+        let mut p = dash_params(
+            &format!("{origin}/m.mpd"),
+            dir.path(),
+            &db,
+            crate::intercept::noop(),
+            false,
+        );
+        use_site_ua(&mut p, address);
+        let spec = run_spec(&p);
+        let ctx = super::request_ctx(&p, &spec, &p.url);
+        for path in ["/wrong", "/long", "/short", "/valid"] {
+            let output = dir.path().join(&path[1..]);
+            let mut file = tokio::fs::File::create(&output).await.unwrap();
+            let result = super::transfer_segment(
+                &ctx,
+                &format!("{origin}{path}"),
+                Some("4-5"),
+                &mut file,
+                &p.speed_limiter,
+                &mut fresh_progress(),
+            )
+            .await
+            .map_err(super::SendFailure::into_error);
+            tokio::io::AsyncWriteExt::flush(&mut file).await.unwrap();
+            let bytes = std::fs::read(output).unwrap();
+            if path == "/valid" {
+                assert_eq!(result.unwrap(), 2);
+                assert_eq!(bytes, b"OK");
+            } else {
+                assert!(matches!(result, Err(super::DownloadError::Other(_))));
+                match path {
+                    "/wrong" => assert!(bytes.is_empty()),
+                    "/short" => assert_eq!(bytes, b"X"),
+                    _ => assert!(bytes.len() <= 2),
+                }
+            }
+        }
+        assert_eq!(
+            hit_targets(&hits),
+            ["/wrong", "/long", "/short", "/valid", "/valid"]
+        );
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn dash_local_progress_backpressure_yields_to_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dash_db(dir.path()).await;
+        let mut p = dash_params(
+            "http://dash.test/m.mpd",
+            dir.path(),
+            &db,
+            crate::intercept::noop(),
+            false,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        p.progress_tx = tx;
+        p.progress_tx.send(Default::default()).await.unwrap();
+        let spec = run_spec(&p);
+        let ctx = super::request_ctx(&p, &spec, &p.url);
+        let mut state = fresh_progress();
+        state.last_report -= std::time::Duration::from_secs(1);
+        let received = std::sync::atomic::AtomicI64::new(17);
+        let sample = super::report_track_verification(&p, 9, &received, true);
+        tokio::pin!(sample);
+        assert!(futures_util::poll!(&mut sample).is_ready());
+        let report = ctx.report_progress(&mut state);
+        tokio::pin!(report);
+        assert!(futures_util::poll!(&mut report).is_pending());
+        p.cancel_token.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut report),
+            std::task::Poll::Ready(Err(super::DownloadError::Cancelled))
+        ));
+        rx.recv().await.unwrap();
+        super::report_track_verification(&p, 9, &received, false).await;
+        let tail = rx.recv().await.unwrap();
+        assert_eq!(tail.transfer_bytes, Some(17));
+        assert!(tail.end_transfer_measurement);
+        db.close().await;
     }
 
     #[tokio::test]
@@ -4826,23 +5745,34 @@ mod tests {
                 fingerprint: 0x1,
             },
         );
-        assert_eq!(DashCheckpoint::parse(&cp.encode()), cp);
+        cp.video_version = Some(super::PersistentFileVersion::Unix {
+            device: 1,
+            inode: 2,
+            len: 1234,
+            modified: (3, 4),
+            changed: (5, 6),
+        });
+        let encoded = cp.encode().unwrap();
+        assert_eq!(DashCheckpoint::parse(&encoded), Some(cp));
+        assert!(DashCheckpoint::parse(&encoded.replace("done:1234:", "done:1235:")).is_none());
+        assert!(DashCheckpoint::parse(&encoded.replace("seg:7:99:", "done:99:")).is_none());
     }
 
     #[test]
     fn dash_checkpoint_rejects_foreign_or_garbled_values() {
         // 旧版 HLS 检查点("idx:bytes:seq")不是 DASH 检查点,绝不能被解读为进度。
-        assert_eq!(DashCheckpoint::parse("5:1024:0"), DashCheckpoint::default());
-        assert_eq!(DashCheckpoint::parse(""), DashCheckpoint::default());
-        let partly = DashCheckpoint::parse("dash1;v=seg:x:1:2;a=done:5:ff");
-        assert_eq!(partly.video, None);
-        assert_eq!(
-            partly.audio,
-            Some(TrackProgress::Done {
-                bytes: 5,
-                fingerprint: 0xff
-            })
-        );
+        for value in [
+            "5:1024:0",
+            "",
+            "dash1;v=seg:x:1:2;a=done:5:ff",
+            "dash1;v=done:5:ff",
+            "dash1;v=done:5:ff;vv={",
+            "dash1;v=done:5:ff;v=seg:1:5:ff",
+            "dash1;v=seg:1:-1:ff",
+            "dash1;v=seg:0:3:ff",
+        ] {
+            assert!(DashCheckpoint::parse(value).is_none(), "{value}");
+        }
     }
 
     #[test]
@@ -4884,29 +5814,10 @@ mod tests {
             return;
         }
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let temp_dir_path =
-            std::env::temp_dir().join(format!("fluxdown_mux_test_{}_{nanos}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir_path).expect("create temp dir");
-
-        struct ScopedDir(std::path::PathBuf);
-        impl Drop for ScopedDir {
-            fn drop(&mut self) {
-                if let Err(e) = std::fs::remove_dir_all(&self.0)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("failed to clean up test dir: {e}");
-                }
-            }
-        }
-        let _guard = ScopedDir(temp_dir_path.clone());
+        let (_root, db, temp_dir_path) = crate::db::Db::isolated_output().await;
 
         let v_path = temp_dir_path.join("test_v.mp4");
         let a_path = temp_dir_path.join("test_a.wav");
-        let out_path = temp_dir_path.join("out.mp4");
 
         // 1. 生成 0.2 秒的 x264 视频
         let mut gen_v = std::process::Command::new(&ffmpeg_bin);
@@ -4972,16 +5883,16 @@ mod tests {
         // 4. MP4 流复制封装，断言其通过 AAC 回退路径成功输出
         let cancel = tokio_util::sync::CancellationToken::new();
         let res = crate::media_output::copy_to_mp4(
+            &db,
             &v_path,
             Some(&a_path),
-            &out_path,
             100_000,
             &cancel,
             &ffmpeg_bin,
         )
         .await;
-        assert!(res.is_ok(), "MP4 封装必须通过 AAC 回退成功: {res:?}");
-        assert!(out_path.exists(), "产物 out.mp4 必须存在");
+        let file = res.expect("MP4 封装必须通过 AAC 回退成功");
+        let out_path = file.verified_path().await.unwrap().to_owned();
 
         // 5. probe 产物：验证音频轨确实被重编码为 aac
         let probe = std::process::Command::new(&ffmpeg_bin)
@@ -4998,11 +5909,12 @@ mod tests {
         // 6. 验证取消语义：当 cancel_token 取消时，应当返回 Cancelled 且清理产物
         let cancel_tok = tokio_util::sync::CancellationToken::new();
         cancel_tok.cancel();
-        let out_cancelled = temp_dir_path.join("out_cancelled.mp4");
+        drop(file);
+        assert!(!out_path.exists());
         let res_cancelled = crate::media_output::copy_to_mp4(
+            &db,
             &v_path,
             Some(&a_path),
-            &out_cancelled,
             100_000,
             &cancel_tok,
             &ffmpeg_bin,
@@ -5012,21 +5924,20 @@ mod tests {
             matches!(res_cancelled, Err(super::DownloadError::Cancelled)),
             "已取消的调用必须返回 DownloadError::Cancelled: {res_cancelled:?}"
         );
-        assert!(!out_cancelled.exists(), "取消调用的输出文件必须被清理");
+        assert!(!std::fs::read_dir(&temp_dir_path).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".fdremux-")
+        }));
 
         // 7. 测试 audio = None 时正常复制，不走回退
-        let out_video_only = temp_dir_path.join("out_v_only.mp4");
-        let res_v = crate::media_output::copy_to_mp4(
-            &v_path,
-            None,
-            &out_video_only,
-            100_000,
-            &cancel,
-            &ffmpeg_bin,
-        )
-        .await;
-        assert!(res_v.is_ok(), "audio = None 时纯视频封装应成功");
-        assert!(out_video_only.exists(), "out_video_only.mp4 产物应存在");
+        let res_v =
+            crate::media_output::copy_to_mp4(&db, &v_path, None, 100_000, &cancel, &ffmpeg_bin)
+                .await;
+        let video_only = res_v.expect("audio = None 时纯视频封装应成功");
+        assert!(video_only.verified_path().await.unwrap().is_file());
     }
 
     fn no_range_pair_response(request: &str, known_length: bool, body: &str) -> Vec<u8> {
@@ -5234,14 +6145,17 @@ mod tests {
             db.insert_segments(&p.task_id, &[(0, 0, 19)]).await.unwrap();
             db.update_segment_progress(&p.task_id, 0, 13).await.unwrap();
 
+            let mut failed_audio = false;
             let error = super::run_track_pair_inner(
                 &p,
                 &run_spec(&p),
                 &format!("http://{address}/audio"),
-                &mut false,
+                &mut failed_audio,
             )
             .await
             .unwrap_err();
+            assert_eq!(failed_audio, rejected == "/audio");
+            assert_eq!(std::fs::read(video).unwrap(), b"raw video");
             assert!(
                 matches!(&error, super::DownloadError::TrackProbeRejected { status: actual, .. } if *actual == status),
                 "{error}"
@@ -5259,6 +6173,60 @@ mod tests {
             assert_eq!(hit_targets(&hits).last().unwrap(), rejected);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn direct_pair_audio_only_reopen_never_probes_replaced_primary() -> anyhow::Result<()> {
+        let (address, hits) = serve(std::sync::Arc::new(|_| (403, Vec::new()))).await;
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("out.mp4");
+        let url = format!("http://{address}/video");
+        let audio = format!("http://{address}/audio");
+        let db = crate::db::Db::open(dir.path()).await?;
+        let id = "t-dash";
+        db.insert_task(
+            id,
+            &url,
+            "out.mp4",
+            &dir.path().to_string_lossy(),
+            0,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        db.set_task_unattended(id).await?;
+        db.save_audio_url(id, &audio).await?;
+        db.update_task_status(id, 4, "HTTP 403").await?;
+        std::fs::write(&video, b"video")?;
+        db.record_dash_pair_video_output(id, &video, 5, "").await?;
+        assert!(
+            db.reset_offline_delivery(id, 1, &url, &audio, "[]", Some((5, "")))
+                .await?
+        );
+        db.close().await;
+        drop(db);
+        std::fs::rename(&video, dir.path().join("old"))?;
+        std::fs::write(&video, b"other")?;
+        let db = crate::db::Db::open(dir.path()).await?;
+        let mut p = dash_params(&url, dir.path(), &db, crate::intercept::noop(), true);
+        p.audio_url = Some(audio);
+        p.spec.offline_delivery = Some(Vec::new().into());
+        let mut failed_audio = false;
+        let error = super::run_dash_download_inner(&p, None, &mut failed_audio)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("full pair renewal required"),
+            "{error}"
+        );
+        assert!(!failed_audio);
+        assert!(hit_targets(&hits).is_empty());
+        assert_eq!(std::fs::read(video)?, b"other");
+        db.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -5329,19 +6297,43 @@ mod tests {
             LAST_MODIFIED,
             HeaderValue::from_static("Wed, 18 Mar 2026 12:28:19 GMT"),
         );
-        let probe = super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &headers);
+        let probe = super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &headers).unwrap();
         assert_eq!(probe.len, Some(240_334_643));
         assert_eq!(probe.last_modified, "Wed, 18 Mar 2026 12:28:19 GMT");
-        let full_response = super::track_probe_from_headers(StatusCode::OK, &headers);
+        assert!(super::track_probe_from_headers(StatusCode::OK, &headers).is_none());
+        headers.remove(CONTENT_RANGE);
+        let full_response = super::track_probe_from_headers(StatusCode::OK, &headers).unwrap();
         assert_eq!(full_response.len, None);
         assert_eq!(full_response.last_modified, probe.last_modified);
 
         // 全长未知（`*`）不影响服务器时间；无 Last-Modified 时为空串。
         let mut unknown = HeaderMap::new();
         unknown.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-0/*"));
-        let probe = super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &unknown);
+        let probe = super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &unknown).unwrap();
         assert_eq!(probe.len, None);
         assert!(probe.last_modified.is_empty());
+
+        for value in ["bytes 0-1/9", "bytes 0-0/0", "bytes 0-0/+9"] {
+            headers.insert(CONTENT_RANGE, HeaderValue::from_static(value));
+            assert!(
+                super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &headers).is_none()
+            );
+        }
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-0/9"));
+        headers.insert(
+            reqwest::header::CONTENT_LENGTH,
+            HeaderValue::from_static("2"),
+        );
+        assert!(super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &headers).is_none());
+        headers.remove(reqwest::header::CONTENT_LENGTH);
+        headers.insert(
+            reqwest::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        assert!(super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &headers).is_none());
+        headers.remove(reqwest::header::CONTENT_ENCODING);
+        headers.append(CONTENT_RANGE, HeaderValue::from_static("bytes 0-0/99"));
+        assert!(super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &headers).is_none());
     }
 
     #[test]

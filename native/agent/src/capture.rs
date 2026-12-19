@@ -926,6 +926,7 @@ impl CaptureService {
             });
         self.create(spec, Some(torrent_blob_id), unattended, deadline)
             .await
+            .and_then(require_task_id)
     }
 
     pub async fn list(&self) -> Vec<PendingCaptureDto> {
@@ -1146,7 +1147,10 @@ impl CaptureService {
         let id = transaction_id.to_owned();
         tokio::spawn(async move {
             let _work = work;
-            let created = service.create(spec, None, false, deadline).await;
+            let created = service
+                .create(spec, None, false, deadline)
+                .await
+                .and_then(require_task_id);
             let outcome = match &created {
                 Ok(_) => CaptureOutcome::Accepted,
                 Err(error) if error.outcome_unknown(true) => CaptureOutcome::Uncertain,
@@ -1433,25 +1437,40 @@ struct SilentCapture {
     allow_windows: bool,
 }
 
+fn created_task_id(result: &Value) -> Option<&str> {
+    result["taskId"].as_str().filter(|id| !id.trim().is_empty())
+}
+
+fn require_task_id(result: Value) -> Result<Value, CaptureError> {
+    if created_task_id(&result).is_none() {
+        return Err(CaptureError::Daemon(
+            RpcErrorData::dispatch_delivery_uncertain(),
+        ));
+    }
+    Ok(result)
+}
+
 fn record_created(
     receipt: &mut CaptureReceipt,
     index: usize,
     result: Value,
     started: &mut Vec<String>,
 ) {
+    // An unusable reply cannot identify this row, but the daemon may have committed it.
+    let Some(task_id) = created_task_id(&result) else {
+        receipt.unknown += 1;
+        return;
+    };
     receipt.accepted += 1;
-    let task_id = result["taskId"].as_str();
     match result["created"].as_bool() {
         Some(true) => {
             receipt.created_count += 1;
-            if let Some(id) = task_id {
-                started.push(id.to_owned());
-            }
+            started.push(task_id.to_owned());
         }
         Some(false) => {}
         None => receipt.creation_unknown += 1,
     }
-    receipt.task_ids[index] = task_id.map(str::to_owned);
+    receipt.task_ids[index] = Some(task_id.to_owned());
 }
 
 fn finalize_receipt(receipt: &mut CaptureReceipt) {
@@ -2565,6 +2584,129 @@ pub(crate) mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unusable_create_reply_never_starts_or_replays_a_silent_capture() {
+        for reply in [
+            json!({"created": true}),
+            json!({"created": true, "taskId": null}),
+            json!({"created": true, "taskId": 42}),
+            json!({"created": true, "taskId": ""}),
+            json!({"created": true, "taskId": " \t\n"}),
+        ] {
+            let daemon = crate::daemon_client::DaemonClient::answering(move |_| Ok(reply.clone()));
+            let capture = service_with_daemon(json!({"download.silent_download": true}), daemon);
+            let (mut events, _) = capture.events.subscribe_and_snapshot();
+            let super::CaptureSubmission::Quiet {
+                receipt,
+                error: None,
+                ..
+            } = capture
+                .submit_with_receipt(vec![get_capture()], CaptureOrigin::External)
+                .await
+            else {
+                panic!("expected a silent receipt");
+            };
+            assert_eq!(receipt.task_ids, [None]);
+            assert_eq!(receipt.accepted, 0);
+            assert_eq!(receipt.created_count, 0);
+            assert_eq!(receipt.failed_count, 0);
+            assert_eq!(receipt.uncertain_count, 1);
+            assert!(receipt.outcome_unknown && receipt.unsafe_to_replay);
+            assert!(
+                events.try_recv().is_err(),
+                "no task window without a task ID"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_create_reply_preserves_other_batch_slots_and_start_intents() {
+        let replies = std::sync::Mutex::new(
+            [
+                json!({"taskId": "legacy"}),
+                json!({"created": true, "taskId": " "}),
+                json!({"created": false, "taskId": "reused"}),
+                json!({"created": true, "taskId": "new"}),
+            ]
+            .into_iter(),
+        );
+        let daemon = crate::daemon_client::DaemonClient::answering(move |_| {
+            Ok(replies.lock().unwrap().next().expect("one create per row"))
+        });
+        let capture = service_with_daemon(json!({"download.silent_download": true}), daemon);
+        let (mut events, _) = capture.events.subscribe_and_snapshot();
+        let super::CaptureSubmission::Quiet {
+            receipt,
+            error: None,
+            ..
+        } = capture
+            .submit_with_receipt(vec![get_capture(); 4], CaptureOrigin::External)
+            .await
+        else {
+            panic!("expected a silent batch receipt");
+        };
+        assert_eq!(
+            receipt.task_ids,
+            [
+                Some("legacy".to_owned()),
+                None,
+                Some("reused".to_owned()),
+                Some("new".to_owned())
+            ]
+        );
+        assert_eq!(receipt.accepted, 3);
+        assert_eq!(receipt.creation_unknown, 1);
+        assert_eq!(receipt.created_count, 1);
+        assert_eq!(receipt.uncertain_count, 1);
+        assert!(receipt.unsafe_to_replay);
+        assert!(matches!(
+            &events.try_recv().expect("batch notification").event,
+            ServiceEvent::Agent(AgentEvent::CaptureBatchTasksStarted(ids)) if *ids == ["new"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn unusable_create_reply_consumes_confirmation_and_marks_torrent_uncertain() {
+        let daemon = crate::daemon_client::DaemonClient::answering(|_| {
+            Ok(json!({"created": true, "taskId": "  "}))
+        });
+        let capture = service_with_daemon(json!({}), daemon);
+        for explicit_dir in [false, true] {
+            let mut request = get_capture();
+            if !explicit_dir {
+                request.save_dir.clear();
+            }
+            let id = queued_capture(&capture, request).await;
+            let result = capture.resolve(&id, true, false, false, false, None).await;
+            if explicit_dir {
+                assert_eq!(
+                    result.unwrap(),
+                    json!({"accepted": true, "deliveryStatus": "uncertain"})
+                );
+            } else {
+                assert!(result.unwrap_err().outcome_unknown(true));
+            }
+            assert_eq!(
+                capture.statuses(std::slice::from_ref(&id)).await[&id],
+                "uncertain"
+            );
+            assert!(matches!(
+                capture.resolve(&id, true, false, false, false, None).await,
+                Err(CaptureError::NotFound)
+            ));
+        }
+        let error = capture
+            .create_torrent(
+                get_capture(),
+                "blob".to_owned(),
+                Default::default(),
+                super::capture_deadline(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.outcome_unknown(true));
     }
 
     #[tokio::test]

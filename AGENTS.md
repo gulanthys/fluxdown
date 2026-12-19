@@ -21,6 +21,9 @@
 |要查什么|读哪个|
 |---|---|
 |用户决定细则、架构全图、顶层目录树、版本来源|`.omp/knowledge/README.md`|
+|架构原则与验收要求|`.omp/knowledge/architecture.md`|
+|模块职责、接口与依赖矩阵|`.omp/knowledge/modules.md`|
+|下载引擎设计、迁移顺序与检查矩阵|`.omp/knowledge/engine-design/README.md`|
 |桌面原生通知、开发包身份、激活与验证边界|`.omp/knowledge/desktop-notifications.md`|
 |状态码 / DB 表与字段语义、6 种协议、引擎子系统、插件系统、受管组件|`.omp/knowledge/engine.md`|
 |HTTP API 路由与鉴权、agent / cli / nmh / updater、headless env 与路由、本机端口、空闲静默|`.omp/knowledge/hosts-and-api.md`|

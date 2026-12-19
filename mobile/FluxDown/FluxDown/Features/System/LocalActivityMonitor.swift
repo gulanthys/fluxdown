@@ -82,9 +82,7 @@ final class LocalActivityMonitor {
     private func startProbe() {
         probeTask = Task { [weak self] in
             do throws(HostError) {
-                // 本机主机已在运行时复用同一个（目录参数被忽略）。
                 let session = try await FluxBridge.openLocal(
-                    dataDir: LocalPaths.dataDirectory.path,
                     saveDir: LocalPaths.documents.path,
                     deviceName: LocalDevice.name
                 )

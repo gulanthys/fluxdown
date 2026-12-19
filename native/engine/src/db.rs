@@ -1,10 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fs2::FileExt;
 use sqlx::Any;
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::pool::PoolConnection;
@@ -17,6 +15,202 @@ use crate::model::{FileClearState, GroupInfo, MAIN_QUEUE_ID, QueueInfo, SourceBy
 use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 
 mod bt_guard;
+mod webhook_clear;
+
+/// Completion identity captured before a hash job joins the shared read queue.
+/// The digest itself is not part of the result-revision trigger.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HashRevision {
+    pub(crate) result: i64,
+    pub(crate) request: i64,
+    pub(crate) run: String,
+    pub(crate) previous: String,
+}
+
+#[cfg(feature = "bt")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BtMoveFence {
+    pub task: String,
+    pub directory: String,
+    pub name: String,
+    pub run: String,
+    pub revision: i64,
+    pub selection: String,
+    pub priorities: String,
+    pub renames: String,
+    pub receipt: String,
+    pub completed: bool,
+    #[serde(default)]
+    pub flat: Option<String>,
+}
+
+#[cfg(feature = "bt")]
+impl BtMoveFence {
+    async fn locked(tx: &mut sqlx::Transaction<'_, Any>, id: &str) -> Result<Self, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT save_dir,file_name,run_nonce,result_revision,bt_selected_files,
+            bt_file_priorities,bt_file_renames,source_mark_receipt,status FROM tasks
+            WHERE id=$1 AND worker_nonce='' AND file_missing NOT IN (2,3,4)
+            AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(Self {
+            task: id.to_owned(),
+            directory: row.try_get(0)?,
+            name: row.try_get(1)?,
+            run: row.try_get(2)?,
+            revision: row.try_get(3)?,
+            selection: row.try_get(4)?,
+            priorities: row.try_get(5)?,
+            renames: row.try_get(6)?,
+            receipt: row.try_get(7)?,
+            completed: row.try_get::<i32, _>(8)? == 3,
+            flat: sqlx::query_scalar("SELECT value FROM config WHERE key=$1")
+                .bind(crate::bt_downloader::FlatCompletionPaths::config_key(id))
+                .fetch_optional(&mut **tx)
+                .await?,
+        })
+    }
+}
+
+#[cfg(feature = "bt")]
+impl Db {
+    pub(crate) async fn bt_move_fence(&self, id: &str) -> Result<BtMoveFence, DbError> {
+        let mut tx = self.begin_checkpoint_write(id).await?;
+        let fence = BtMoveFence::locked(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(fence)
+    }
+
+    pub(crate) async fn record_bt_move_failure(
+        &self,
+        before: &BtMoveFence,
+        prior: &str,
+        message: &str,
+        encode: impl FnOnce(BtMoveFence) -> Result<String, serde_json::Error>,
+    ) -> Result<(), DbError> {
+        let mut tx = self.begin_checkpoint_write(&before.task).await?;
+        if BtMoveFence::locked(&mut tx, &before.task).await? != *before {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        if before.completed {
+            sqlx::query("UPDATE tasks SET seeding_status=$1,seeding_message=$2,seeding_started_at=0 WHERE id=$3")
+                .bind(crate::bt_seeding::SeedingStopReason::UserStopped.as_i32()).bind(message).bind(&before.task)
+                .execute(&mut *tx).await?;
+        } else {
+            sqlx::query("UPDATE tasks SET status=4,error_message=$1 WHERE id=$2")
+                .bind(message)
+                .bind(&before.task)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mut after = before.clone();
+        after.revision = after
+            .revision
+            .checked_add(1)
+            .ok_or(sqlx::Error::RowNotFound)?;
+        if BtMoveFence::locked(&mut tx, &before.task).await? != after {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        let key = crate::bt_move::journal_key(&before.task);
+        let next = encode(after).map_err(std::io::Error::other)?;
+        let change = sqlx::query("UPDATE config SET value=$1 WHERE key=$2 AND value=$3")
+            .bind(&next)
+            .bind(&key)
+            .bind(prior)
+            .execute(&mut *tx)
+            .await?;
+        if change.rows_affected() != 1
+            || sqlx::query_scalar::<_, String>("SELECT value FROM config WHERE key=$1")
+                .bind(key)
+                .fetch_one(&mut *tx)
+                .await?
+                != next
+        {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Advance the exact journal preimage, optionally deciding the layout in the same commit.
+    pub(crate) async fn advance_bt_move(
+        &self,
+        before: &BtMoveFence,
+        after: Option<&BtMoveFence>,
+        prior: Option<&str>,
+        next: Option<&str>,
+    ) -> Result<(), DbError> {
+        let key = crate::bt_move::journal_key(&before.task);
+        let mut write = self.durable_storage_write().await?;
+        let result=async {
+            let mut tx=write.begin().await?;
+            if self.backend==Backend::Postgres{
+                sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE").bind(&before.task).fetch_one(&mut *tx).await?;
+            }
+            if BtMoveFence::locked(&mut tx,&before.task).await?!=*before{return Err(sqlx::Error::RowNotFound);}
+            let change=match (prior,next){
+                (None,Some(value))=>sqlx::query("INSERT INTO config(key,value) VALUES ($1,$2)").bind(&key).bind(value),
+                (Some(old),Some(value))=>sqlx::query("UPDATE config SET value=$1 WHERE key=$2 AND value=$3").bind(value).bind(&key).bind(old),
+                (Some(old),None)=>sqlx::query("DELETE FROM config WHERE key=$1 AND value=$2").bind(&key).bind(old),
+                (None,None)=>return Err(sqlx::Error::RowNotFound),
+            };
+            if change.execute(&mut *tx).await?.rows_affected()!=1{return Err(sqlx::Error::RowNotFound);}
+            if let Some(after)=after{
+                if before.flat != after.flat {
+                    let updated = sqlx::query("UPDATE config SET value=$1 WHERE key=$2 AND value=$3")
+                        .bind(&after.flat)
+                        .bind(crate::bt_downloader::FlatCompletionPaths::config_key(&before.task))
+                        .bind(&before.flat).execute(&mut *tx).await?;
+                    if updated.rows_affected()!=1{return Err(sqlx::Error::RowNotFound);}
+                }
+                if before.renames != after.renames {
+                    sqlx::query("UPDATE tasks SET bt_file_renames=$1,result_revision=$2 WHERE id=$3")
+                        .bind(&after.renames).bind(after.revision).bind(&before.task).execute(&mut *tx).await?;
+                } else {
+                    sqlx::query("UPDATE tasks SET save_dir=$1,source_mark_receipt=$2,result_revision=$3 WHERE id=$4")
+                        .bind(&after.directory).bind(&after.receipt).bind(after.revision).bind(&before.task).execute(&mut *tx).await?;
+                }
+            }
+            let stored:Option<String>=sqlx::query_scalar("SELECT value FROM config WHERE key=$1")
+                .bind(&key).fetch_optional(&mut *tx).await?;
+            if stored.as_deref()!=next || BtMoveFence::locked(&mut tx,&before.task).await?!=*after.unwrap_or(before){
+                return Err(sqlx::Error::RowNotFound);
+            }
+            tx.commit().await
+        }.await;
+        write.finish(result).await
+    }
+}
+#[cfg(feature = "bt")]
+#[path = "bt_selection_commit.rs"]
+pub(crate) mod bt_selection_commit;
+mod move_prepare;
+mod product;
+pub(crate) use product::ProductAuthorityRequired;
+mod publication;
+pub(crate) use publication::PublicationId;
+pub(crate) mod request_adaptation;
+#[cfg(feature = "plugins")]
+pub(crate) mod resolver_retry;
+mod transaction;
+pub(crate) use transaction::HistoryRetention;
+
+mod fence;
+mod ftp_checkpoint;
+pub(crate) mod retry_cycle;
+mod run_writer;
+pub(crate) use run_writer::RunExit;
+mod segment_writer;
+/// Also protects pending moves when reopening a library without BT support.
+pub const BT_MOVE_JOURNAL_PREFIX: &str = "bt_move_";
+pub(crate) use segment_writer::SegmentWriter;
+mod lease;
+mod startup;
+pub(crate) use lease::acquire_engine_file_lease;
+pub(crate) use startup::{PersistedBoost, StartupClaim};
 #[cfg(any(target_os = "ios", all(test, unix)))]
 mod ios_paths;
 pub use bt_guard::{
@@ -45,6 +239,11 @@ impl Drop for DurableStorageWrite {
 }
 
 impl DurableStorageWrite {
+    async fn finish_restart(mut self) -> Result<(), DbError> {
+        self.restored = self.backend == Backend::Postgres;
+        self.finish(Ok(())).await
+    }
+
     pub(crate) async fn begin(&mut self) -> Result<sqlx::Transaction<'_, Any>, sqlx::Error> {
         use sqlx::Connection as _;
 
@@ -96,8 +295,25 @@ impl SourceChange {
     }
 }
 
+/// Which waiting slots an ordering request is allowed to permute.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueOrderScope {
+    /// The submitted IDs must cover all pending tasks in the queue.
+    #[default]
+    AllPending,
+    /// Only the submitted pending tasks may exchange positions.
+    Selected,
+}
+
 #[derive(Error, Debug)]
 pub enum DbError {
+    #[error("creation commit outcome unknown: {0}")]
+    CreationUnknown(sqlx::Error),
+    #[error("the original batch has already committed")]
+    BatchReplay(String),
+    #[error("the original RSS operation has already committed")]
+    RssReplay { task: String, created: bool },
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
     #[error("unsupported database url: {0}")]
@@ -108,6 +324,23 @@ pub enum DbError {
     WriterLeaseHeld(String),
     #[error("invalid stored configuration: {0}")]
     InvalidConfig(String),
+    #[error("queue deletion outcome unknown for {operation}: {source}")]
+    QueueDeletionUnknown {
+        operation: String,
+        source: sqlx::Error,
+    },
+    #[error("history removal outcome unknown for {operation}: {source}")]
+    HistoryRemovalUnknown {
+        operation: String,
+        source: sqlx::Error,
+    },
+    #[error("completion outcome unknown for {task}: {source}")]
+    CompletionUnknown { task: String, source: sqlx::Error },
+    #[error("removal action outcome unknown for {operation}: {source}")]
+    RemovalActionUnknown {
+        operation: String,
+        source: sqlx::Error,
+    },
     #[error("invalid task activity query: {0}")]
     InvalidActivityQuery(&'static str),
 }
@@ -154,6 +387,8 @@ macro_rules! resume_checkpoint_sql {
             $id,
             ", 'hls_audio_resume_' || ",
             $id,
+            ", 'ftp_resume_' || ",
+            $id,
             "))
              THEN 1 ELSE 0 END"
         )
@@ -192,6 +427,35 @@ pub(crate) struct DeletionFacts {
     /// 任务 → 已登记的衍生产物文件名。
     pub artifacts: HashMap<String, Vec<String>>,
     pub file_owners: DeletionFileOwners,
+}
+
+pub(crate) enum ClearTransition<'a> {
+    Begin(&'a str),
+    Retry {
+        receipt: &'a str,
+        action: &'a str,
+        intent: &'a str,
+    },
+    Abandon {
+        action: &'a str,
+        intent: &'a str,
+        lost: &'a [&'a str],
+    },
+    Finish {
+        removed: bool,
+    },
+}
+
+/// Exact completed output set, including the revision before the next transition.
+pub(crate) struct ClearLayout {
+    pub id: String,
+    pub url: String,
+    pub dir: String,
+    pub primary: String,
+    pub audio: String,
+    pub artifacts: Vec<String>,
+    pub revision: i64,
+    pub receipt: String,
 }
 
 /// 同一条数据库记录中的路径、运行状态与归属，不能分开读取。
@@ -305,9 +569,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
+    file_clear_receipt TEXT NOT NULL DEFAULT '',
+    finalize_receipt TEXT NOT NULL DEFAULT '',
+    adoption_receipt TEXT NOT NULL DEFAULT '',
+    source_mark_receipt TEXT NOT NULL DEFAULT '',
     is_directory INTEGER NOT NULL DEFAULT 0,
     file_hash TEXT NOT NULL DEFAULT '',
     range_verified INTEGER NOT NULL DEFAULT 1,
+    probe_restricted INTEGER NOT NULL DEFAULT 0,
+    initial_http_hint BIGINT NOT NULL DEFAULT 0,
     name_inferred INTEGER NOT NULL DEFAULT 0,
     resp_name TEXT NOT NULL DEFAULT '',
     resp_mime TEXT NOT NULL DEFAULT '',
@@ -316,6 +586,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
     http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
+    offline_audio_only INTEGER NOT NULL DEFAULT 0,
     offline_renewal_revoked INTEGER NOT NULL DEFAULT 0,
     offline_audio_cleanup TEXT NOT NULL DEFAULT '',
     audio_partial_version TEXT NOT NULL DEFAULT '',
@@ -330,6 +601,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     queue_order INTEGER NOT NULL DEFAULT 0,
     uploaded_bytes BIGINT NOT NULL DEFAULT 0,
     uploaded_at_completion BIGINT NOT NULL DEFAULT 0,
+    seed_upload_session TEXT NOT NULL DEFAULT '',
+    download_upload_mark BIGINT NOT NULL DEFAULT 0,
+    seed_upload_mark BIGINT NOT NULL DEFAULT 0,
+    result_revision BIGINT NOT NULL DEFAULT 0,
+    request_revision BIGINT NOT NULL DEFAULT 0,
+    request_automatic INTEGER NOT NULL DEFAULT 0,
+    ed2k_binding TEXT NOT NULL DEFAULT '',
+    run_nonce TEXT NOT NULL DEFAULT '',
+    worker_nonce TEXT NOT NULL DEFAULT '',
     seeding_status INTEGER NOT NULL DEFAULT 0,
     seeding_message TEXT NOT NULL DEFAULT '',
     seeding_started_at INTEGER NOT NULL DEFAULT 0,
@@ -348,6 +628,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     bt_file_renames TEXT NOT NULL DEFAULT '',
     bt_web_seeds TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS seed_watermarks (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session TEXT NOT NULL,
+    mark BIGINT NOT NULL CHECK(mark >= 0),
+    PRIMARY KEY(task_id, session)
+);
 CREATE TABLE IF NOT EXISTS task_segments (
     task_id TEXT NOT NULL,
     segment_index INTEGER NOT NULL,
@@ -357,9 +643,189 @@ CREATE TABLE IF NOT EXISTS task_segments (
     PRIMARY KEY (task_id, segment_index),
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS output_publications (
+    operation TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL UNIQUE,
+    worker_nonce TEXT NOT NULL,
+    old_dir TEXT NOT NULL,
+    old_name TEXT NOT NULL,
+    old_revision BIGINT NOT NULL,
+    old_request BIGINT NOT NULL,
+    manifest TEXT NOT NULL,
+    committed INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS config (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS startup_claim (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    claim TEXT NOT NULL,
+    plan TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS queue_deletion_receipts (
+    operation_id TEXT PRIMARY KEY,
+    queue_id TEXT NOT NULL,
+    members TEXT NOT NULL,
+    config_revision TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_mark_intents (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL,
+    prior TEXT NOT NULL,
+    digests TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS request_adaptation_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    run_nonce TEXT NOT NULL,
+    request_revision BIGINT NOT NULL,
+    action INTEGER NOT NULL,
+    saved INTEGER NOT NULL CHECK (saved IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS resolver_retry_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    result_revision BIGINT NOT NULL,
+    previous_run TEXT NOT NULL,
+    resolver TEXT NOT NULL,
+    queue_id TEXT NOT NULL,
+    queue_revision BIGINT NOT NULL,
+    admitted INTEGER NOT NULL CHECK (admitted IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS move_prepare_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    prepared INTEGER NOT NULL CHECK (prepared IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS removal_view (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    revision BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS removal_observations (
+    member_id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    result TEXT NOT NULL CHECK (result IN ('absent','returned'))
+);
+CREATE TABLE IF NOT EXISTS removal_actions (
+    action_id TEXT PRIMARY KEY,
+    intent TEXT NOT NULL,
+    result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS removal_plans (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE RESTRICT,
+    operation_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    task_revision BIGINT NOT NULL,
+    run_nonce TEXT NOT NULL,
+    prior_status INTEGER NOT NULL,
+    save_dir TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    members BIGINT NOT NULL,
+    deferred_count BIGINT NOT NULL DEFAULT -1,
+    keep_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS removal_deferred (
+    task_id TEXT NOT NULL REFERENCES removal_plans(task_id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL UNIQUE,
+    save_dir TEXT NOT NULL,
+    name TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (task_id,save_dir,name)
+);
+CREATE TABLE IF NOT EXISTS removal_steps (
+    operation_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    member_id TEXT NOT NULL UNIQUE,
+    ordinal BIGINT NOT NULL,
+    evidence TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('pending','in_flight','removed')),
+    PRIMARY KEY (operation_id,task_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS task_removal_facts (
+    operation_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    prior_status INTEGER NOT NULL,
+    result_revision BIGINT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (operation_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS task_removal_by_task ON task_removal_facts(task_id,result_revision);
+CREATE TABLE IF NOT EXISTS shared_cleanup_batches (
+    operation_id TEXT PRIMARY KEY,
+    deleted_tasks TEXT NOT NULL,
+    member_count BIGINT NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS shared_cleanup_members (
+    operation_id TEXT NOT NULL REFERENCES shared_cleanup_batches(operation_id),
+    member_id TEXT NOT NULL UNIQUE,
+    save_dir TEXT NOT NULL,
+    name TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('pending','in_flight','removed','retained','transferred','stopped_unknown')),
+    revision BIGINT NOT NULL,
+    PRIMARY KEY (operation_id, save_dir, name)
+);
+CREATE TABLE IF NOT EXISTS history_retained_checkpoints (
+    operation_id TEXT NOT NULL REFERENCES shared_cleanup_batches(operation_id),
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (operation_id,key)
+);
+CREATE TABLE IF NOT EXISTS missing_policy (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    revision BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_observations (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    result_revision BIGINT NOT NULL,
+    request_revision BIGINT NOT NULL,
+    evidence TEXT NOT NULL,
+    all_absent INTEGER NOT NULL,
+    audio TEXT NOT NULL,
+    artifacts TEXT NOT NULL,
+    source TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS missing_candidates (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL UNIQUE,
+    policy_revision BIGINT NOT NULL,
+    result_revision BIGINT NOT NULL,
+    request_revision BIGINT NOT NULL,
+    save_dir TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    parents TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_retry_cycles (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle TEXT NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 0,
+    auto_used BIGINT NOT NULL DEFAULT 0,
+    intercept_used BIGINT NOT NULL DEFAULT 0,
+    routes INTEGER NOT NULL DEFAULT 0,
+    blocked INTEGER NOT NULL DEFAULT 0,
+    recording INTEGER NOT NULL DEFAULT 0,
+    charged_failure BIGINT NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS retry_cycle_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    cycle TEXT NOT NULL,
+    revision BIGINT NOT NULL,
+    failure BIGINT NOT NULL,
+    request BIGINT NOT NULL,
+    intent TEXT NOT NULL,
+    decision INTEGER NOT NULL CHECK (decision IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS history_removal_decisions (
+    operation_id TEXT PRIMARY KEY,
+    intent TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    result_revision BIGINT NOT NULL,
+    decision TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS torrent_files (
     task_id TEXT PRIMARY KEY,
@@ -380,7 +846,10 @@ CREATE TABLE IF NOT EXISTS queues (
     schedule_enabled INTEGER NOT NULL DEFAULT 0,
     schedule_start TEXT NOT NULL DEFAULT '',
     schedule_stop TEXT NOT NULL DEFAULT '',
-    schedule_days INTEGER NOT NULL DEFAULT 127
+    schedule_days INTEGER NOT NULL DEFAULT 127,
+    schedule_through BIGINT NOT NULL DEFAULT -1,
+    control_revision BIGINT NOT NULL DEFAULT 0,
+    control_pending TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_task_segments_task_id ON task_segments(task_id);
 CREATE TABLE IF NOT EXISTS ed2k_blocks (
@@ -409,6 +878,7 @@ CREATE TABLE IF NOT EXISTS task_groups (
     source_url TEXT NOT NULL DEFAULT '',
     save_dir TEXT NOT NULL DEFAULT '',
     base_dir TEXT NOT NULL DEFAULT '',
+    creation_receipt TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS link_devices (
@@ -471,11 +941,38 @@ CREATE TABLE IF NOT EXISTS rss_items (
     enclosure_type TEXT NOT NULL DEFAULT '',
     fetch_failures INTEGER NOT NULL DEFAULT 0,
     retry_after INTEGER NOT NULL DEFAULT 0,
+    download_claim TEXT NOT NULL DEFAULT '',
+    download_receipt TEXT NOT NULL DEFAULT '',
+    compacted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (source_id, guid),
     FOREIGN KEY (source_id) REFERENCES rss_sources(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_rss_items_source ON rss_items(source_id, pub_date);
 CREATE INDEX IF NOT EXISTS idx_rss_items_episode ON rss_items(source_id, episode_key);
+CREATE TABLE IF NOT EXISTS webhook_history (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    generation BIGINT NOT NULL CHECK(generation>=0),
+    accepted BIGINT NOT NULL DEFAULT 0,
+    retired BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS webhook_grants (
+    subject TEXT PRIMARY KEY,
+    library_id TEXT NOT NULL,
+    grant_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS webhook_decisions (
+    operation_id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    generation BIGINT NOT NULL,
+    decision INTEGER NOT NULL CHECK(decision IN (0,1,2)),
+    acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS webhook_pending ON webhook_decisions(grant_id) WHERE acknowledged=0;
+CREATE TABLE IF NOT EXISTS webhook_receipts (
+    delivery_id TEXT PRIMARY KEY,
+    generation BIGINT NOT NULL,
+    position BIGINT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     delivery_id TEXT PRIMARY KEY,
     timestamp_ms INTEGER NOT NULL DEFAULT 0,
@@ -536,6 +1033,20 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS torrent_attachment_receipts (
+    attachment_hash TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_torrent_attachment_created ON torrent_attachment_receipts(created_at);
+CREATE TABLE IF NOT EXISTS task_creation_roots (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    directory TEXT NOT NULL, stamp TEXT NOT NULL,
+    reuse_dir TEXT NOT NULL, reuse_stamp TEXT NOT NULL,
+    route_stamps TEXT NOT NULL DEFAULT '',
+    creation_operation TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS creation_root_directory ON task_creation_roots(directory);
 -- BT 防吸血（bt_guard）：过滤条目 / strike / 账本 / 事件环（语义见 bt_guard 模块）。
 -- 新表一律 CREATE IF NOT EXISTS：旧库升级即建，无需列迁移。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
@@ -623,9 +1134,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
+    file_clear_receipt TEXT NOT NULL DEFAULT '',
+    finalize_receipt TEXT NOT NULL DEFAULT '',
+    adoption_receipt TEXT NOT NULL DEFAULT '',
+    source_mark_receipt TEXT NOT NULL DEFAULT '',
     is_directory INTEGER NOT NULL DEFAULT 0,
     file_hash TEXT NOT NULL DEFAULT '',
     range_verified INTEGER NOT NULL DEFAULT 1,
+    probe_restricted INTEGER NOT NULL DEFAULT 0,
+    initial_http_hint BIGINT NOT NULL DEFAULT 0,
     name_inferred INTEGER NOT NULL DEFAULT 0,
     resp_name TEXT NOT NULL DEFAULT '',
     resp_mime TEXT NOT NULL DEFAULT '',
@@ -634,6 +1151,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
     http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
+    offline_audio_only INTEGER NOT NULL DEFAULT 0,
     offline_renewal_revoked INTEGER NOT NULL DEFAULT 0,
     offline_audio_cleanup TEXT NOT NULL DEFAULT '',
     audio_partial_version TEXT NOT NULL DEFAULT '',
@@ -648,6 +1166,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     queue_order INTEGER NOT NULL DEFAULT 0,
     uploaded_bytes BIGINT NOT NULL DEFAULT 0,
     uploaded_at_completion BIGINT NOT NULL DEFAULT 0,
+    seed_upload_session TEXT NOT NULL DEFAULT '',
+    download_upload_mark BIGINT NOT NULL DEFAULT 0,
+    seed_upload_mark BIGINT NOT NULL DEFAULT 0,
+    result_revision BIGINT NOT NULL DEFAULT 0,
+    request_revision BIGINT NOT NULL DEFAULT 0,
+    request_automatic INTEGER NOT NULL DEFAULT 0,
+    ed2k_binding TEXT NOT NULL DEFAULT '',
+    run_nonce TEXT NOT NULL DEFAULT '',
+    worker_nonce TEXT NOT NULL DEFAULT '',
     seeding_status INTEGER NOT NULL DEFAULT 0,
     seeding_message TEXT NOT NULL DEFAULT '',
     seeding_started_at INTEGER NOT NULL DEFAULT 0,
@@ -666,6 +1193,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     bt_file_renames TEXT NOT NULL DEFAULT '',
     bt_web_seeds TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS seed_watermarks (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session TEXT NOT NULL,
+    mark BIGINT NOT NULL CHECK(mark >= 0),
+    PRIMARY KEY(task_id, session)
+);
 CREATE TABLE IF NOT EXISTS task_segments (
     task_id TEXT NOT NULL,
     segment_index INTEGER NOT NULL,
@@ -675,9 +1208,189 @@ CREATE TABLE IF NOT EXISTS task_segments (
     PRIMARY KEY (task_id, segment_index),
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS output_publications (
+    operation TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL UNIQUE,
+    worker_nonce TEXT NOT NULL,
+    old_dir TEXT NOT NULL,
+    old_name TEXT NOT NULL,
+    old_revision BIGINT NOT NULL,
+    old_request BIGINT NOT NULL,
+    manifest TEXT NOT NULL,
+    committed INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS config (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS startup_claim (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    claim TEXT NOT NULL,
+    plan TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS queue_deletion_receipts (
+    operation_id TEXT PRIMARY KEY,
+    queue_id TEXT NOT NULL,
+    members TEXT NOT NULL,
+    config_revision TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_mark_intents (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL,
+    prior TEXT NOT NULL,
+    digests TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS request_adaptation_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    run_nonce TEXT NOT NULL,
+    request_revision BIGINT NOT NULL,
+    action INTEGER NOT NULL,
+    saved INTEGER NOT NULL CHECK (saved IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS resolver_retry_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    result_revision BIGINT NOT NULL,
+    previous_run TEXT NOT NULL,
+    resolver TEXT NOT NULL,
+    queue_id TEXT NOT NULL,
+    queue_revision BIGINT NOT NULL,
+    admitted INTEGER NOT NULL CHECK (admitted IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS move_prepare_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    prepared INTEGER NOT NULL CHECK (prepared IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS removal_view (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    revision BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS removal_observations (
+    member_id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    result TEXT NOT NULL CHECK (result IN ('absent','returned'))
+);
+CREATE TABLE IF NOT EXISTS removal_actions (
+    action_id TEXT PRIMARY KEY,
+    intent TEXT NOT NULL,
+    result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS removal_plans (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE RESTRICT,
+    operation_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    task_revision BIGINT NOT NULL,
+    run_nonce TEXT NOT NULL,
+    prior_status INTEGER NOT NULL,
+    save_dir TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    members BIGINT NOT NULL,
+    deferred_count BIGINT NOT NULL DEFAULT -1,
+    keep_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS removal_deferred (
+    task_id TEXT NOT NULL REFERENCES removal_plans(task_id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL UNIQUE,
+    save_dir TEXT NOT NULL,
+    name TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (task_id,save_dir,name)
+);
+CREATE TABLE IF NOT EXISTS removal_steps (
+    operation_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    member_id TEXT NOT NULL UNIQUE,
+    ordinal BIGINT NOT NULL,
+    evidence TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('pending','in_flight','removed')),
+    PRIMARY KEY (operation_id,task_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS task_removal_facts (
+    operation_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    prior_status INTEGER NOT NULL,
+    result_revision BIGINT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (operation_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS task_removal_by_task ON task_removal_facts(task_id,result_revision);
+CREATE TABLE IF NOT EXISTS shared_cleanup_batches (
+    operation_id TEXT PRIMARY KEY,
+    deleted_tasks TEXT NOT NULL,
+    member_count BIGINT NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS shared_cleanup_members (
+    operation_id TEXT NOT NULL REFERENCES shared_cleanup_batches(operation_id),
+    member_id TEXT NOT NULL UNIQUE,
+    save_dir TEXT NOT NULL,
+    name TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('pending','in_flight','removed','retained','transferred','stopped_unknown')),
+    revision BIGINT NOT NULL,
+    PRIMARY KEY (operation_id, save_dir, name)
+);
+CREATE TABLE IF NOT EXISTS history_retained_checkpoints (
+    operation_id TEXT NOT NULL REFERENCES shared_cleanup_batches(operation_id),
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (operation_id,key)
+);
+CREATE TABLE IF NOT EXISTS missing_policy (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    revision BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_observations (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    result_revision BIGINT NOT NULL,
+    request_revision BIGINT NOT NULL,
+    evidence TEXT NOT NULL,
+    all_absent INTEGER NOT NULL,
+    audio TEXT NOT NULL,
+    artifacts TEXT NOT NULL,
+    source TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS missing_candidates (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL UNIQUE,
+    policy_revision BIGINT NOT NULL,
+    result_revision BIGINT NOT NULL,
+    request_revision BIGINT NOT NULL,
+    save_dir TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    parents TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_retry_cycles (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle TEXT NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 0,
+    auto_used BIGINT NOT NULL DEFAULT 0,
+    intercept_used BIGINT NOT NULL DEFAULT 0,
+    routes INTEGER NOT NULL DEFAULT 0,
+    blocked INTEGER NOT NULL DEFAULT 0,
+    recording INTEGER NOT NULL DEFAULT 0,
+    charged_failure BIGINT NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS retry_cycle_decisions (
+    operation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    cycle TEXT NOT NULL,
+    revision BIGINT NOT NULL,
+    failure BIGINT NOT NULL,
+    request BIGINT NOT NULL,
+    intent TEXT NOT NULL,
+    decision INTEGER NOT NULL CHECK (decision IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS history_removal_decisions (
+    operation_id TEXT PRIMARY KEY,
+    intent TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    result_revision BIGINT NOT NULL,
+    decision TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS torrent_files (
     task_id TEXT PRIMARY KEY,
@@ -698,7 +1411,10 @@ CREATE TABLE IF NOT EXISTS queues (
     schedule_enabled INTEGER NOT NULL DEFAULT 0,
     schedule_start TEXT NOT NULL DEFAULT '',
     schedule_stop TEXT NOT NULL DEFAULT '',
-    schedule_days INTEGER NOT NULL DEFAULT 127
+    schedule_days INTEGER NOT NULL DEFAULT 127,
+    schedule_through BIGINT NOT NULL DEFAULT -1,
+    control_revision BIGINT NOT NULL DEFAULT 0,
+    control_pending TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_task_segments_task_id ON task_segments(task_id);
 CREATE TABLE IF NOT EXISTS ed2k_blocks (
@@ -727,6 +1443,7 @@ CREATE TABLE IF NOT EXISTS task_groups (
     source_url TEXT NOT NULL DEFAULT '',
     save_dir TEXT NOT NULL DEFAULT '',
     base_dir TEXT NOT NULL DEFAULT '',
+    creation_receipt TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS link_devices (
@@ -789,11 +1506,38 @@ CREATE TABLE IF NOT EXISTS rss_items (
     enclosure_type TEXT NOT NULL DEFAULT '',
     fetch_failures BIGINT NOT NULL DEFAULT 0,
     retry_after BIGINT NOT NULL DEFAULT 0,
+    download_claim TEXT NOT NULL DEFAULT '',
+    download_receipt TEXT NOT NULL DEFAULT '',
+    compacted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (source_id, guid),
     FOREIGN KEY (source_id) REFERENCES rss_sources(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_rss_items_source ON rss_items(source_id, pub_date);
 CREATE INDEX IF NOT EXISTS idx_rss_items_episode ON rss_items(source_id, episode_key);
+CREATE TABLE IF NOT EXISTS webhook_history (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    generation BIGINT NOT NULL CHECK(generation>=0),
+    accepted BIGINT NOT NULL DEFAULT 0,
+    retired BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS webhook_grants (
+    subject TEXT PRIMARY KEY,
+    library_id TEXT NOT NULL,
+    grant_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS webhook_decisions (
+    operation_id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    generation BIGINT NOT NULL,
+    decision INTEGER NOT NULL CHECK(decision IN (0,1,2)),
+    acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS webhook_pending ON webhook_decisions(grant_id) WHERE acknowledged=0;
+CREATE TABLE IF NOT EXISTS webhook_receipts (
+    delivery_id TEXT PRIMARY KEY,
+    generation BIGINT NOT NULL,
+    position BIGINT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     delivery_id TEXT PRIMARY KEY,
     timestamp_ms BIGINT NOT NULL DEFAULT 0,
@@ -853,6 +1597,20 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS torrent_attachment_receipts (
+    attachment_hash TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_torrent_attachment_created ON torrent_attachment_receipts(created_at);
+CREATE TABLE IF NOT EXISTS task_creation_roots (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    directory TEXT NOT NULL, stamp TEXT NOT NULL,
+    reuse_dir TEXT NOT NULL, reuse_stamp TEXT NOT NULL,
+    route_stamps TEXT NOT NULL DEFAULT '',
+    creation_operation TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS creation_root_directory ON task_creation_roots(directory);
 -- BT 防吸血（语义见 SQLITE_SCHEMA；字节列 BYTEA）。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
     id BIGINT PRIMARY KEY,
@@ -931,99 +1689,123 @@ const POSTGRES_ENGINE_ADVISORY_LOCK: i64 = 0x464C_5558_444F_574E_i64;
 
 /// 引擎唯一写入者租约。必须与 [`Db`] 一起保留到引擎完全关闭。
 pub struct EngineWriteGuard {
-    file: File,
-    postgres_connection: Option<tokio::sync::Mutex<PoolConnection<Any>>>,
+    lease: Arc<WriterLease>,
+}
+
+struct WriterLease {
+    workspace_lock: lease::HeldLock,
+    staging: Option<fluxdown_storage_guard::Workspace>,
+    database_lock: Option<lease::HeldLock>,
+    binding: Option<fluxdown_storage_guard::LibraryBinding>,
+    postgres_connection: Option<tokio::sync::Mutex<sqlx::AnyConnection>>,
+    workspace_scope: Option<Arc<fluxdown_storage_guard::ScopeLease>>,
+    // Last field: channel closure follows disposal of both filesystem locks.
+    released: tokio::sync::watch::Sender<()>,
 }
 
 impl std::fmt::Debug for EngineWriteGuard {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("EngineWriteGuard")
-            .field("postgres", &self.postgres_connection.is_some())
+            .field("postgres", &self.lease.postgres_connection.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl EngineWriteGuard {
+    pub(crate) fn release_observer(&self) -> tokio::sync::watch::Receiver<()> {
+        self.lease.released.subscribe()
+    }
+
     /// 校验写入者租约仍然有效，供宿主定期心跳调用。
     ///
     /// PostgreSQL 的 advisory lock 寿命等于持锁连接的寿命；连接被 LB/NAT/主备切换
-    /// 断掉后，另一个实例即可拿到锁而本实例毫不知情。在持锁会话上重入加锁：
-    /// 连接已断则 SQL 直接报错，会话仍在则重入成功（随即解一次锁保持计数平衡）。
-    /// SQLite 后端的文件锁由内核随进程持有，无需校验。
+    /// 断掉后，另一个实例即可拿到锁。只查询原会话持有的锁，禁止心跳重新取得已失去的锁。
+    /// SQLite 的注册成员还须与原始目录及文件句柄一致。
     pub async fn verify_lease(&self) -> Result<(), DbError> {
-        let Some(connection) = &self.postgres_connection else {
+        self.verify_files()?;
+        let Some(connection) = &self.lease.postgres_connection else {
             return Ok(());
         };
         let mut connection = connection.lock().await;
-        let still_held = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
-            .bind(POSTGRES_ENGINE_ADVISORY_LOCK)
-            .fetch_one(&mut **connection)
-            .await?;
+        let still_held = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted
+            AND mode='ExclusiveLock' AND pid=pg_backend_pid() AND objsubid=1
+            AND classid=($1::bigint >> 32)::oid AND objid=($1::bigint & 4294967295)::oid)",
+        )
+        .bind(POSTGRES_ENGINE_ADVISORY_LOCK)
+        .fetch_one(&mut *connection)
+        .await?;
         if !still_held {
             return Err(DbError::WriterLeaseHeld(
                 "PostgreSQL advisory lock lost".to_owned(),
             ));
         }
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(POSTGRES_ENGINE_ADVISORY_LOCK)
-            .execute(&mut **connection)
-            .await?;
         Ok(())
     }
 }
 
-impl Drop for EngineWriteGuard {
-    fn drop(&mut self) {
-        if let Err(error) = FileExt::unlock(&self.file) {
-            // Closing the file releases the lease even if explicit unlocking fails.
-            crate::logger::report_warning("database", "unlock engine writer lease", &error);
-        }
-    }
-}
-
+// File handles own the locks until close. In particular, transferring the library
+// handle into a workspace guard must not explicitly unlock it during handoff.
 pub(crate) fn sqlite_url(path: &Path) -> String {
-    format!(
-        "sqlite:{}?mode=rwc",
-        path.to_string_lossy().replace('\\', "/")
-    )
+    let path = path.to_string_lossy();
+    let mut url = String::with_capacity(path.len() + 16);
+    url.push_str("sqlite:");
+    for ch in path.chars() {
+        match ch {
+            '%' => url.push_str("%25"),
+            '?' => url.push_str("%3F"),
+            '#' => url.push_str("%23"),
+            '\\' if cfg!(windows) => url.push('/'),
+            '\n' => url.push_str("%0A"),
+            '\r' => url.push_str("%0D"),
+            '\t' => url.push_str("%09"),
+            _ => url.push(ch),
+        }
+    }
+    url.push_str("?mode=rwc");
+    url
 }
 
-fn acquire_engine_file_lease(data_dir: &Path) -> Result<EngineWriteGuard, DbError> {
-    std::fs::create_dir_all(data_dir)?;
-    let lock_path: PathBuf = data_dir.join("engine.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    if let Err(error) = file.try_lock_exclusive() {
-        // Windows 上 fs2 返回 ERROR_LOCK_VIOLATION，std 不把它映射为 WouldBlock；
-        // 与 fs2 自身的争用错误码比较才能识别「已有写入者」。
-        let contended = error.kind() == std::io::ErrorKind::WouldBlock
-            || (error.raw_os_error().is_some()
-                && error.raw_os_error() == fs2::lock_contended_error().raw_os_error());
-        if contended {
-            return Err(DbError::WriterLeaseHeld(lock_path.display().to_string()));
-        }
-        return Err(DbError::Io(error));
+#[derive(Clone, Debug)]
+pub(crate) struct AdoptionBinding {
+    nonce: String,
+    directory: String,
+    name: String,
+    result: i64,
+    request: i64,
+    decision: String,
+}
+
+impl AdoptionBinding {
+    pub(crate) fn decision(&self) -> &str {
+        &self.decision
     }
-    Ok(EngineWriteGuard {
-        file,
-        postgres_connection: None,
-    })
+}
+
+pub(crate) struct Adoption<'a> {
+    pub(crate) binding: &'a AdoptionBinding,
+    pub(crate) destination: (&'a str, &'a str),
+    pub(crate) size: i64,
+    pub(crate) hash: &'a str,
+    pub(crate) version: &'a crate::file_hash::PersistentFileVersion,
 }
 
 #[derive(Clone)]
 pub struct Db {
     pool: sqlx::AnyPool,
+    // A worker may outlive its host. Keep the writer lease through the last Db clone.
+    writer: Option<Arc<WriterLease>>,
+    run: Option<Arc<run_writer::Claim>>,
     backend: Backend,
     /// CDN 上传租约已知为空的内存缓存，空闲 peek 据此免读数据库。
     cdn_lease_known_empty: Arc<AtomicBool>,
     activity_lock: Arc<tokio::sync::Mutex<()>>,
     // Serializes a verified link with download finalizers that replace existing files.
     reuse_publication: Arc<tokio::sync::Mutex<()>>,
+    move_prepares: Arc<move_prepare::Reservations>,
+    retry_operations: Arc<retry_cycle::Reservations>,
     pub(crate) intermediate_outputs:
         Arc<crate::download_manager::content_reuse::IntermediateOutputs>,
     pub(crate) moving_outputs: Arc<crate::download_manager::content_reuse::IntermediateOutputs>,
@@ -1032,6 +1814,9 @@ pub struct Db {
     /// 任务整表快照「读库 + 发出」与终态进度帧发出之间的顺序门，见
     /// [`Self::lock_event_order`]。
     event_order_gate: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(feature = "bt")]
+    pub(crate) seed_projection:
+        Arc<tokio::sync::Mutex<Option<Arc<crate::bt_seeding::SeedingManager>>>>,
     /// 下载中任务的速度历史（进度报告器与 daemon 查询共享），见 [`crate::speed_history`]。
     speed_history_live: Arc<crate::speed_history::SpeedHistoryLive>,
 }
@@ -1044,6 +1829,16 @@ pub(crate) struct DashRawVideo {
 }
 
 impl DashRawVideo {
+    pub(crate) fn installed(
+        version: crate::file_hash::PersistentFileVersion,
+        last_modified: &str,
+    ) -> Result<Self, DbError> {
+        Ok(Self {
+            bytes: i64::try_from(version.len()).map_err(std::io::Error::other)?,
+            last_modified: last_modified.to_owned(),
+            version,
+        })
+    }
     pub(crate) fn encode(&self) -> Result<String, DbError> {
         let value = serde_json::to_string(self)
             .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
@@ -1130,7 +1925,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
         queue_id: row.try_get("queue_id").unwrap_or_default(),
         checksum: row.try_get("checksum").unwrap_or_default(),
         ignore_tls_errors: row.try_get::<i32, _>("ignore_tls_errors").unwrap_or(0) != 0,
-        file_missing: matches!(file_state, 1 | 2),
+        file_missing: matches!(file_state, 1 | 2 | 5),
         file_clear_state: match file_state {
             2 => FileClearState::Cleared,
             3 => FileClearState::Pending,
@@ -1197,6 +1992,10 @@ pub struct NewTaskRow<'a> {
     pub name_inferred: bool,
     pub(crate) manifest_singleton: bool,
     pub(crate) fresh_download: bool,
+    // A transfer hint or browser-owned response is not permission to measure its URL.
+    pub(crate) probe_restricted: bool,
+    // Direct GET only: a nonzero input skips probing but does not prove Range.
+    pub(crate) initial_http_hint: i64,
     pub name_explicit: bool,
     pub browser_source: Option<&'a crate::task_edit::BrowserSource>,
     pub save_dir: &'a str,
@@ -1237,6 +2036,150 @@ pub struct NewTaskRow<'a> {
     pub(crate) inline_credentials: Option<&'a crate::auth::AuthProfile>,
 }
 
+/// A completed source held across host I/O and actor queueing.
+#[derive(Debug)]
+pub struct TorrentSourceFence {
+    id: String,
+    directory: String,
+    name: String,
+    queue: String,
+    revision: i64,
+    run: String,
+    parent: std::fs::File,
+    version: crate::file_hash::PersistentFileVersion,
+    file: std::fs::File,
+}
+
+impl TorrentSourceFence {
+    /// Pin a persisted, idle source before reading any bytes.
+    pub async fn acquire(
+        db: &Db,
+        id: &str,
+        directory: &str,
+        name: &str,
+        queue: &str,
+    ) -> Result<Self, DbError> {
+        let path = std::path::Path::new(directory);
+        if !path.is_absolute()
+            || name.contains(['/', '\\', '\0'])
+            || !name.to_ascii_lowercase().ends_with(".torrent")
+        {
+            return Err(DbError::InvalidConfig("invalid torrent source".into()));
+        }
+        let (revision, run): (i64, String) = sqlx::query_as(
+            "SELECT result_revision,run_nonce FROM tasks WHERE id=$1 AND save_dir=$2
+             AND file_name=$3 AND queue_id=$4 AND status=3 AND file_missing=0 AND worker_nonce=''
+             AND lower(url) NOT LIKE 'magnet:%' AND lower(url) NOT LIKE 'torrent-file:%'
+             AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)
+             AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$1)",
+        )
+        .bind(id)
+        .bind(directory)
+        .bind(name)
+        .bind(queue)
+        .fetch_one(db.pool())
+        .await?;
+        let path = path.join(name);
+        let (parent, file, version) = tokio::task::spawn_blocking(move || {
+            let parent = fluxdown_storage_guard::open_directory(
+                path.parent().ok_or(std::io::ErrorKind::InvalidInput)?,
+            )?;
+            let file = fluxdown_storage_guard::open_regular(&path)?;
+            let version = crate::file_hash::PersistentFileVersion::of(&file)?;
+            Ok::<_, std::io::Error>((parent, file, version))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(Self {
+            id: id.into(),
+            directory: directory.into(),
+            name: name.into(),
+            queue: queue.into(),
+            revision,
+            run,
+            parent,
+            file,
+            version,
+        })
+    }
+
+    /// Read from the pinned object, never a second lookup of its path.
+    pub fn reader(&self) -> std::io::Result<std::fs::File> {
+        self.file.try_clone()
+    }
+
+    async fn check(&self, tx: &mut sqlx::Transaction<'_, Any>) -> Result<(), DbError> {
+        let locked = sqlx::query(
+            "UPDATE tasks SET result_revision=result_revision WHERE id=$1 AND save_dir=$2
+             AND file_name=$3 AND queue_id=$4 AND result_revision=$5 AND run_nonce=$6
+             AND status=3 AND file_missing=0 AND worker_nonce=''
+             AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)
+             AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$1)",
+        )
+        .bind(&self.id)
+        .bind(&self.directory)
+        .bind(&self.name)
+        .bind(&self.queue)
+        .bind(self.revision)
+        .bind(&self.run)
+        .execute(&mut **tx)
+        .await?;
+        if locked.rows_affected() != 1 {
+            return Err(std::io::Error::other("torrent source changed").into());
+        }
+        let path = std::path::PathBuf::from(&self.directory);
+        let leaf = path.join(&self.name);
+        let parent = self.parent.try_clone()?;
+        let version = self.version.clone();
+        tokio::task::spawn_blocking(move || {
+            use fluxdown_storage_guard::{identity, open_directory, open_regular};
+            let expected = identity(&parent)?;
+            if expected.1 == 0
+                || identity(&open_directory(&path)?)? != expected
+                || crate::file_hash::PersistentFileVersion::of(&open_regular(&leaf)?)? != version
+            {
+                return Err(std::io::Error::other("torrent source changed"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(())
+    }
+}
+
+const RSS_DECISION_SQL: &str = "SELECT download_claim, download_receipt, task_id FROM rss_items
+    WHERE source_id=$1 AND guid=$2 AND compacted=0";
+
+pub(crate) enum CreationEffect<'a> {
+    Browser(i64),
+    Torrent(&'a TorrentSourceFence),
+    Attachment(&'a str),
+    Html {
+        original: &'a str,
+        revision: i64,
+    },
+    Group {
+        id: &'a str,
+        name: &'a str,
+        receipt: String,
+        source: &'a str,
+        directory: &'a str,
+        base: &'a str,
+    },
+    Rss {
+        source: &'a str,
+        guid: &'a str,
+        task: &'a str,
+        claim: &'a str,
+    },
+    #[cfg(feature = "bt")]
+    Seed {
+        plan: &'a crate::bt_local_seed::LocalSeedPlan,
+        options: crate::bt_local_seed::LocalSeedOptions,
+    },
+}
+
 /// 批量建任务的幂等记录（[`Db::insert_new_tasks`] 与任务行同事务写入）。
 pub struct CreateBatchRecord<'a> {
     pub batch_id: &'a str,
@@ -1254,6 +2197,10 @@ const CREATE_BATCH_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 #[derive(Debug, Clone)]
 pub struct FileTrackingRow {
     pub task_id: String,
+    pub(crate) evidence: String,
+    pub(crate) all_absent: bool,
+    pub(crate) result_revision: i64,
+    pub(crate) request_revision: i64,
     pub save_dir: String,
     pub file_name: String,
     /// 库中当前的「文件已丢失」标志，用于只上报真正的边沿变化。
@@ -1261,6 +2208,14 @@ pub struct FileTrackingRow {
     pub is_directory: bool,
     /// 0/1/5 = 活跃（占用目标路径），3 = 已完成（待探测）。
     pub status: i32,
+}
+
+pub(crate) struct DeliveryObservation {
+    pub evidence: String,
+    pub all_absent: bool,
+    pub artifacts: Vec<String>,
+    pub audio: String,
+    pub source: String,
 }
 
 /// 把 `AnyRow` 映射为 [`GroupInfo`]。
@@ -1501,7 +2456,251 @@ impl Db {
     }
 }
 
+/// Read-only handle to a committed primary member. Dropping the response
+/// releases both the open object and its reservation.
+pub struct DeliveryReader {
+    file: tokio::fs::File,
+    _reservation: crate::temp_file_guard::TempFileGuard,
+}
+
+impl DeliveryReader {
+    /// Compare a local platform handle with the verified delivery while the
+    /// reservation is still held. This does not transfer management rights.
+    pub async fn matches_handle(self, identity: (u64, u64)) -> std::io::Result<bool> {
+        let file = self.file.into_std().await;
+        Ok(fluxdown_storage_guard::identity(&file)? == identity)
+    }
+}
+
+impl tokio::io::AsyncRead for DeliveryReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_read(cx, buf)
+    }
+}
+
 impl Db {
+    pub(crate) async fn prepare_source_mark(
+        &self,
+        id: &str,
+        prior: &str,
+        mut members: Vec<crate::mark_of_the_web::Candidate>,
+    ) -> Result<(String, Vec<crate::mark_of_the_web::Candidate>), DbError> {
+        let (members, digests) = tokio::task::spawn_blocking(move || {
+            let digests = members
+                .iter_mut()
+                .map(crate::mark_of_the_web::Candidate::prepare_mark)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Ok::<_, std::io::Error>((members, serde_json::to_string(&digests)?))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let operation = uuid::Uuid::new_v4().to_string();
+        let mut tx = self.begin_checkpoint_write(id).await?;
+        sqlx::query(
+            "INSERT INTO source_mark_intents(task_id,operation_id,prior,digests)
+             SELECT id,$2,source_mark_receipt,$3 FROM tasks WHERE id=$1 AND status=3
+             AND worker_nonce='' AND source_mark_receipt=$4 AND file_missing=0
+             AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)
+             AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$1)
+             RETURNING task_id",
+        )
+        .bind(id)
+        .bind(&operation)
+        .bind(digests)
+        .bind(prior)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((operation, members))
+    }
+
+    pub(crate) async fn retire_source_mark(
+        &self,
+        id: &str,
+        operation: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM source_mark_intents WHERE task_id=$1 AND operation_id=$2")
+            .bind(id)
+            .bind(operation)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn recover_source_marks(&self) -> Result<(), DbError> {
+        let rows: Vec<(String, String, String, String)> =
+            sqlx::query_as("SELECT task_id,operation_id,prior,digests FROM source_mark_intents")
+                .fetch_all(self.pool())
+                .await?;
+        for (id, operation, prior, digests) in rows {
+            if let Err(error) = self.reconcile_source_mark(&id, &prior, &digests).await {
+                crate::logger::report_warning("db", "reconcile source mark", &error);
+                continue;
+            }
+            self.retire_source_mark(&id, &operation).await?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_source_mark(
+        &self,
+        id: &str,
+        prior: &str,
+        digests: &str,
+    ) -> Result<(), DbError> {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT source_mark_receipt FROM tasks WHERE id=$1")
+                .bind(id)
+                .fetch_optional(self.pool())
+                .await?;
+        if current.as_deref() != Some(prior) {
+            // Already acknowledged or superseded. Never refresh another receipt.
+            return Ok(());
+        }
+        let members = self.source_mark_members(id).await?;
+        let expected: Vec<[u8; 32]> =
+            serde_json::from_str(digests).map_err(std::io::Error::other)?;
+        if members.len() != expected.len() || members.is_empty() {
+            return Err(DbError::InvalidConfig("stale source mark members".into()));
+        }
+        let marked = tokio::task::spawn_blocking(move || {
+            members
+                .into_iter()
+                .zip(expected)
+                .map(|(member, digest)| {
+                    let version = member.reconcile_mark(&digest)?;
+                    Ok((member.path, version))
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        #[cfg(feature = "bt")]
+        if prior.starts_with("torrent:") {
+            let fence = self.bt_move_fence(id).await?;
+            if fence.receipt != prior {
+                return Err(sqlx::Error::RowNotFound.into());
+            }
+            return self.record_torrent_mark(&fence, marked).await;
+        }
+        let versions: Vec<_> = marked.into_iter().map(|(_, version)| version).collect();
+        self.finish_source_mark(id, prior, &versions).await
+    }
+
+    pub(crate) async fn mark_delivery(
+        &self,
+        id: &str,
+        members: Vec<crate::mark_of_the_web::Candidate>,
+        host: String,
+        referrer: String,
+        keep_mtime: bool,
+    ) -> Result<(), DbError> {
+        let prior: String = sqlx::query_scalar(
+            "SELECT source_mark_receipt FROM tasks WHERE id=$1 AND status=3
+             AND worker_nonce='' AND source_mark_receipt LIKE 'ready:%'",
+        )
+        .bind(id)
+        .fetch_one(self.pool())
+        .await?;
+        let mut reservations = Vec::with_capacity(members.len());
+        for member in &members {
+            reservations.push(
+                crate::temp_file_guard::TempFileGuard::acquire(&member.path, "source-mark")
+                    .await
+                    .map_err(std::io::Error::other)?,
+            );
+        }
+        let (members, reservations) = tokio::task::spawn_blocking(move || {
+            for (member, guard) in members.iter().zip(&reservations) {
+                let file = member.open()?;
+                guard.verify_file(&member.path, &file)?;
+            }
+            Ok::<_, std::io::Error>((members, reservations))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let (operation, members) = self.prepare_source_mark(id, &prior, members).await?;
+        if let Some(mark) = crate::mark_of_the_web::spawn_mark_downloaded(
+            members,
+            host,
+            referrer,
+            keep_mtime,
+            reservations,
+        ) {
+            // Only the writer can attest the post-mark version. Sampling the
+            // path again after its handle closed could adopt a later write.
+            let versions = mark.await.map_err(std::io::Error::other)??;
+            if !versions.is_empty() {
+                self.finish_source_mark(id, &prior, &versions).await?;
+            }
+        }
+        self.retire_source_mark(id, &operation).await
+    }
+
+    /// Open only the primary member identified by a current completion receipt.
+    ///
+    /// ```no_run
+    /// # async fn read(db: &fluxdown_engine::db::Db) -> Result<(), fluxdown_engine::db::DbError> {
+    /// let (reader, length) = db.read_delivery("task", "/downloads", "video.mp4").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_delivery(
+        &self,
+        id: &str,
+        directory: &str,
+        name: &str,
+    ) -> Result<(DeliveryReader, u64), DbError> {
+        let stale = || DbError::InvalidConfig("unavailable delivery member".into());
+        if !Path::new(directory).is_absolute() || !crate::intercept::patch::valid_file_name(name) {
+            return Err(stale());
+        }
+        let revision = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT result_revision FROM tasks WHERE id=$1 AND save_dir=$2 AND file_name=$3
+                 AND status=3 AND file_missing=0 AND worker_nonce='' AND source_mark_receipt<>''
+                 AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)
+                 AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$1)",
+            )
+            .bind(id)
+            .bind(directory)
+            .bind(name)
+            .fetch_optional(self.pool())
+        };
+        let expected = revision().await?.ok_or_else(stale)?;
+        let path = Path::new(directory).join(name);
+        let member = self
+            .source_mark_members(id)
+            .await?
+            .into_iter()
+            .find(|member| member.path == path)
+            .ok_or_else(stale)?;
+        let reservation = crate::temp_file_guard::TempFileGuard::acquire(&path, "delivery-read")
+            .await
+            .map_err(std::io::Error::other)?;
+        let (file, length, reservation) = tokio::task::spawn_blocking(move || {
+            let file = member.open()?;
+            reservation.verify_file(&path, &file)?;
+            let length = file.metadata()?.len();
+            Ok::<_, std::io::Error>((file, length, reservation))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        if revision().await? != Some(expected) {
+            return Err(stale());
+        }
+        Ok((
+            DeliveryReader {
+                file: tokio::fs::File::from_std(file),
+                _reservation: reservation,
+            },
+            length,
+        ))
+    }
+
     /// 异步持久化一条源端活动；主键由数据库 sequence 分配，跨重启单调。
     /// 删除中的任务不会产生孤儿行。事务同时执行七日和全库容量清理。
     pub async fn append_task_activity(
@@ -1654,31 +2853,73 @@ impl Db {
 
     /// 在 `dir` 目录下打开（不存在则创建）SQLite 数据库 `flux_down.db`。
     ///
-    /// 桌面 App 的默认持久化路径；服务器端可改用 [`Db::connect`] 按 URL
-    /// 连接 SQLite 或 PostgreSQL。
+    /// The last database clone holds the writer lease. Hosts that monitor
+    /// ownership separately use [`Db::open_exclusive`] or [`Db::open_registered`].
     pub async fn open(dir: &Path) -> Result<Self, DbError> {
-        let db_path = dir.join("flux_down.db");
-        let url = sqlite_url(&db_path);
-        Self::connect(&url).await
+        Self::open_exclusive(dir).await.map(|(db, _guard)| db)
     }
 
     /// 打开 SQLite 数据库并在任何连接或 schema 变更前获取唯一写入者文件租约。
     pub async fn open_exclusive(dir: &Path) -> Result<(Self, EngineWriteGuard), DbError> {
-        let guard = acquire_engine_file_lease(dir)?;
+        Self::open_local_library(dir, None).await
+    }
+
+    /// Open the private library with the native host's pinned staging capability.
+    pub async fn open_in_container(
+        dir: &Path,
+        workspace: fluxdown_storage_guard::Workspace,
+    ) -> Result<(Self, EngineWriteGuard), DbError> {
+        workspace.verify(dir)?;
+        Self::open_local_library(dir, Some(workspace)).await
+    }
+
+    async fn open_local_library(
+        dir: &Path,
+        staging: Option<fluxdown_storage_guard::Workspace>,
+    ) -> Result<(Self, EngineWriteGuard), DbError> {
+        let mut guard = lease::default_library(dir)?;
+        guard.unshared()?.staging = staging;
         let db_path = dir.join("flux_down.db");
         let url = sqlite_url(&db_path);
-        let db = Self::connect_uninitialized(&url).await?;
-        db.init_schema().await?;
+        let (db, guard) = Self::bind_writer(&url, guard).await?;
         #[cfg(any(target_os = "ios", all(test, unix)))]
         ios_paths::migrate(&db, dir).await?;
         Ok((db, guard))
     }
 
-    /// 按连接 URL 打开数据库。
+    /// Open a private in-memory SQLite database. Persistent databases need
+    /// a workspace and a writer lease via [`Db::connect_exclusive`].
     ///
-    /// - `sqlite:/path/to/db?mode=rwc` / `sqlite::memory:` → SQLite
-    /// - `postgres://user:pass@host:5432/db` → PostgreSQL
+    /// ```no_run
+    /// # async fn example() -> Result<(), fluxdown_engine::db::DbError> {
+    /// let db = fluxdown_engine::db::Db::connect("sqlite::memory:").await?;
+    /// db.close().await;
+    /// # Ok(()) }
+    /// ```
     pub async fn connect(url: &str) -> Result<Self, DbError> {
+        if Backend::from_url(url)? != Backend::Sqlite
+            || !matches!(url, "sqlite::memory:" | "sqlite://:memory:")
+        {
+            return Err(DbError::InvalidConfig(
+                "persistent database requires a writer lease".into(),
+            ));
+        }
+        Self::initialize_memory(url).await
+    }
+
+    async fn initialize_memory(url: &str) -> Result<Self, DbError> {
+        let db = Self::connect_pool(url, None).await?;
+        db.init_schema().await?;
+        Ok(db)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn postgres_fixture(url: &str) -> Result<Self, DbError> {
+        if Backend::from_url(url)? != Backend::Postgres {
+            return Err(DbError::InvalidConfig(
+                "expected isolated PostgreSQL fixture".into(),
+            ));
+        }
         let db = Self::connect_uninitialized(url).await?;
         db.init_schema().await?;
         Ok(db)
@@ -1697,30 +2938,125 @@ impl Db {
         url: &str,
         data_dir: &Path,
     ) -> Result<(Self, EngineWriteGuard), DbError> {
-        let mut guard = acquire_engine_file_lease(data_dir)?;
-        let db = Self::connect_uninitialized(url).await?;
-        if db.backend == Backend::Postgres {
-            let mut connection = db.pool.acquire().await?;
-            let acquired = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
-                .bind(POSTGRES_ENGINE_ADVISORY_LOCK)
-                .fetch_one(&mut *connection)
-                .await?;
-            if !acquired {
-                return Err(DbError::WriterLeaseHeld(
-                    "PostgreSQL advisory lock".to_owned(),
+        let guard = match Backend::from_url(url)? {
+            Backend::Sqlite => lease::sqlite(url, data_dir)?,
+            Backend::Postgres => {
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                {
+                    let scope = fluxdown_storage_guard::Registry::managed()?
+                        .acquire(data_dir, fluxdown_storage_guard::Role::Engine)?;
+                    return Self::open_registered(data_dir, Some(url), scope).await;
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                return Err(DbError::InvalidConfig(
+                    "PostgreSQL requires managed storage".into(),
                 ));
             }
-            connection.close_on_drop();
-            guard.postgres_connection = Some(tokio::sync::Mutex::new(connection));
+        };
+        Self::bind_writer(url, guard).await
+    }
+
+    /// Open the SQLite member or PostgreSQL primary assigned to a registered engine host.
+    /// The pool and writer share the original registration until both retire.
+    ///
+    /// ```no_run
+    /// # async fn start(dir: &std::path::Path, scope: fluxdown_storage_guard::ScopeLease) -> Result<(), fluxdown_engine::db::DbError> {
+    /// let (db, writer) = fluxdown_engine::db::Db::open_registered(dir, None, scope).await?;
+    /// writer.verify_lease().await?;
+    /// db.close().await;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_registered(
+        dir: &Path,
+        url: Option<&str>,
+        scope: fluxdown_storage_guard::ScopeLease,
+    ) -> Result<(Self, EngineWriteGuard), DbError> {
+        scope.check_workspace(dir)?;
+        let default;
+        let url = match url {
+            Some(url) => url,
+            None => {
+                default = sqlite_url(&dir.join("flux_down.db"));
+                &default
+            }
+        };
+        if Backend::from_url(url)? == Backend::Postgres {
+            scope.postgres_target()?;
+            let mut guard = acquire_engine_file_lease(dir)?;
+            guard.unshared()?.workspace_scope = Some(Arc::new(scope));
+            return Self::bind_writer(url, guard).await;
         }
-        db.init_schema().await?;
+        let guard = lease::registered_sqlite(url, dir, scope, None)?;
+        Self::bind_writer(url, guard).await
+    }
+
+    /// Open a separately registered SQLite member without transferring workspace
+    /// ownership to its directory. Both fences follow the last pool or writer.
+    ///
+    /// ```no_run
+    /// # async fn open(dir: &std::path::Path, url: &str, work: fluxdown_storage_guard::ScopeLease, member: fluxdown_storage_guard::ScopeLease) -> Result<(), fluxdown_engine::db::DbError> {
+    /// let (db, owner) = fluxdown_engine::db::Db::open_registered_external(dir, url, work, member).await?;
+    /// owner.verify_lease().await?;
+    /// db.close().await;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_registered_external(
+        dir: &Path,
+        url: &str,
+        workspace: fluxdown_storage_guard::ScopeLease,
+        member: fluxdown_storage_guard::ScopeLease,
+    ) -> Result<(Self, EngineWriteGuard), DbError> {
+        workspace.check_external_workspace(dir, &member)?;
+        let guard = lease::registered_sqlite(url, dir, member, Some(workspace))?;
+        Self::bind_writer(url, guard).await
+    }
+
+    async fn bind_writer(
+        url: &str,
+        mut guard: EngineWriteGuard,
+    ) -> Result<(Self, EngineWriteGuard), DbError> {
+        use sqlx::Connection as _;
+        sqlx::any::install_default_drivers();
+        let backend = Backend::from_url(url)?;
+        // A private in-memory SQLite database has no second process or reconnectable file.
+        let mut db = if backend == Backend::Sqlite && lease::is_memory(&url.parse()?) {
+            Self::initialize_memory(url).await?
+        } else {
+            let mut owner = sqlx::AnyConnection::connect(url).await?;
+            if backend == Backend::Sqlite {
+                sqlx::raw_sql(SQLITE_PRAGMAS).execute(&mut owner).await?;
+            }
+            let lease = guard.unshared()?;
+            let fence = fence::Fence::bootstrap(
+                &mut owner,
+                backend,
+                lease.binding.as_mut(),
+                lease.workspace_scope.clone(),
+            )
+            .await?;
+            if let Some(binding) = guard.unshared()?.binding.as_mut() {
+                binding.confirm()?;
+            }
+            if backend == Backend::Postgres {
+                guard.unshared()?.postgres_connection = Some(tokio::sync::Mutex::new(owner));
+            } else {
+                owner.close().await?;
+            }
+            Self::connect_pool(url, Some(Arc::new(fence))).await?
+        };
+        db.writer = Some(guard.lease.clone());
         Ok((db, guard))
     }
 
+    #[cfg(test)]
     async fn connect_uninitialized(url: &str) -> Result<Self, DbError> {
+        Self::connect_pool(url, None).await
+    }
+
+    async fn connect_pool(url: &str, fence: Option<Arc<fence::Fence>>) -> Result<Self, DbError> {
         sqlx::any::install_default_drivers();
         let backend = Backend::from_url(url)?;
-        let max_connections = if backend == Backend::Sqlite && url.contains(":memory:") {
+        let max_connections = if backend == Backend::Sqlite && lease::is_memory(&url.parse()?) {
             1
         } else {
             5
@@ -1735,7 +3071,8 @@ impl Db {
                 .max_lifetime(None);
         }
         let pool = options
-            .after_connect(|conn, _meta| {
+            .after_connect(move |conn, _meta| {
+                let fence = fence.clone();
                 Box::pin(async move {
                     if conn.backend_name() == "SQLite" {
                         sqlx::raw_sql(SQLITE_PRAGMAS).execute(&mut *conn).await?;
@@ -1747,6 +3084,9 @@ impl Db {
                             .execute(&mut *conn)
                             .await?;
                     }
+                    if let Some(fence) = fence {
+                        fence.attach(conn).await?;
+                    }
                     Ok(())
                 })
             })
@@ -1754,10 +3094,16 @@ impl Db {
             .await?;
         Ok(Self {
             pool,
+            writer: None,
+            run: None,
             backend,
             activity_lock: Arc::new(tokio::sync::Mutex::new(())),
             event_order_gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(feature = "bt")]
+            seed_projection: Arc::default(),
             reuse_publication: Arc::default(),
+            move_prepares: Arc::default(),
+            retry_operations: Arc::default(),
             intermediate_outputs: Arc::default(),
             moving_outputs: Arc::default(),
             #[cfg(feature = "plugins")]
@@ -1812,6 +3158,10 @@ impl Db {
         Ok(closed)
     }
 
+    pub(crate) fn has_worker_claim(&self) -> bool {
+        self.run.is_some()
+    }
+
     /// 供同 crate 的子系统模块（如 [`crate::speed_history`]）执行自有表的查询。
     pub(crate) fn pool(&self) -> &sqlx::AnyPool {
         &self.pool
@@ -1837,11 +3187,28 @@ impl Db {
     }
 
     async fn init_schema(&self) -> Result<(), DbError> {
+        let mut connection = self.pool.acquire().await?;
+        Schema {
+            backend: self.backend,
+            connection: &mut connection,
+        }
+        .migrate()
+        .await
+    }
+}
+
+struct Schema<'a> {
+    backend: Backend,
+    connection: &'a mut sqlx::AnyConnection,
+}
+
+impl Schema<'_> {
+    async fn migrate(&mut self) -> Result<(), DbError> {
         let schema = match self.backend {
             Backend::Sqlite => SQLITE_SCHEMA,
             Backend::Postgres => POSTGRES_SCHEMA,
         };
-        sqlx::raw_sql(schema).execute(&self.pool).await?;
+        sqlx::raw_sql(schema).execute(&mut *self.connection).await?;
 
         // --- Schema migrations（幂等，只为升级旧库；新库建表已含全量列） ---
         // bt_guard：strike 衰减改按「最近一次封禁到期时刻」起算。
@@ -1864,6 +3231,21 @@ impl Db {
             "BIGINT NOT NULL DEFAULT 0",
         )
         .await?;
+        self.add_column_if_missing("removal_plans", "keep_reason", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing(
+            "shared_cleanup_batches",
+            "member_count",
+            "BIGINT NOT NULL DEFAULT -1",
+        )
+        .await?;
+        // Older interrupted plans have no proof that all deferred outputs were captured.
+        self.add_column_if_missing(
+            "removal_plans",
+            "deferred_count",
+            "BIGINT NOT NULL DEFAULT -1",
+        )
+        .await?;
         // 订阅 provider 扩展：旧 RSS 源默认归入内置 `rss` provider。
         self.add_column_if_missing("rss_sources", "provider_id", "TEXT NOT NULL DEFAULT 'rss'")
             .await?;
@@ -1878,6 +3260,22 @@ impl Db {
         self.add_column_if_missing("rss_items", "fetch_failures", "BIGINT NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("rss_items", "retry_after", "BIGINT NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("rss_items", "download_claim", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing(
+            "task_groups",
+            "creation_receipt",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
+        for column in ["route_stamps", "creation_operation"] {
+            self.add_column_if_missing("task_creation_roots", column, "TEXT NOT NULL DEFAULT ''")
+                .await?;
+        }
+        self.add_column_if_missing("rss_items", "download_receipt", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("rss_items", "compacted", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("rss_items", "image_urls", "TEXT")
             .await?;
@@ -1903,6 +3301,14 @@ impl Db {
         self.add_column_if_missing("tasks", "orig_last_modified", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "file_missing", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "file_clear_receipt", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "finalize_receipt", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "adoption_receipt", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "source_mark_receipt", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "is_directory", "INTEGER NOT NULL DEFAULT 0")
             .await?;
@@ -1931,6 +3337,11 @@ impl Db {
         // 一律 400 且作废 token，resume 若落回默认 probe 会重新烧毁 token）。
         // 默认 1 = 旧任务/probe 任务行为完全不变。
         self.add_column_if_missing("tasks", "range_verified", "INTEGER NOT NULL DEFAULT 1")
+            .await?;
+        // Range support can be learned later; it cannot grant another use of a signed URL.
+        self.add_column_if_missing("tasks", "probe_restricted", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "initial_http_hint", "BIGINT NOT NULL DEFAULT 0")
             .await?;
         // 文件名来源：1 = 引擎自行推断（探测所得但非 Content-Disposition、URL 兜底），
         // HTTP 完成期可按实际响应证据精修；0 = 显式名 / CD 名 / 用户改名，主名永不改写，
@@ -1965,7 +3376,7 @@ impl Db {
             "CREATE INDEX IF NOT EXISTS idx_reuse_hash ON tasks(file_hash, completed_at DESC) WHERE status = 3 AND file_missing NOT IN (2, 4)",
             "CREATE INDEX IF NOT EXISTS idx_unfinished_tracks ON tasks(id) WHERE status <> 3 AND file_missing NOT IN (2, 4)",
         ] {
-            sqlx::query(ddl).execute(&self.pool).await?;
+            sqlx::query(ddl).execute(&mut *self.connection).await?;
         }
         // 队列内启动顺序（0 = 未显式排序，按 created_at 先来先启动）。
         self.add_column_if_missing("tasks", "queue_order", "INTEGER NOT NULL DEFAULT 0")
@@ -1975,7 +3386,7 @@ impl Db {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_tasks_queue_order ON tasks(queue_id, queue_order)",
         )
-        .execute(&self.pool)
+        .execute(&mut *self.connection)
         .await?;
         // 队列启停状态与每日定时计划（IDM 式队列控制）。
         self.add_column_if_missing("queues", "is_running", "INTEGER NOT NULL DEFAULT 1")
@@ -1987,6 +3398,12 @@ impl Db {
         self.add_column_if_missing("queues", "schedule_stop", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("queues", "schedule_days", "INTEGER NOT NULL DEFAULT 127")
+            .await?;
+        self.add_column_if_missing("queues", "schedule_through", "BIGINT NOT NULL DEFAULT -1")
+            .await?;
+        self.add_column_if_missing("queues", "control_revision", "BIGINT NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("queues", "control_pending", "TEXT NOT NULL DEFAULT ''")
             .await?;
         // 多文件任务组：group_id 关联 task_groups.id（空 = 不属于任何组）；
         // resolver_item 为二段解析标识（不透明字符串，专用 getter，不进 TaskInfo）。
@@ -2044,6 +3461,10 @@ impl Db {
             "BIGINT NOT NULL DEFAULT 0",
         )
         .await?;
+        self.add_column_if_missing("tasks", "seed_upload_session", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "seed_upload_mark", "BIGINT NOT NULL DEFAULT 0")
+            .await?;
         self.add_column_if_missing("tasks", "seeding_status", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("tasks", "seeding_message", "TEXT NOT NULL DEFAULT ''")
@@ -2146,6 +3567,8 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "offline_delivery", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        self.add_column_if_missing("tasks", "offline_audio_only", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
         self.add_column_if_missing(
             "tasks",
             "offline_renewal_revoked",
@@ -2183,6 +3606,164 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "manifest_singleton", "INTEGER NOT NULL DEFAULT 0")
             .await?;
+        self.add_column_if_missing("tasks", "ed2k_binding", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "download_upload_mark", "BIGINT NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "run_nonce", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "worker_nonce", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        // Schema bootstrap runs under the new exclusive library lease. Keep
+        // the predecessor (including pending resolver decisions) but never
+        // resurrect worker authority from the previous process.
+        sqlx::query("UPDATE tasks SET worker_nonce='' WHERE worker_nonce<>''")
+            .execute(&mut *self.connection)
+            .await?;
+        self.add_column_if_missing("tasks", "result_revision", "BIGINT NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing(
+            "history_removal_decisions",
+            "intent",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
+        self.add_column_if_missing("tasks", "request_revision", "BIGINT NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "request_automatic", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+        sqlx::raw_sql(request_adaptation::revision_trigger(self.backend))
+            .execute(&mut *self.connection)
+            .await?;
+        // A retry can end with the same status and error. Invalidate the old result
+        // on the way out, not only when the replacement becomes terminal.
+        let revision = match self.backend {
+            Backend::Sqlite => "CREATE TRIGGER IF NOT EXISTS task_result_changed
+                AFTER UPDATE OF status, error_message, file_missing, file_name, save_dir, url, seeding_status, edit_properties ON tasks
+                WHEN OLD.status IN (3,4) OR NEW.status IN (3,4)
+                BEGIN UPDATE tasks SET result_revision = OLD.result_revision + 1 WHERE id = NEW.id; END;",
+            Backend::Postgres => "CREATE OR REPLACE FUNCTION bump_task_result() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.result_revision := OLD.result_revision + 1; RETURN NEW; END; $$;
+                DROP TRIGGER IF EXISTS task_result_changed ON tasks;
+                CREATE TRIGGER task_result_changed BEFORE UPDATE OF status, error_message, file_missing, file_name, save_dir, url, seeding_status, edit_properties ON tasks
+                FOR EACH ROW WHEN (OLD.status IN (3,4) OR NEW.status IN (3,4)) EXECUTE FUNCTION bump_task_result();",
+        };
+        sqlx::raw_sql(revision)
+            .execute(&mut *self.connection)
+            .await?;
+        // A prefix proof belongs to the original source and partial. Invalidate it
+        // in the same transaction, including bulk reset and retirement paths.
+        let ftp = match self.backend {
+            Backend::Sqlite => "CREATE TRIGGER IF NOT EXISTS ftp_resume_reset
+                AFTER UPDATE OF url, downloaded_bytes, status ON tasks
+                WHEN NEW.url <> OLD.url OR NEW.status = 3 OR
+                    (NEW.downloaded_bytes = 0 AND OLD.downloaded_bytes <> 0)
+                BEGIN DELETE FROM config WHERE key = 'ftp_resume_' || OLD.id; END;
+                CREATE TRIGGER IF NOT EXISTS ftp_resume_removed AFTER DELETE ON tasks
+                BEGIN DELETE FROM config WHERE key = 'ftp_resume_' || OLD.id; END;",
+            Backend::Postgres => "CREATE OR REPLACE FUNCTION clear_ftp_resume() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN DELETE FROM config WHERE key = 'ftp_resume_' || OLD.id; RETURN NULL; END; $$;
+                DROP TRIGGER IF EXISTS ftp_resume_reset ON tasks;
+                CREATE TRIGGER ftp_resume_reset AFTER UPDATE OF url, downloaded_bytes, status ON tasks
+                FOR EACH ROW WHEN (NEW.url <> OLD.url OR NEW.status = 3 OR
+                    (NEW.downloaded_bytes = 0 AND OLD.downloaded_bytes <> 0))
+                EXECUTE FUNCTION clear_ftp_resume();
+                DROP TRIGGER IF EXISTS ftp_resume_removed ON tasks;
+                CREATE TRIGGER ftp_resume_removed AFTER DELETE ON tasks
+                FOR EACH ROW EXECUTE FUNCTION clear_ftp_resume();",
+        };
+        sqlx::raw_sql(ftp).execute(&mut *self.connection).await?;
+        sqlx::query(
+            "INSERT INTO webhook_history(slot,generation) VALUES(1,0) ON CONFLICT(slot) DO NOTHING",
+        )
+        .execute(&mut *self.connection)
+        .await?;
+        for column in ["accepted", "retired"] {
+            self.add_column_if_missing("webhook_history", column, "BIGINT NOT NULL DEFAULT 0")
+                .await?;
+        }
+        // Bootstrap only the legacy visible set. The cursor survives an empty log.
+        sqlx::query(
+            "INSERT INTO webhook_receipts(delivery_id,generation,position)
+             SELECT d.delivery_id,h.generation,ROW_NUMBER() OVER (ORDER BY d.timestamp_ms,d.delivery_id)
+             FROM webhook_deliveries d CROSS JOIN webhook_history h
+             WHERE h.slot=1 AND h.accepted=0 ON CONFLICT(delivery_id) DO NOTHING",
+        )
+        .execute(&mut *self.connection)
+        .await?;
+        sqlx::query(
+            "UPDATE webhook_history SET accepted=(SELECT MAX(position) FROM webhook_receipts)
+             WHERE slot=1 AND accepted=0 AND EXISTS(SELECT 1 FROM webhook_receipts)",
+        )
+        .execute(&mut *self.connection)
+        .await?;
+        sqlx::query(
+            "INSERT INTO missing_policy(slot,revision) VALUES(1,0) ON CONFLICT(slot) DO NOTHING",
+        )
+        .execute(&mut *self.connection)
+        .await?;
+        let policy = match self.backend {
+            Backend::Sqlite => "
+                CREATE TRIGGER IF NOT EXISTS missing_policy_insert AFTER INSERT ON config
+                WHEN NEW.key='file_missing_action' AND NEW.value='delete'
+                BEGIN UPDATE missing_policy SET revision=revision+1; DELETE FROM missing_candidates; END;
+                CREATE TRIGGER IF NOT EXISTS missing_policy_remove AFTER DELETE ON config
+                WHEN OLD.key='file_missing_action' AND OLD.value='delete'
+                BEGIN UPDATE missing_policy SET revision=revision+1; DELETE FROM missing_candidates; END;
+                CREATE TRIGGER IF NOT EXISTS missing_policy_change AFTER UPDATE ON config
+                WHEN (OLD.key='file_missing_action' AND OLD.value='delete') <> (NEW.key='file_missing_action' AND NEW.value='delete')
+                BEGIN UPDATE missing_policy SET revision=revision+1; DELETE FROM missing_candidates; END;",
+            Backend::Postgres => "
+                CREATE OR REPLACE FUNCTION invalidate_missing_policy() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF (TG_OP <> 'INSERT' AND OLD.key='file_missing_action' AND OLD.value='delete')
+                        IS DISTINCT FROM (TG_OP <> 'DELETE' AND NEW.key='file_missing_action' AND NEW.value='delete') THEN
+                        UPDATE missing_policy SET revision=revision+1;
+                        DELETE FROM missing_candidates;
+                    END IF;
+                    RETURN NULL;
+                END; $$;
+                DROP TRIGGER IF EXISTS missing_policy_change ON config;
+                CREATE TRIGGER missing_policy_change AFTER INSERT OR UPDATE OR DELETE ON config
+                FOR EACH ROW EXECUTE FUNCTION invalidate_missing_policy();",
+        };
+        sqlx::raw_sql(policy).execute(&mut *self.connection).await?;
+        // Moving a completed source away and back invalidates queued imports.
+        let completed_queue = match self.backend {
+            Backend::Sqlite => {
+                "CREATE TRIGGER IF NOT EXISTS completed_queue_changed
+                AFTER UPDATE OF queue_id ON tasks
+                WHEN OLD.status=3 AND NEW.status=3 AND OLD.queue_id<>NEW.queue_id
+                BEGIN UPDATE tasks SET result_revision=OLD.result_revision+1 WHERE id=NEW.id; END;"
+            }
+            Backend::Postgres => {
+                "DROP TRIGGER IF EXISTS completed_queue_changed ON tasks;
+                CREATE TRIGGER completed_queue_changed BEFORE UPDATE OF queue_id ON tasks
+                FOR EACH ROW WHEN (OLD.status=3 AND NEW.status=3 AND OLD.queue_id<>NEW.queue_id)
+                EXECUTE FUNCTION bump_task_result();"
+            }
+        };
+        sqlx::raw_sql(completed_queue)
+            .execute(&mut *self.connection)
+            .await?;
+        // An outstanding failure is no longer the same retry candidate after
+        // re-selection, uninstall, request edits or queue changes, even A → B → A.
+        let binding = match self.backend {
+            Backend::Sqlite => "CREATE TRIGGER IF NOT EXISTS task_failed_binding_changed
+                AFTER UPDATE OF resolver_plugin_id, resolver_item, resolver_choice_pending, group_id,
+                queue_id, request_method, cookies, extra_headers, referrer, origin_url, run_nonce ON tasks
+                WHEN OLD.status = 4 AND NEW.status = 4
+                BEGIN UPDATE tasks SET result_revision = OLD.result_revision + 1 WHERE id = NEW.id; END;",
+            Backend::Postgres => "DROP TRIGGER IF EXISTS task_failed_binding_changed ON tasks;
+                CREATE TRIGGER task_failed_binding_changed BEFORE UPDATE OF resolver_plugin_id,
+                resolver_item, resolver_choice_pending, group_id, queue_id, request_method, cookies,
+                extra_headers, referrer, origin_url, run_nonce ON tasks
+                FOR EACH ROW WHEN (OLD.status = 4 AND NEW.status = 4) EXECUTE FUNCTION bump_task_result();",
+        };
+        sqlx::raw_sql(binding)
+            .execute(&mut *self.connection)
+            .await?;
+        retry_cycle::install(self).await?;
         Ok(())
     }
 
@@ -2190,7 +3771,7 @@ impl Db {
     /// 该语法，只能执行裸 `ADD COLUMN` 并把 "duplicate column"（列已存在的
     /// 正常幂等情形）静默视为成功，其他错误（磁盘满、损坏等）照常上抛。
     async fn add_column_if_missing(
-        &self,
+        &mut self,
         table: &str,
         column: &str,
         decl: &str,
@@ -2199,12 +3780,14 @@ impl Db {
             Backend::Postgres => {
                 let sql = format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {decl}");
                 sqlx::raw_sql(AssertSqlSafe(sql))
-                    .execute(&self.pool)
+                    .execute(&mut *self.connection)
                     .await?;
             }
             Backend::Sqlite => {
                 let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {decl}");
-                if let Err(e) = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&self.pool).await
+                if let Err(e) = sqlx::raw_sql(AssertSqlSafe(sql))
+                    .execute(&mut *self.connection)
+                    .await
                     && !e.to_string().to_lowercase().contains("duplicate column")
                 {
                     return Err(e.into());
@@ -2213,7 +3796,9 @@ impl Db {
         }
         Ok(())
     }
+}
 
+impl Db {
     /// 插入新任务。`initial_status` 支持 0（pending，正常创建）与
     /// 2（paused，「稍后下载」——建任务不启动）；`queue_order` 自动追加
     /// 到目标队列末尾（现有最大值 +1）。
@@ -2264,6 +3849,23 @@ impl Db {
         ignore_tls_errors: bool,
         initial_status: i32,
     ) -> Result<(), DbError> {
+        self.hold_destinations([save_dir]).await?;
+        // Raw imports can represent historical aliases. Preserve the row for
+        // reference protection, but never turn an ambiguous path into a grant.
+        // Managed destinations have already passed the stricter admission above.
+        let anchors = if crate::category_route::validate_directory(save_dir).is_ok() {
+            self.creation_anchors(
+                &[NewTaskRow {
+                    save_dir,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?
+        } else {
+            BTreeMap::new()
+        };
+        let mut tx = self.begin_write().await?;
         let now = chrono_now();
         // 进程内建任务串行（单线程 actor）；跨进程并发（CLI --local 与 App
         // 同库）的罕见撞序由 (queue_order, created_at) 复合排序自然容忍。
@@ -2271,7 +3873,7 @@ impl Db {
             "SELECT CAST(COALESCE(MAX(queue_order), 0) + 1 AS BIGINT) FROM tasks WHERE queue_id = $1",
         )
         .bind(queue_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO tasks (id, url, file_name, save_dir, status, segments, total_bytes, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order)
@@ -2290,8 +3892,13 @@ impl Db {
         .bind(checksum)
         .bind(i32::from(ignore_tls_errors))
         .bind(next_order as i32)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if let Some(stamp) = anchors.get(save_dir) {
+            sqlx::query("INSERT INTO task_creation_roots(task_id,directory,stamp,reuse_dir,reuse_stamp) VALUES ($1,$2,$3,$2,$3)")
+                .bind(id).bind(save_dir).bind(stamp).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2324,6 +3931,31 @@ impl Db {
         rows: &[NewTaskRow<'_>],
         batch: Option<CreateBatchRecord<'_>>,
     ) -> Result<Vec<TaskInfo>, DbError> {
+        self.commit_creation(rows, batch, None).await
+    }
+
+    pub(crate) async fn commit_creation(
+        &self,
+        rows: &[NewTaskRow<'_>],
+        batch: Option<CreateBatchRecord<'_>>,
+        effect: Option<CreationEffect<'_>>,
+    ) -> Result<Vec<TaskInfo>, DbError> {
+        self.commit_creation_at(rows, batch, effect, None, None)
+            .await
+    }
+
+    pub(crate) async fn commit_creation_at(
+        &self,
+        rows: &[NewTaskRow<'_>],
+        batch: Option<CreateBatchRecord<'_>>,
+        effect: Option<CreationEffect<'_>>,
+        default_dir: Option<&str>,
+        references: Option<&crate::download_manager::creation::Candidates>,
+    ) -> Result<Vec<TaskInfo>, DbError> {
+        if !rows.is_empty() {
+            self.hold_destinations(rows.iter().map(|row| row.save_dir))
+                .await?;
+        }
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2340,7 +3972,123 @@ impl Db {
         } else {
             None
         };
+        // Single-entry hosts have no client retry key. A private operation ID
+        // distinguishes this commit from a later task reusing the same ID.
+        let operation = if batch.is_none() && rows.len() == 1 {
+            Some(uuid::Uuid::new_v4().to_string())
+        } else {
+            None
+        };
+        let anchors = self.creation_anchors(rows, default_dir).await?;
+        let route_stamps = self.route_anchors(rows, &anchors).await?;
         let mut tx = self.begin_write().await?;
+        if let Some(CreationEffect::Attachment(blob)) = &effect {
+            use sha2::{Digest as _, Sha256};
+            let [row] = rows else {
+                return Err(DbError::InvalidConfig(
+                    "expected one attachment task".into(),
+                ));
+            };
+            if blob.is_empty() || row.torrent_file_bytes.is_empty() {
+                return Err(DbError::InvalidConfig("empty torrent attachment".into()));
+            }
+            // Two calls can read the same private blob before either receives a reply.
+            // Only the insert winner may publish. Never persist the bearer itself.
+            let key = format!("{:x}", Sha256::digest(blob.as_bytes()));
+            let claimed = sqlx::query(
+                "INSERT INTO torrent_attachment_receipts(attachment_hash,task_id,created_at)
+                 VALUES($1,$2,$3) ON CONFLICT(attachment_hash) DO NOTHING",
+            )
+            .bind(key)
+            .bind(row.id)
+            .bind(now_secs as i64)
+            .execute(&mut *tx)
+            .await?;
+            if claimed.rows_affected() != 1 {
+                return Err(DbError::InvalidConfig(
+                    "torrent attachment already committed".into(),
+                ));
+            }
+            sqlx::query("DELETE FROM torrent_attachment_receipts WHERE created_at < $1")
+                .bind(now_secs as i64 - CREATE_BATCH_RETENTION_SECS)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(CreationEffect::Rss {
+            source,
+            guid,
+            claim,
+            ..
+        }) = &effect
+        {
+            // SQLite already holds BEGIN IMMEDIATE. PostgreSQL must arbitrate
+            // before checking candidates or inserting any prospective task.
+            let sql = match self.backend {
+                Backend::Sqlite => RSS_DECISION_SQL,
+                Backend::Postgres => {
+                    "SELECT download_claim, download_receipt, task_id FROM rss_items
+                    WHERE source_id=$1 AND guid=$2 AND compacted=0 FOR UPDATE"
+                }
+            };
+            let state = sqlx::query_as(sql)
+                .bind(*source)
+                .bind(*guid)
+                .fetch_one(&mut *tx)
+                .await?;
+            if let Some((task, created)) = Self::rss_decision(claim, state)? {
+                tx.rollback().await?;
+                return Err(DbError::RssReplay { task, created });
+            }
+        }
+        if let Some(batch) = &batch {
+            let won = sqlx::query(
+                "INSERT INTO task_create_batches (batch_id, results, created_at) VALUES ($1,$2,$3)
+                 ON CONFLICT (batch_id) DO NOTHING",
+            )
+            .bind(batch.batch_id)
+            .bind(batch.results)
+            .bind(now_secs as i64)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if won == 0 {
+                let stored =
+                    sqlx::query_scalar("SELECT results FROM task_create_batches WHERE batch_id=$1")
+                        .bind(batch.batch_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                tx.rollback().await?;
+                return Err(DbError::BatchReplay(stored));
+            }
+        }
+        let mut group_receipt = None;
+        if let Some(CreationEffect::Group {
+            id,
+            name,
+            source,
+            directory,
+            base,
+            receipt,
+        }) = &effect
+        {
+            group_receipt = Some((*id, receipt.as_str()));
+            if rows.is_empty() || rows.iter().any(|row| row.group_id != *id) {
+                return Err(DbError::InvalidConfig("missing group members".into()));
+            }
+            sqlx::query(
+                "INSERT INTO task_groups (id, name, source_url, save_dir, base_dir, created_at, creation_receipt)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(*id)
+            .bind(*name)
+            .bind(*source)
+            .bind(*directory)
+            .bind(*base)
+            .bind(&created_at)
+            .bind(receipt)
+            .execute(&mut *tx)
+            .await?;
+        }
         // 进程内建任务串行（单线程 actor）；跨进程并发（CLI --local 与 App
         // 同库）由 BEGIN IMMEDIATE 串行化写入，撞序仍由
         // (queue_order, created_at) 复合排序容忍。
@@ -2392,9 +4140,10 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, \
+                 probe_restricted, initial_http_hint) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -2429,8 +4178,28 @@ impl Db {
             .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
+            .bind(i32::from(row.probe_restricted))
+            .bind(row.initial_http_hint)
             .execute(&mut *tx)
             .await?;
+            if let Some(stamp) = anchors.get(row.save_dir) {
+                let reuse_dir = default_dir
+                    .filter(|path| anchors.contains_key(*path))
+                    .unwrap_or(row.save_dir);
+                sqlx::query(
+                    "INSERT INTO task_creation_roots(task_id,directory,stamp,reuse_dir,reuse_stamp,route_stamps,creation_operation)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                )
+                .bind(row.id)
+                .bind(row.save_dir)
+                .bind(stamp)
+                .bind(reuse_dir)
+                .bind(anchors.get(reuse_dir).unwrap_or(stamp))
+                .bind(route_stamps.get(row.category_route).map_or("",String::as_str))
+                .bind(operation.as_deref().unwrap_or_default())
+                .execute(&mut *tx)
+                .await?;
+            }
             if let Some(profile) = row.inline_credentials {
                 crate::task_edit::insert_inline_credential(&mut tx, profile).await?;
             }
@@ -2444,6 +4213,140 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             }
+        }
+
+        let mut rss_receipt = None;
+        if let Some(references) = references {
+            references
+                .verify(&mut tx, self.backend == Backend::Postgres)
+                .await?;
+        }
+        let torrent_source = match &effect {
+            Some(CreationEffect::Torrent(source)) => Some(*source),
+            _ => None,
+        };
+        match effect {
+            Some(CreationEffect::Browser(total)) => {
+                let [row] = rows else {
+                    return Err(DbError::InvalidConfig(
+                        "expected one hosted download".into(),
+                    ));
+                };
+                if total > 0 {
+                    sqlx::query("UPDATE tasks SET total_bytes=$1 WHERE id=$2 RETURNING id")
+                        .bind(total)
+                        .bind(row.id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                }
+            }
+            Some(CreationEffect::Rss {
+                source,
+                guid,
+                task,
+                claim,
+            }) => {
+                let receipt = crate::download_manager::creation_receipt::ItemReceipt {
+                    operation: claim,
+                    task,
+                    created: !rows.is_empty(),
+                };
+                let encoded = receipt
+                    .encode()
+                    .ok_or_else(|| DbError::InvalidConfig("invalid RSS receipt".into()))?;
+                // A reference links the item only. It never transfers ownership
+                // of the existing task to this subscription.
+                if let [row] = rows {
+                    sqlx::query("UPDATE tasks SET rss_source_id = $1 WHERE id = $2 RETURNING id")
+                        .bind(source)
+                        .bind(row.id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                }
+                sqlx::query(
+                    "UPDATE rss_items SET status = $1, reason = '', task_id = $2,
+                     fetch_failures = 0, retry_after = 0, download_claim = '', download_receipt = $6
+                     WHERE source_id = $3 AND guid = $4 AND download_claim = $5 AND download_claim <> ''
+                     AND EXISTS (SELECT 1 FROM tasks WHERE id = $2) RETURNING guid",
+                )
+                .bind(RssItemStatus::Downloaded.as_i32())
+                .bind(task)
+                .bind(source)
+                .bind(guid)
+                .bind(claim)
+                .bind(encoded)
+                .fetch_one(&mut *tx)
+                .await?;
+                rss_receipt = Some((source, guid, receipt));
+            }
+            #[cfg(feature = "bt")]
+            Some(CreationEffect::Seed { plan, options }) => {
+                let [row] = rows else {
+                    return Err(DbError::InvalidConfig("expected one local seed".into()));
+                };
+                if plan.total_bytes < 0 || row.torrent_file_bytes.is_empty() {
+                    return Err(DbError::InvalidConfig("invalid local seed".into()));
+                }
+                let stopped = crate::bt_seeding::SeedingStopReason::UserStopped;
+                sqlx::query(
+                    "UPDATE tasks SET status = 3, total_bytes = $1, downloaded_bytes = $1,
+                     completed_at = created_at, is_directory = $2, seeding_status = $3,
+                     seeding_message = $4, seed_ratio_limit_milli = $5,
+                     seed_post_ratio_limit_milli = $5, seed_time_limit_minutes = $5,
+                     seed_inactive_time_limit_minutes = $5, bt_super_seeding = $6
+                     WHERE id = $7 RETURNING id",
+                )
+                .bind(plan.total_bytes)
+                .bind(i32::from(plan.is_directory))
+                .bind(stopped.as_i32())
+                .bind(stopped.message())
+                .bind(if options.unlimited { -1_i64 } else { -2 })
+                .bind(i32::from(options.super_seeding))
+                .bind(row.id)
+                .fetch_one(&mut *tx)
+                .await?;
+            }
+            Some(CreationEffect::Html { original, revision }) => {
+                let [row] = rows else {
+                    return Err(DbError::InvalidConfig("expected one HTML copy".into()));
+                };
+                if !row.html_only {
+                    return Err(DbError::InvalidConfig("expected HTML intent".into()));
+                }
+                sqlx::query(
+                    "UPDATE tasks SET result_revision=result_revision
+                    WHERE id=$1 AND result_revision=$2 AND status=4 AND html_only=0
+                    AND url=$3 AND request_method=$4 AND save_dir=$5 AND queue_id=$6
+                    AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)
+                    RETURNING id",
+                )
+                .bind(original)
+                .bind(revision)
+                .bind(row.url)
+                .bind(row.request_method)
+                .bind(row.save_dir)
+                .bind(row.queue_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            }
+            Some(CreationEffect::Torrent(source)) => {
+                let [row] = rows else {
+                    return Err(DbError::InvalidConfig("expected one torrent".into()));
+                };
+                // Keep the source fence literal; only new tasks normalize legacy membership.
+                let destination_queue = if source.queue.is_empty() {
+                    MAIN_QUEUE_ID
+                } else {
+                    &source.queue
+                };
+                if row.torrent_file_bytes.is_empty()
+                    || row.save_dir != source.directory
+                    || row.queue_id != destination_queue
+                {
+                    return Err(DbError::InvalidConfig("torrent destination changed".into()));
+                }
+            }
+            Some(CreationEffect::Group { .. } | CreationEffect::Attachment(_)) | None => {}
         }
 
         let mut loaded: HashMap<String, TaskInfo> = HashMap::with_capacity(rows.len());
@@ -2470,22 +4373,113 @@ impl Db {
             tasks.push(loaded.remove(row.id).ok_or(sqlx::Error::RowNotFound)?);
         }
 
-        if let Some(batch) = batch {
-            sqlx::query(
-                "INSERT INTO task_create_batches (batch_id, results, created_at) VALUES ($1, $2, $3)",
-            )
-            .bind(batch.batch_id)
-            .bind(batch.results)
-            .bind(now_secs as i64)
-            .execute(&mut *tx)
-            .await?;
+        if batch.is_some() {
             sqlx::query("DELETE FROM task_create_batches WHERE created_at < $1")
                 .bind(now_secs as i64 - CREATE_BATCH_RETENTION_SECS)
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
+        if let Some(source) = torrent_source {
+            source.check(&mut tx).await?;
+        }
+        if let Err(error) = tx.commit().await {
+            if let Some(record) = batch {
+                match self.load_create_batch_results(record.batch_id).await {
+                    Ok(Some(stored)) => return Err(DbError::BatchReplay(stored)),
+                    Ok(None) => return Err(DbError::CreationUnknown(error)),
+                    Err(read) => {
+                        return Err(DbError::CreationUnknown(match read {
+                            DbError::Sqlx(source) => source,
+                            other => sqlx::Error::Protocol(other.to_string()),
+                        }));
+                    }
+                }
+            }
+            if let Some((id, expected)) = group_receipt {
+                let stored: Option<String> =
+                    sqlx::query_scalar("SELECT creation_receipt FROM task_groups WHERE id=$1")
+                        .bind(id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(DbError::CreationUnknown)?;
+                if stored.as_deref() == Some(expected) {
+                    return Ok(tasks);
+                }
+                return Err(DbError::CreationUnknown(error));
+            }
+            let Some((source, guid, receipt)) = rss_receipt else {
+                if let (Some(operation), [row]) = (operation.as_deref(), rows)
+                    && self
+                        .creation_committed(row.id, operation)
+                        .await
+                        .map_err(DbError::CreationUnknown)?
+                {
+                    return Ok(tasks);
+                }
+                return Err(DbError::CreationUnknown(error));
+            };
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT download_receipt FROM rss_items WHERE source_id = $1 AND guid = $2",
+            )
+            .bind(source)
+            .bind(guid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(DbError::CreationUnknown)?;
+            if !stored.is_some_and(|value| receipt.confirms(&value)) {
+                return Err(DbError::CreationUnknown(error));
+            }
+        }
         Ok(tasks)
+    }
+
+    pub(crate) async fn creation_committed(
+        &self,
+        task: &str,
+        operation: &str,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query(
+            "SELECT 1 FROM task_creation_roots r JOIN tasks t ON t.id=r.task_id
+             WHERE r.task_id=$1 AND r.creation_operation=$2 AND r.creation_operation<>''",
+        )
+        .bind(task)
+        .bind(operation)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
+    pub(crate) async fn rss_creation_decision(
+        &self,
+        source: &str,
+        guid: &str,
+        operation: &str,
+    ) -> Result<Option<(String, bool)>, DbError> {
+        let state = sqlx::query_as(RSS_DECISION_SQL)
+            .bind(source)
+            .bind(guid)
+            .fetch_one(&self.pool)
+            .await?;
+        Self::rss_decision(operation, state)
+    }
+
+    fn rss_decision(
+        operation: &str,
+        (claim, stored, task): (String, String, String),
+    ) -> Result<Option<(String, bool)>, DbError> {
+        if !operation.is_empty() && claim == operation {
+            return Ok(None);
+        }
+        if claim.is_empty()
+            && let Some(decision) =
+                crate::download_manager::creation_receipt::ItemReceipt::recover(operation, &stored)
+            && decision.0 == task
+        {
+            return Ok(Some(decision));
+        }
+        Err(DbError::InvalidConfig(
+            "RSS operation expired or superseded".into(),
+        ))
     }
 
     /// 持久化任务的浏览器请求上下文（cookies / referrer / extra_headers JSON），
@@ -2497,14 +4491,20 @@ impl Db {
         referrer: &str,
         extra_headers_json: &str,
     ) -> Result<(), DbError> {
+        if self.run.is_some() {
+            return Err(DbError::InvalidConfig(
+                "worker cannot replace request context".into(),
+            ));
+        }
         sqlx::query(
-            "UPDATE tasks SET cookies = $1, referrer = $2, extra_headers = $3 WHERE id = $4",
+            "UPDATE tasks SET cookies = $1, referrer = $2, extra_headers = $3,
+             request_automatic = 0 WHERE id = $4 RETURNING id",
         )
         .bind(cookies)
         .bind(referrer)
         .bind(extra_headers_json)
         .bind(id)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
         Ok(())
     }
@@ -2535,22 +4535,23 @@ impl Db {
         id: &str,
         downloaded_bytes: i64,
     ) -> Result<(), DbError> {
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE tasks SET downloaded_bytes = $1,
                  src_cdn_bytes = CASE WHEN $2 = 0 THEN 0 ELSE src_cdn_bytes END,
                  src_proxy_bytes = CASE WHEN $3 = 0 THEN 0 ELSE src_proxy_bytes END,
                  src_nic_bytes = CASE WHEN $4 = 0 THEN 0 ELSE src_nic_bytes END,
                  http_single_resume_bytes = CASE WHEN $1 = 0 THEN 0 ELSE http_single_resume_bytes END
-             WHERE id = $5",
+             WHERE id = $5 AND worker_nonce = $6",
         )
         .bind(downloaded_bytes)
         .bind(downloaded_bytes)
         .bind(downloaded_bytes)
         .bind(downloaded_bytes)
         .bind(id)
-        .execute(&self.pool)
+        .bind(self.run_nonce(id)?)
+            .execute(&self.pool)
         .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     pub(crate) async fn http_single_resume_bytes(&self, task_id: &str) -> Result<i64, DbError> {
@@ -2572,14 +4573,15 @@ impl Db {
         task_id: &str,
         downloaded: i64,
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE tasks SET downloaded_bytes = $1, http_single_resume_bytes = $1 WHERE id = $2",
+        let written = sqlx::query(
+            "UPDATE tasks SET downloaded_bytes = $1, http_single_resume_bytes = $1 WHERE id = $2 AND worker_nonce = $3",
         )
         .bind(downloaded)
         .bind(task_id)
-        .execute(&self.pool)
+        .bind(self.run_nonce(task_id)?)
+            .execute(&self.pool)
         .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     pub(crate) async fn http_checksum_discard(
@@ -2606,16 +4608,19 @@ impl Db {
     ) -> Result<(), DbError> {
         let marker = serde_json::to_string(version)
             .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
-        sqlx::query("UPDATE tasks SET http_checksum_discard = $1 WHERE id = $2")
-            .bind(marker)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE tasks SET http_checksum_discard = $1 WHERE id = $2 AND worker_nonce = $3",
+        )
+        .bind(marker)
+        .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub(crate) async fn finish_http_checksum_discard(&self, task_id: &str) -> Result<(), DbError> {
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(task_id)
             .execute(&mut *tx)
@@ -2648,28 +4653,30 @@ impl Db {
         }))
     }
 
-    /// 累加本次运行新增的加速来源字节。用 `segments_epoch` 守卫：被更新 spawn
-    /// 夺权 / 复位后的旧 coordinator 迟到写入命中 0 行，不会复活已清零的计数。
-    pub async fn add_task_source_bytes(
+    /// Persist absolute high-water marks. Only an acknowledged owner may advance
+    /// its flushed watermark; replaying a lost reply cannot double charge.
+    pub async fn checkpoint_source_bytes(
         &self,
         task_id: &str,
         epoch: i64,
-        delta: SourceBytes,
+        total: SourceBytes,
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE tasks SET src_cdn_bytes = src_cdn_bytes + $1,
-                 src_proxy_bytes = src_proxy_bytes + $2,
-                 src_nic_bytes = src_nic_bytes + $3
-             WHERE id = $4 AND segments_epoch = $5",
+        let written = sqlx::query(
+            "UPDATE tasks SET
+                 src_cdn_bytes = CASE WHEN src_cdn_bytes < $1 THEN $1 ELSE src_cdn_bytes END,
+                 src_proxy_bytes = CASE WHEN src_proxy_bytes < $2 THEN $2 ELSE src_proxy_bytes END,
+                 src_nic_bytes = CASE WHEN src_nic_bytes < $3 THEN $3 ELSE src_nic_bytes END
+             WHERE id = $4 AND segments_epoch = $5 AND worker_nonce = $6",
         )
-        .bind(delta.cdn)
-        .bind(delta.proxy)
-        .bind(delta.nic)
+        .bind(total.cdn)
+        .bind(total.proxy)
+        .bind(total.nic)
         .bind(task_id)
         .bind(epoch)
+        .bind(self.run_nonce(task_id)?)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     /// 单调进度写入：`downloaded_bytes` 只增不减（SQL 用 `MAX` 钳制）。
@@ -2698,18 +4705,19 @@ impl Db {
     ) -> Result<(), DbError> {
         let sql = match self.backend {
             Backend::Sqlite => {
-                "UPDATE tasks SET downloaded_bytes = MAX(downloaded_bytes, $1) WHERE id = $2"
+                "UPDATE tasks SET downloaded_bytes = MAX(downloaded_bytes, $1) WHERE id = $2 AND worker_nonce = $3"
             }
             Backend::Postgres => {
-                "UPDATE tasks SET downloaded_bytes = GREATEST(downloaded_bytes, $1) WHERE id = $2"
+                "UPDATE tasks SET downloaded_bytes = GREATEST(downloaded_bytes, $1) WHERE id = $2 AND worker_nonce = $3"
             }
         };
-        sqlx::query(sql)
+        let written = sqlx::query(sql)
             .bind(downloaded_bytes)
             .bind(id)
+            .bind(self.run_nonce(id)?)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     /// 以已落库的分段进度回写任务级 `downloaded_bytes`（单调，只前进）。
@@ -2735,10 +4743,11 @@ impl Db {
                     "UPDATE tasks SET downloaded_bytes = MAX(downloaded_bytes,
                          (SELECT COALESCE(SUM(downloaded_bytes), 0)
                             FROM task_segments WHERE task_id = $1))
-                     WHERE id = $1 AND segments_epoch = $2",
+                     WHERE id = $1 AND segments_epoch = $2 AND worker_nonce = $3",
                 )
                 .bind(id)
                 .bind(epoch)
+                .bind(self.run_nonce(id)?)
                 .execute(&self.pool)
                 .await?;
             }
@@ -2752,10 +4761,11 @@ impl Db {
                     "UPDATE tasks SET downloaded_bytes = GREATEST(downloaded_bytes,
                          (SELECT COALESCE(SUM(downloaded_bytes), 0)::BIGINT
                             FROM task_segments WHERE task_id = $1))
-                     WHERE id = $1 AND segments_epoch = $2",
+                     WHERE id = $1 AND segments_epoch = $2 AND worker_nonce = $3",
                 )
                 .bind(id)
                 .bind(epoch)
+                .bind(self.run_nonce(id)?)
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
@@ -2778,7 +4788,7 @@ impl Db {
         status: i32,
         error_message: &str,
     ) -> Result<(), DbError> {
-        self.write_task_status(id, status, error_message, None)
+        self.write_task_status(id, status, error_message, None, None)
             .await
     }
 
@@ -2788,8 +4798,41 @@ impl Db {
         error_message: &str,
         failed_audio: bool,
     ) -> Result<(), DbError> {
-        self.write_task_status(id, 4, error_message, Some(failed_audio))
+        self.write_task_status(id, 4, error_message, Some(failed_audio), None)
             .await
+    }
+
+    pub(crate) async fn checkpoint_browser_failure(
+        &self,
+        id: &str,
+        bytes: i64,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE tasks SET downloaded_bytes=$2 WHERE id=$1 AND worker_nonce='' AND status<>3 RETURNING id")
+            .bind(id).bind(bytes).fetch_one(&self.pool).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn fail_browser_transfer(
+        &self,
+        id: &str,
+        message: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE tasks SET status=4,error_message=$2 WHERE id=$1 AND worker_nonce='' AND status<>3 RETURNING id")
+            .bind(id).bind(message).fetch_one(&self.pool).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn complete_transfer(&self, id: &str, total: i64) -> Result<i64, DbError> {
+        if total < 0 {
+            return Err(DbError::InvalidConfig("negative completed size".into()));
+        }
+        if self.run.is_some()
+            && let Some(bytes) = self.commit_delivery(id).await?
+        {
+            return Ok(bytes);
+        }
+        self.write_task_status(id, 3, "", None, Some(total)).await?;
+        Ok(total)
     }
 
     async fn write_task_status(
@@ -2798,12 +4841,17 @@ impl Db {
         status: i32,
         error_message: &str,
         failed_audio: Option<bool>,
+        final_size: Option<i64>,
     ) -> Result<(), DbError> {
         // Store attribution with the terminal status, never as a live hint
         // that could outlast the failure revision. Zero means unattributed.
         let failure_audio = failed_audio.map_or(0_i32, |audio| if audio { 1 } else { -1 });
-        sqlx::query(
-            "UPDATE tasks SET status = $1, error_message = $2,
+        // UPDATE OF triggers inspect the write set, even for `col = col`.
+        // A failed progress write must not prevent recording the failure.
+        macro_rules! status_sql {
+            ($sizes:literal) => {
+                concat!(
+                    "UPDATE tasks SET status = $1, error_message = $2,
                  offline_failure_revision = CASE
                      WHEN unattended <> 0 AND $1 = 4 AND (status <> 4 OR error_message <> $2
                          OR ($5 <> 0 AND offline_failure_audio <> $5))
@@ -2818,27 +4866,105 @@ impl Db {
                      WHEN $1 IN (0, 1, 5) THEN ''
                      ELSE completed_at
                  END,
-                 file_hash = CASE WHEN $1 IN (0, 1, 5) THEN '' ELSE file_hash END
-             WHERE id = $4",
+                 file_hash = CASE WHEN $1 IN (0, 1, 5) THEN '' ELSE file_hash END",
+                    $sizes,
+                    " WHERE id = $4 AND worker_nonce = $6 AND ($6 = '' OR status <> 3 OR $1 = 3)
+                      AND ($1 <> 3 OR finalize_receipt = '')
+                      AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$4)"
+                )
+            };
+        }
+        let sql = if final_size.is_some() {
+            status_sql!(
+                ", downloaded_bytes = $7, total_bytes = $7, source_mark_receipt = finalize_receipt, finalize_receipt = ''"
+            )
+        } else {
+            status_sql!("")
+        };
+        let mut query = sqlx::query(sql)
+            .bind(status)
+            .bind(error_message)
+            .bind(chrono_now())
+            .bind(id)
+            .bind(failure_audio)
+            .bind(self.run_nonce(id)?);
+        if let Some(size) = final_size {
+            query = query.bind(size);
+        }
+        let nonce = self.run_nonce(id)?;
+        let mut tx = self.begin_write().await?;
+        let Some(size) = final_size else {
+            self.lock_publication_task(&mut tx, id).await?;
+            self.require_run_write(query.execute(&mut *tx).await?.rows_affected())?;
+            tx.commit().await?;
+            return Ok(());
+        };
+        let previous: (i32, i64) = sqlx::query_as(
+            match self.backend {
+                Backend::Sqlite => "SELECT status,result_revision FROM tasks WHERE id=$1 AND worker_nonce=$2",
+                Backend::Postgres => "SELECT status,result_revision FROM tasks WHERE id=$1 AND worker_nonce=$2 FOR UPDATE",
+            },
         )
-        .bind(status)
-        .bind(error_message)
-        .bind(chrono_now())
         .bind(id)
-        .bind(failure_audio)
-        .execute(&self.pool)
+        .bind(nonce)
+        .fetch_one(&mut *tx)
         .await?;
+        if previous.0 != 3 {
+            self.require_run_write(query.execute(&mut *tx).await?.rows_affected())?;
+        }
+        let revision = previous
+            .1
+            .checked_add(i64::from(previous.0 != 3))
+            .ok_or_else(|| DbError::InvalidConfig("completion revision overflow".into()))?;
+        let verify = "SELECT id FROM tasks WHERE id=$1 AND worker_nonce=$2 AND status=3
+            AND total_bytes=$3 AND downloaded_bytes=$3 AND result_revision=$4 AND completed_at<>''";
+        sqlx::query(verify)
+            .bind(id)
+            .bind(nonce)
+            .bind(size)
+            .bind(revision)
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Err(error) = tx.commit().await {
+            let confirmed = async {
+                let mut barrier = self.begin_write().await?;
+                if self.backend == Backend::Postgres {
+                    sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
+                        .bind(id)
+                        .fetch_one(&mut *barrier)
+                        .await?;
+                }
+                sqlx::query(verify)
+                    .bind(id)
+                    .bind(nonce)
+                    .bind(size)
+                    .bind(revision)
+                    .fetch_one(&mut *barrier)
+                    .await?;
+                barrier.rollback().await
+            }
+            .await;
+            if let Err(source) = confirmed {
+                tracing::warn!(%error, %source, id, "completion not confirmed");
+                return Err(DbError::CompletionUnknown {
+                    task: id.to_owned(),
+                    source,
+                });
+            }
+        }
         Ok(())
     }
 
     /// Persist the observed kind of the primary artifact without probing during rendering.
     pub async fn update_task_directory(&self, id: &str, is_directory: bool) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET is_directory = $1 WHERE id = $2 AND is_directory <> $1")
-            .bind(i32::from(is_directory))
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET is_directory = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(i32::from(is_directory))
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// Refresh directory facts discovered by the existing file scan, guarding the observed path.
@@ -2855,6 +4981,7 @@ impl Db {
             let result = sqlx::query(
                 "UPDATE tasks SET is_directory = $1 WHERE id = $2 AND status = 3
                  AND save_dir = $3 AND file_name = $4 AND file_missing IN (0, 1)
+                 AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$2)
                  AND is_directory <> $1",
             )
             .bind(i32::from(update.is_directory))
@@ -2911,7 +5038,7 @@ impl Db {
                          ELSE completed_at
                      END,
                      file_hash = CASE WHEN $1 IN (0, 1, 5) THEN '' ELSE file_hash END
-                 WHERE id IN ({placeholders})"
+                 WHERE worker_nonce = '' AND id IN ({placeholders})"
             );
             let mut query = sqlx::query(AssertSqlSafe(sql))
                 .bind(status)
@@ -2927,12 +5054,40 @@ impl Db {
     /// 记录任务落盘文件的哈希（`algo=hex`）。下载器在校验和校验通过时调用，此时
     /// 任务尚在下载态，随后的完成写入（status→3）保留该值。
     pub async fn set_task_file_hash(&self, id: &str, file_hash: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET file_hash = $1 WHERE id = $2")
-            .bind(file_hash)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET file_hash = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(file_hash)
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
+    }
+
+    pub(crate) async fn hash_revision(
+        &self,
+        task: &TaskInfo,
+    ) -> Result<Option<HashRevision>, DbError> {
+        let row = sqlx::query(
+            "SELECT result_revision, request_revision, run_nonce FROM tasks
+             WHERE id=$1 AND status=3 AND file_missing=0 AND completed_at=$2
+               AND save_dir=$3 AND file_name=$4 AND file_hash=$5
+               AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)",
+        )
+        .bind(&task.task_id)
+        .bind(&task.completed_at)
+        .bind(&task.save_dir)
+        .bind(&task.file_name)
+        .bind(&task.file_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(HashRevision {
+            result: row.try_get(0)?,
+            request: row.try_get(1)?,
+            run: row.try_get(2)?,
+            previous: task.file_hash.clone(),
+        }))
     }
 
     /// 写回实际摘要，仅适用于同一完成代和同一路径。
@@ -2942,11 +5097,14 @@ impl Db {
         completed_at: &str,
         location: (&str, &str),
         file_hash: &str,
+        revision: &HashRevision,
     ) -> Result<bool, DbError> {
         let result = sqlx::query(
             "UPDATE tasks SET file_hash = $1
              WHERE id = $2 AND status = 3 AND completed_at = $3 AND file_missing = 0
                  AND save_dir = $4 AND file_name = $5 AND is_directory = 0
+                 AND result_revision=$6 AND request_revision=$7 AND run_nonce=$8 AND file_hash=$9
+                 AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$2)
                  AND NOT EXISTS (SELECT 1 FROM task_artifacts
                                  WHERE task_id = $2 AND file_name <> $5)",
         )
@@ -2955,6 +5113,10 @@ impl Db {
         .bind(completed_at)
         .bind(location.0)
         .bind(location.1)
+        .bind(revision.result)
+        .bind(revision.request)
+        .bind(&revision.run)
+        .bind(&revision.previous)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -2978,7 +5140,8 @@ impl Db {
     /// # }
     /// ```
     pub async fn update_task_file_missing(&self, id: &str, missing: bool) -> Result<bool, DbError> {
-        let result = sqlx::query("UPDATE tasks SET file_missing = $1 WHERE id = $2 AND status = 3")
+        let result = sqlx::query("UPDATE tasks SET file_missing = $1 WHERE id = $2 AND status = 3 AND file_missing IN (0, 1)
+            AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$2)")
             .bind(missing as i32)
             .bind(id)
             .execute(&self.pool)
@@ -2988,6 +5151,142 @@ impl Db {
 
     // 0 = present, 1 = unexpectedly missing, 2 = explicitly cleared,
     // 3 = explicit unlink pending. The scanner may only write states 0 and 1.
+    pub(crate) async fn clear_layout(
+        &self,
+        id: &str,
+        pending: bool,
+    ) -> Result<Option<ClearLayout>, DbError> {
+        let row = sqlx::query(
+            "SELECT save_dir, file_name, audio_output_name, result_revision, file_clear_receipt, exists_decision, url
+             FROM tasks WHERE id = $1 AND status = 3 AND file_missing = $2 AND worker_nonce = ''
+             AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)",
+        ).bind(id).bind(if pending { 3 } else { 0 }).fetch_optional(&self.pool).await?;
+        let Some(row) = row else { return Ok(None) };
+        let decision: String = row.try_get("exists_decision")?;
+        if crate::file_exists::ExistsDecision::from_db(&decision).has_unowned_path() {
+            return Ok(None);
+        }
+        let mut artifacts = self.load_task_artifacts(id).await?;
+        artifacts.sort_unstable();
+        Ok(Some(ClearLayout {
+            id: id.to_owned(),
+            url: row.try_get("url")?,
+            dir: row.try_get("save_dir")?,
+            primary: row.try_get("file_name")?,
+            audio: row.try_get("audio_output_name")?,
+            revision: row.try_get("result_revision")?,
+            receipt: row.try_get("file_clear_receipt")?,
+            artifacts,
+        }))
+    }
+
+    // The result trigger advances the revision on both transitions. Check the
+    // artifact registry under the same row lock as add_task_artifact.
+    pub(crate) async fn transition_clear(
+        &self,
+        layout: &ClearLayout,
+        transition: ClearTransition<'_>,
+    ) -> Result<(), DbError> {
+        let mut claim = None;
+        let mut relinquish = None;
+        let (old, new, receipt) = match transition {
+            ClearTransition::Begin(receipt) if !receipt.is_empty() && layout.receipt.is_empty() => {
+                (0, 3, receipt)
+            }
+            ClearTransition::Retry {
+                receipt,
+                action,
+                intent,
+            } if !layout.receipt.is_empty() => {
+                claim = Some((action, intent));
+                (3, 3, receipt)
+            }
+            ClearTransition::Abandon {
+                action,
+                intent,
+                lost,
+            } if !layout.receipt.is_empty()
+                && !lost.is_empty()
+                && !lost.contains(&layout.primary.as_str()) =>
+            {
+                relinquish = Some((action, intent, lost));
+                // Intentional partial loss: preserve survivor ownership, never rescan as accidental.
+                (3, 5, layout.receipt.as_str())
+            }
+            ClearTransition::Finish { removed } => (3, if removed { 2 } else { 0 }, ""),
+            _ => return Err(DbError::InvalidConfig("invalid clear intent".into())),
+        };
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            let updated = sqlx::query(
+                "UPDATE tasks SET file_missing = $1, file_clear_receipt = $2
+                 WHERE id = $3 AND status = 3 AND worker_nonce = '' AND file_missing = $4
+                 AND result_revision = $5 AND save_dir = $6 AND file_name = $7
+                 AND audio_output_name = $8 AND file_clear_receipt = $9",
+            )
+            .bind(new)
+            .bind(receipt)
+            .bind(&layout.id)
+            .bind(old)
+            .bind(layout.revision)
+            .bind(&layout.dir)
+            .bind(&layout.primary)
+            .bind(&layout.audio)
+            .bind(&layout.receipt)
+            .execute(&mut *tx)
+            .await?;
+            let mut names: Vec<String> =
+                sqlx::query_scalar("SELECT file_name FROM task_artifacts WHERE task_id = $1")
+                    .bind(&layout.id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            names.sort_unstable();
+            if updated.rows_affected() != 1 || names != layout.artifacts {
+                tx.rollback().await?;
+                return Err(sqlx::Error::RowNotFound);
+            }
+            if let Some((action, intent)) = claim {
+                sqlx::query("INSERT INTO removal_actions(action_id,intent,result) VALUES($1,$2,'clear_pending')")
+                    .bind(action).bind(intent).execute(&mut *tx).await?;
+            }
+            if let Some((action, intent, lost)) = relinquish {
+                sqlx::query("INSERT INTO removal_actions(action_id,intent,result) VALUES($1,$2,'clear_abandoned_partial')")
+                    .bind(action).bind(intent).execute(&mut *tx).await?;
+                for name in lost {
+                    sqlx::query("DELETE FROM task_artifacts WHERE task_id=$1 AND file_name=$2")
+                        .bind(&layout.id).bind(*name).execute(&mut *tx).await?;
+                    if *name == layout.audio {
+                        sqlx::query("UPDATE tasks SET audio_output_name='' WHERE id=$1")
+                            .bind(&layout.id).execute(&mut *tx).await?;
+                    }
+                }
+            }
+            if old == 3 && !layout.receipt.is_empty() {
+                #[derive(serde::Deserialize)]
+                struct Attempt { child: Option<[u8;16]> }
+                let attempt: Attempt = serde_json::from_str(&layout.receipt)
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+                if let Some(child) = attempt.child {
+                    let outcome = match new {
+                        2 => "clear_absent",
+                        0 => "clear_intact",
+                        _ => "clear_partial",
+                    };
+                    if sqlx::query("UPDATE removal_actions SET result=$1 WHERE action_id=$2 AND result='clear_pending'")
+                        .bind(outcome).bind(uuid::Uuid::from_bytes(child).to_string()).execute(&mut *tx).await?.rows_affected() != 1 {
+                        tx.rollback().await?;
+                        return Err(sqlx::Error::RowNotFound);
+                    }
+                }
+            }
+            tx.commit().await
+        }
+        .await;
+        write.finish(result).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn begin_task_file_clear(&self, id: &str) -> Result<bool, DbError> {
         let result = sqlx::query(
             "UPDATE tasks SET file_missing = 3 WHERE id = $1 AND status = 3 AND file_missing = 0",
@@ -2998,6 +5297,7 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    #[cfg(test)]
     pub(crate) async fn finish_task_file_clear(
         &self,
         id: &str,
@@ -3013,17 +5313,12 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn pending_task_file_clears(
-        &self,
-    ) -> Result<Vec<(String, String, String)>, DbError> {
-        let rows = sqlx::query(
-            "SELECT id, save_dir, file_name FROM tasks WHERE status = 3 AND file_missing = 3",
+    pub(crate) async fn pending_task_file_clears(&self) -> Result<Vec<String>, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM tasks WHERE status = 3 AND file_missing = 3")
+                .fetch_all(&self.pool)
+                .await?,
         )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
-            .collect()
     }
 
     // file_missing = 4 is an internal pre-start state, not a completed missing file.
@@ -3034,61 +5329,316 @@ impl Db {
         id: &str,
         preserve_shared_file: bool,
     ) -> Result<bool, DbError> {
-        let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query(
-            "UPDATE tasks SET status = 0, file_missing = 4, downloaded_bytes = 0, total_bytes = 0,
+        crate::speed_history::with_reset(
+            self,
+            id,
+            self.commit_missing_restart(id, preserve_shared_file),
+        )
+        .await
+    }
+
+    async fn restart_write(&self) -> Result<DurableStorageWrite, DbError> {
+        let mut write = self.durable_storage_write().await?;
+        // A cancelled COMMIT must never return an uncertain session to the pool.
+        write.restored = false;
+        Ok(write)
+    }
+
+    async fn commit_missing_restart(
+        &self,
+        id: &str,
+        preserve_shared_file: bool,
+    ) -> Result<bool, DbError> {
+        let expected = self.retry_budget(id).await?;
+        let operation = uuid::Uuid::new_v4().to_string();
+        let mut write = self.restart_write().await?;
+        let mut tx = write.begin().await?;
+        let prepared = self
+            .prepare_missing_restart(&mut tx, id, preserve_shared_file, &operation, &expected)
+            .await
+            .and_then(|prepared| {
+                if let Some((op, _)) = &prepared {
+                    self.retry_operations.pin_restart(op)?;
+                }
+                Ok(prepared)
+            });
+        let (op, _held) = match prepared {
+            Ok(Some(result)) => result,
+            other => {
+                tx.rollback().await?;
+                write.finish_restart().await?;
+                return other.map(|_| false);
+            }
+        };
+        if let Err(source) = tx.commit().await {
+            drop(write);
+            tracing::warn!(%source, %operation, "checking missing restart decision");
+            let accepted = self.resolve_missing_restart(&op).await.map_err(|error| {
+                DbError::RemovalActionUnknown {
+                    operation,
+                    source: match error {
+                        DbError::Sqlx(source) => source,
+                        other => sqlx::Error::Protocol(other.to_string()),
+                    },
+                }
+            })?;
+            if !accepted {
+                self.release_restart(&op);
+            }
+            return Ok(accepted);
+        }
+        write.finish_restart().await?;
+        Ok(true)
+    }
+
+    fn missing_restart_properties(raw: &str) -> Result<std::borrow::Cow<'_, str>, DbError> {
+        let invalid = || DbError::InvalidConfig("invalid restart properties".into());
+        let properties: crate::task_edit::TaskProperties = serde_json::from_str(raw)
+            .map_err(|error| DbError::InvalidConfig(format!("decode task properties: {error}")))?;
+        let mut rest = raw
+            .trim_start()
+            .strip_prefix('{')
+            .ok_or_else(invalid)?
+            .trim_start();
+        if properties.fresh_download {
+            return Ok(std::borrow::Cow::Borrowed(raw));
+        }
+        // Preserve unknown values verbatim, including numbers outside serde_json::Value's range.
+        let nonempty = !rest.starts_with('}');
+        let (width, text) = loop {
+            if rest.starts_with('}') {
+                break (
+                    0,
+                    if nonempty {
+                        ",\"freshDownload\":true"
+                    } else {
+                        "\"freshDownload\":true"
+                    },
+                );
+            }
+            let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let key = keys.next().and_then(Result::ok).ok_or_else(invalid)?;
+            rest = rest
+                .get(keys.byte_offset()..)
+                .ok_or_else(invalid)?
+                .trim_start()
+                .strip_prefix(':')
+                .ok_or_else(invalid)?
+                .trim_start();
+            if key == "freshDownload" {
+                if !rest.starts_with("false") {
+                    return Err(invalid());
+                }
+                break (5, "true");
+            }
+            let mut values =
+                serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+            values.next().and_then(Result::ok).ok_or_else(invalid)?;
+            rest = rest
+                .get(values.byte_offset()..)
+                .ok_or_else(invalid)?
+                .trim_start();
+            if let Some(next) = rest.strip_prefix(',') {
+                rest = next.trim_start();
+            }
+        };
+        let mut updated = String::with_capacity(raw.len() + text.len() - width);
+        updated.push_str(raw.get(..raw.len() - rest.len()).ok_or_else(invalid)?);
+        updated.push_str(text);
+        updated.push_str(rest.get(width..).ok_or_else(invalid)?);
+        Ok(std::borrow::Cow::Owned(updated))
+    }
+
+    async fn missing_restart_update(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        id: &str,
+        rename: bool,
+        (revision, intent): (i64, i64),
+        missing: i32,
+        raw: &str,
+        properties: &str,
+    ) -> Result<u64, DbError> {
+        Ok(sqlx::query(
+            "UPDATE tasks SET edit_properties=$8, status = 0, file_missing = 4, downloaded_bytes = 0, total_bytes = 0, ed2k_binding = '', run_nonce = '',
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
                  error_message = '', completed_at = '', file_hash = '', is_directory = 0,
-                 exists_decision = CASE WHEN $2 = 1 THEN $3 ELSE '' END,
-                 orig_etag = '', orig_last_modified = '', range_verified = 1,
+                 exists_decision = CASE WHEN $2 = 1 OR file_missing=5 OR EXISTS (
+                     SELECT 1 FROM delivery_observations o WHERE o.task_id=tasks.id
+                     AND o.result_revision=tasks.result_revision AND o.all_absent=0
+                 ) THEN $3 ELSE '' END,
+                 orig_etag = '', orig_last_modified = '', range_verified = 1, initial_http_hint = 0,
                  source_changed = 0, http_resume_identity = '', http_single_resume_bytes = 0,
                  http_checksum_discard = '',
-                 http_partial_name = '', audio_partial_name = '', audio_output_name = ''
-             WHERE id = $1 AND status = 3 AND (file_missing IN (1, 2) OR $2 = 1)",
+                 http_partial_name = '', audio_partial_name = '', audio_output_name = '', file_clear_receipt = ''
+             WHERE id = $1 AND worker_nonce='' AND status = 3 AND file_missing <> 3 AND (file_missing IN (1, 2, 5) OR $2 = 1)
+             AND result_revision=$4 AND request_revision=$5 AND file_missing=$6 AND edit_properties=$7
+             AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$1)",
         )
         .bind(id)
-        .bind(i32::from(preserve_shared_file))
+        .bind(i32::from(rename))
         .bind(crate::file_exists::ExistsDecision::Rename.as_db())
-        .execute(&mut *tx)
+        .bind(revision).bind(intent).bind(missing).bind(raw).bind(properties)
+        .execute(&mut **tx)
         .await?
-        .rows_affected();
-        if updated == 0 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        let raw: String = sqlx::query_scalar("SELECT edit_properties FROM tasks WHERE id = $1")
+        .rows_affected())
+    }
+
+    async fn prepare_missing_restart(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Any>,
+        id: &str,
+        preserve_shared_file: bool,
+        operation: &str,
+        expected: &retry_cycle::Budget,
+    ) -> Result<
+        Option<(
+            Arc<retry_cycle::Restart>,
+            Vec<(String, String, std::fs::File)>,
+        )>,
+        DbError,
+    > {
+        let row = sqlx::query("SELECT t.result_revision,t.request_revision,t.file_missing,t.save_dir,t.file_name,
+            t.audio_output_name,t.url,CASE WHEN t.file_missing=5 THEN t.file_clear_receipt ELSE COALESCE(o.evidence,'') END,t.edit_properties
+            FROM tasks t LEFT JOIN delivery_observations o ON o.task_id=t.id AND o.result_revision=t.result_revision
+            AND o.request_revision=t.request_revision AND o.audio=t.audio_output_name AND o.source=t.source_mark_receipt
+            WHERE t.id=$1 AND t.status=3 AND t.worker_nonce=''")
+            .bind(id).fetch_optional(&mut **tx).await?;
+        let Some(row) = row else { return Ok(None) };
+        let revision: i64 = row.try_get(0)?;
+        let intent: i64 = row.try_get(1)?;
+        let missing: i32 = row.try_get(2)?;
+        let receipt: String = row.try_get(7)?;
+        let dir: String = row.try_get(3)?;
+        let mut held = Vec::new();
+        if missing == 5 || (missing == 1 && !receipt.is_empty()) {
+            let artifacts = sqlx::query_scalar(
+                "SELECT file_name FROM task_artifacts WHERE task_id=$1 ORDER BY file_name",
+            )
             .bind(id)
-            .fetch_one(&mut *tx)
+            .fetch_all(&mut **tx)
             .await?;
-        let mut properties: crate::task_edit::TaskProperties = serde_json::from_str(&raw)
-            .map_err(|error| DbError::InvalidConfig(format!("decode task properties: {error}")))?;
-        if !properties.fresh_download {
-            properties.fresh_download = true;
-            let properties = serde_json::to_string(&properties).map_err(|error| {
-                DbError::InvalidConfig(format!("encode task properties: {error}"))
-            })?;
-            sqlx::query("UPDATE tasks SET edit_properties = $1 WHERE id = $2")
-                .bind(properties)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            let layout = ClearLayout {
+                id: id.to_owned(),
+                revision,
+                dir: dir.clone(),
+                primary: row.try_get(4)?,
+                audio: row.try_get(5)?,
+                url: row.try_get(6)?,
+                artifacts,
+                receipt,
+            };
+            held = crate::download_manager::cleanup_permit::restart_survivors(
+                self.replacement_guard().await?,
+                layout,
+                missing == 5,
+            )
+            .await?;
         }
+        let raw: String = row.try_get(8)?;
+        let properties = Self::missing_restart_properties(&raw)?;
+        let overflow = || DbError::InvalidConfig("restart revision overflow".into());
+        let next_result = revision.checked_add(1).ok_or_else(overflow)?;
+        let next_request = intent.checked_add(1).ok_or_else(overflow)?;
+        if (revision, intent) != (expected.failure, expected.request) {
+            return Ok(None);
+        }
+        let removal = serde_json::to_string(&(id, intent, revision, missing, preserve_shared_file))
+            .map_err(std::io::Error::other)?;
+        let op = self
+            .reserve_restart(tx, id, operation, expected, removal)
+            .await?;
+        if Self::missing_restart_update(
+            tx,
+            id,
+            preserve_shared_file || !held.is_empty(),
+            (revision, intent),
+            missing,
+            &raw,
+            &properties,
+        )
+        .await?
+            == 0
+        {
+            return Ok(None);
+        }
+        op.key().transfer(tx).await?;
+        sqlx::query("INSERT INTO removal_actions(action_id,intent,result) VALUES($1,$2,'restart_retained') RETURNING action_id")
+            .bind(operation).bind(&op.removal).fetch_one(&mut **tx).await?;
+        let mut members = Vec::with_capacity(held.len());
+        let deleted = serde_json::to_string(&[id]).map_err(std::io::Error::other)?;
+        if !held.is_empty() {
+            Self::invalidate_removal_view(tx).await?;
+            sqlx::query("INSERT INTO shared_cleanup_batches(operation_id,deleted_tasks,member_count) VALUES($1,$2,$3) RETURNING operation_id")
+                .bind(operation).bind(&deleted)
+                .bind(held.len() as i64).fetch_one(&mut **tx).await?;
+            for (name, evidence, _) in &held {
+                let member = uuid::Uuid::new_v4().to_string();
+                sqlx::query("INSERT INTO shared_cleanup_members(operation_id,member_id,save_dir,name,evidence,phase,revision)
+                    VALUES($1,$2,$3,$4,$5,'retained',0) RETURNING member_id")
+                    .bind(operation).bind(&member).bind(&dir).bind(name).bind(evidence)
+                    .fetch_one(&mut **tx).await?;
+                members.push(member);
+            }
+        }
+
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("DELETE FROM ed2k_blocks WHERE task_id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM task_speed_history WHERE task_id = $1")
+            .bind(id)
+            .execute(&mut **tx)
             .await?;
         // The new download must not inherit registrations from the previous transfer.
+        sqlx::query("DELETE FROM missing_candidates WHERE task_id=$1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM delivery_observations WHERE task_id=$1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
         sqlx::query("DELETE FROM task_artifacts WHERE task_id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        clear_hls_checkpoints(&mut tx, id).await?;
-        tx.commit().await?;
-        Ok(true)
+        clear_hls_checkpoints(tx, id).await?;
+        sqlx::query(
+            "SELECT 1 FROM tasks t JOIN removal_actions a ON a.action_id=$2
+            WHERE t.id=$1 AND t.status=0 AND t.file_missing=4 AND t.worker_nonce=''
+            AND t.result_revision=$4 AND a.intent=$3 AND a.result='restart_retained'
+            AND t.request_revision=$5 AND t.edit_properties=$6
+            AND NOT EXISTS (SELECT 1 FROM task_segments WHERE task_id=$1)
+            AND NOT EXISTS (SELECT 1 FROM ed2k_blocks WHERE task_id=$1)
+            AND NOT EXISTS (SELECT 1 FROM task_speed_history WHERE task_id=$1)
+            AND NOT EXISTS (SELECT 1 FROM missing_candidates WHERE task_id=$1)
+            AND NOT EXISTS (SELECT 1 FROM delivery_observations WHERE task_id=$1)
+            AND NOT EXISTS (SELECT 1 FROM task_artifacts WHERE task_id=$1)",
+        )
+        .bind(id)
+        .bind(operation)
+        .bind(&op.removal)
+        .bind(next_result)
+        .bind(next_request)
+        .bind(properties.as_ref())
+        .fetch_one(&mut **tx)
+        .await?;
+        if !held.is_empty() {
+            sqlx::query("SELECT 1 FROM shared_cleanup_batches WHERE operation_id=$1 AND deleted_tasks=$2
+                AND member_count=$3 AND member_count=(SELECT COUNT(*) FROM shared_cleanup_members WHERE operation_id=$1)")
+                .bind(operation).bind(deleted).bind(held.len() as i64).fetch_one(&mut **tx).await?;
+            for (member, (name, evidence, _)) in members.iter().zip(&held) {
+                sqlx::query("SELECT 1 FROM shared_cleanup_members WHERE operation_id=$1 AND member_id=$2
+                    AND save_dir=$3 AND name=$4 AND evidence=$5 AND phase='retained' AND revision=0")
+                    .bind(operation).bind(member).bind(&dir).bind(name).bind(evidence).fetch_one(&mut **tx).await?;
+            }
+        }
+        op.verify(tx).await?;
+        Ok(Some((op, held)))
     }
 
     // Publish the reserved name before the downloader can create any resumable state.
@@ -3099,11 +5649,12 @@ impl Db {
     ) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
         let properties: Option<String> = sqlx::query_scalar(
-            "UPDATE tasks SET file_name = $1, file_missing = 0 WHERE id = $2 AND file_missing = 4
+            "UPDATE tasks SET file_name = $1, file_missing = 0 WHERE id = $2 AND file_missing = 4 AND worker_nonce = $3
              RETURNING edit_properties",
         )
         .bind(name)
         .bind(id)
+        .bind(self.run_nonce(id)?)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(properties) = properties else {
@@ -3147,7 +5698,8 @@ impl Db {
         let mut applied = Vec::with_capacity(updates.len());
         for (id, missing) in updates {
             let result = sqlx::query(
-                "UPDATE tasks SET file_missing = $1 WHERE id = $2 AND status = 3 AND file_missing IN (0, 1)",
+                "UPDATE tasks SET file_missing = $1 WHERE id = $2 AND status = 3 AND file_missing IN (0, 1)
+                 AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$2)",
             )
             .bind(*missing as i32)
             .bind(id.as_str())
@@ -3167,12 +5719,15 @@ impl Db {
         task_id: &str,
         uploaded_at_completion: i64,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET uploaded_at_completion = $1 WHERE id = $2")
-            .bind(uploaded_at_completion)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written = sqlx::query(
+            "UPDATE tasks SET uploaded_at_completion = $1 WHERE id = $2 AND worker_nonce = $3",
+        )
+        .bind(uploaded_at_completion)
+        .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
+        .execute(&self.pool)
+        .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 更新任务做种状态与辅助说明，并清空做种起始时间（用于停止/删除/重置）。
@@ -3182,15 +5737,16 @@ impl Db {
         seeding_status: i32,
         message: &str,
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE tasks SET seeding_status = $1, seeding_message = $2, seeding_started_at = 0 WHERE id = $3",
+        let written = sqlx::query(
+            "UPDATE tasks SET seeding_status = $1, seeding_message = $2, seeding_started_at = 0 WHERE id = $3 AND worker_nonce = $4",
         )
         .bind(seeding_status)
         .bind(message)
         .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     /// 原子增加任务已上传字节数，并返回更新后的累计值（BT 做种增量累计）。
@@ -3207,39 +5763,71 @@ impl Db {
         Ok(total)
     }
 
-    /// 做种 tick 的批量落库：单事务内累加各任务的上传增量、写入做种时长快照，
-    /// 返回有增量的任务更新后的累计上传字节。N 个做种者一轮只付一次提交代价。
-    pub async fn apply_seeding_tick(
+    /// 按会话绝对水位结账。丢失回执后重放只补尚未提交的部分。
+    #[cfg(any(feature = "bt", test))]
+    pub(crate) async fn apply_seeding_tick(
         &self,
-        uploaded_deltas: &[(String, i64)],
+        session: &str,
+        marks: &[(String, i64)],
         seeding_times: &[(String, i64)],
     ) -> Result<Vec<(String, i64)>, DbError> {
-        if uploaded_deltas.is_empty() && seeding_times.is_empty() {
+        if marks.is_empty() && seeding_times.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tx = self.pool.begin().await?;
-        let mut totals = Vec::with_capacity(uploaded_deltas.len());
-        for (id, delta) in uploaded_deltas {
-            sqlx::query("UPDATE tasks SET uploaded_bytes = uploaded_bytes + $1 WHERE id = $2")
-                .bind(*delta)
+        let mut tx = self.begin_write().await?;
+        let mut totals = Vec::with_capacity(marks.len());
+        for (id, mark) in marks {
+            if *mark < 0 {
+                return Err(DbError::InvalidConfig("negative seed watermark".into()));
+            }
+            let prior: Option<i64> = sqlx::query_scalar(
+                "INSERT INTO seed_watermarks(task_id, session, mark)
+                 SELECT id, $2, CASE WHEN seed_upload_session = $2 THEN seed_upload_mark ELSE 0 END
+                 FROM tasks WHERE id = $1
+                 ON CONFLICT(task_id, session) DO UPDATE SET mark = seed_watermarks.mark
+                 RETURNING mark",
+            )
+            .bind(id.as_str())
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(prior) = prior else { continue };
+            let delta = mark
+                .checked_sub(prior)
+                .filter(|_| prior >= 0)
+                .ok_or_else(|| DbError::InvalidConfig("invalid seed watermark".into()))?
+                .max(0);
+            let total: Option<i64> = sqlx::query_scalar(
+                "UPDATE tasks SET uploaded_bytes = uploaded_bytes + $1
+                 WHERE id = $2 AND uploaded_bytes BETWEEN 0 AND $3 RETURNING uploaded_bytes",
+            )
+            .bind(delta)
+            .bind(id.as_str())
+            .bind(i64::MAX - delta)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let total =
+                total.ok_or_else(|| DbError::InvalidConfig("seed upload overflow".into()))?;
+            if delta > 0 {
+                sqlx::query(
+                    "UPDATE seed_watermarks SET mark = $1 WHERE task_id = $2 AND session = $3",
+                )
+                .bind(*mark)
                 .bind(id.as_str())
+                .bind(session)
                 .execute(&mut *tx)
                 .await?;
-            let total: Option<i64> =
-                sqlx::query_scalar("SELECT uploaded_bytes FROM tasks WHERE id = $1")
-                    .bind(id.as_str())
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if let Some(total) = total {
-                totals.push((id.clone(), total));
             }
+            totals.push((id.clone(), total));
         }
         for (id, secs) in seeding_times {
-            sqlx::query("UPDATE tasks SET seeding_time_secs = $1 WHERE id = $2")
-                .bind(*secs)
-                .bind(id.as_str())
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE tasks SET seeding_time_secs = $1 WHERE id = $2 AND seeding_time_secs < $1",
+            )
+            .bind(*secs)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(totals)
@@ -3251,27 +5839,29 @@ impl Db {
         task_id: &str,
         started_at_unix: i64,
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE tasks SET seeding_status = 1, seeding_message = '', seeding_started_at = $1 WHERE id = $2",
+        let written = sqlx::query(
+            "UPDATE tasks SET seeding_status = 1, seeding_message = '', seeding_started_at = $1 WHERE id = $2 AND worker_nonce = $3",
         )
         .bind(started_at_unix)
         .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     /// 标记任务为排队做种（活动做种数达上限，等待槽位）。
     /// 不动 seeding_time_secs——排队期间不计时。
     pub async fn set_task_seeding_queued(&self, task_id: &str) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE tasks SET seeding_status = 8, seeding_message = $1, seeding_started_at = 0 WHERE id = $2",
+        let written = sqlx::query(
+            "UPDATE tasks SET seeding_status = 8, seeding_message = $1, seeding_started_at = 0 WHERE id = $2 AND worker_nonce = $3",
         )
         .bind(crate::bt_seeding::SEEDING_QUEUED_MESSAGE)
         .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     /// 读取任务累计做种秒数（跨暂停/重启累计的基线）。
@@ -3285,11 +5875,13 @@ impl Db {
 
     /// 写入任务累计做种秒数（周期快照或停止时的最终结算值）。
     pub async fn set_task_seeding_time(&self, task_id: &str, secs: i64) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET seeding_time_secs = $1 WHERE id = $2")
-            .bind(secs)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE tasks SET seeding_time_secs = $1 WHERE id = $2 AND seeding_time_secs < $1",
+        )
+        .bind(secs)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -3446,32 +6038,128 @@ impl Db {
         }))
     }
 
-    /// 写入逐文件优先级（[`Self::get_task_bt_file_state`] 的第一列）。
-    pub async fn set_task_bt_file_priorities(
-        &self,
-        task_id: &str,
-        priorities: &str,
-    ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET bt_file_priorities = $1 WHERE id = $2")
-            .bind(priorities)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    #[cfg(feature = "bt")]
+    pub(crate) async fn bt_priority_revision(&self, id: &str) -> Result<i64, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT result_revision FROM tasks WHERE id=$1 AND worker_nonce=$2 AND status<>3
+             AND bt_selected_files<>'' AND NOT EXISTS (SELECT 1 FROM config WHERE key=$3)",
+        )
+        .bind(id)
+        .bind(self.run_nonce(id)?)
+        .bind(crate::bt_move::journal_key(id))
+        .fetch_one(&self.pool)
+        .await?)
     }
 
-    /// 写入文件重命名表（[`Self::get_task_bt_file_state`] 的第二列）。
-    pub async fn set_task_bt_file_renames(
+    #[cfg(feature = "bt")]
+    pub(crate) async fn commit_bt_priorities(
         &self,
-        task_id: &str,
-        renames: &str,
+        id: &str,
+        revision: i64,
+        files: &[crate::bt_task_files::TorrentFileFact],
+        levels: &[u8],
+        progress: &[u64],
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET bt_file_renames = $1 WHERE id = $2")
-            .bind(renames)
-            .bind(task_id)
-            .execute(&self.pool)
+        use crate::bt_task_files::{format_priority_table, selection_from_levels};
+        let (indices, all) = selection_from_levels(files, levels);
+        if files.len() != levels.len() || (!all && indices.is_empty()) {
+            return Err(DbError::InvalidConfig("empty BT selection".into()));
+        }
+        let selection = if all {
+            "all".to_owned()
+        } else {
+            indices
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let priorities = format_priority_table(levels);
+        let mut total = 0_i64;
+        let mut done = 0_i64;
+        for (index, (file, level)) in files.iter().zip(levels).enumerate() {
+            if !file.padding && *level > 0 {
+                let size = i64::try_from(file.size)
+                    .map_err(|_| DbError::InvalidConfig("BT file too large".into()))?;
+                total = total
+                    .checked_add(size)
+                    .ok_or_else(|| DbError::InvalidConfig("BT selection too large".into()))?;
+                done += i64::try_from(progress.get(index).copied().unwrap_or(0))
+                    .unwrap_or(size)
+                    .min(size);
+            }
+        }
+        let nonce = self.run_nonce(id)?;
+        let next = revision
+            .checked_add(1)
+            .ok_or_else(|| DbError::InvalidConfig("BT selection revision exhausted".into()))?;
+        let mut write = self.durable_storage_write().await?;
+        let mut submitted = false;
+        let result = async {
+            let mut tx = write.begin().await?;
+            let updated = sqlx::query(
+                "UPDATE tasks SET bt_selected_files=$1,bt_file_priorities=$2,
+                total_bytes=$3,downloaded_bytes=$4,result_revision=result_revision+1
+                WHERE id=$5 AND worker_nonce=$6 AND status<>3 AND bt_selected_files<>''
+                AND result_revision=$7 AND NOT EXISTS (SELECT 1 FROM config WHERE key=$8)
+                AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$5)",
+            )
+            .bind(&selection)
+            .bind(&priorities)
+            .bind(total)
+            .bind(done)
+            .bind(id)
+            .bind(nonce)
+            .bind(revision)
+            .bind(crate::bt_move::journal_key(id))
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+            if updated.rows_affected() != 1 {
+                return Err(sqlx::Error::RowNotFound);
+            }
+            sqlx::query(
+                "SELECT id FROM tasks WHERE bt_selected_files=$1 AND bt_file_priorities=$2
+                AND total_bytes=$3 AND downloaded_bytes=$4 AND id=$5 AND worker_nonce=$6 AND result_revision=$7",
+            )
+            .bind(&selection)
+            .bind(&priorities)
+            .bind(total)
+            .bind(done)
+            .bind(id)
+            .bind(nonce)
+            .bind(next)
+            .fetch_one(&mut *tx)
+            .await?;
+            submitted = true;
+            tx.commit().await
+        }
+        .await;
+        match write.finish(result).await {
+            Err(error) if submitted => {
+                // Resolve a lost COMMIT reply on a fresh transaction. A worker
+                // can advance progress, but cannot change this selection epoch.
+                let mut tx = self.begin_checkpoint_write(id).await?;
+                let saved: Option<i64> = sqlx::query_scalar(
+                    "SELECT result_revision FROM tasks WHERE id=$1 AND worker_nonce=$2
+                     AND bt_selected_files=$3 AND bt_file_priorities=$4 AND total_bytes=$5",
+                )
+                .bind(id)
+                .bind(nonce)
+                .bind(selection)
+                .bind(priorities)
+                .bind(total)
+                .fetch_optional(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                if saved == Some(next) {
+                    tracing::warn!(%error, "recovered committed BT priority change");
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            outcome => outcome,
+        }
     }
 
     /// 标记 / 取消任务的做种限制豁免（手动恢复做种置 1，再次停止做种或重新下载完成时清 0）。
@@ -3480,12 +6168,15 @@ impl Db {
         task_id: &str,
         exempt: bool,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET seed_limits_exempt = $1 WHERE id = $2")
-            .bind(i32::from(exempt))
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written = sqlx::query(
+            "UPDATE tasks SET seed_limits_exempt = $1 WHERE id = $2 AND worker_nonce = $3",
+        )
+        .bind(i32::from(exempt))
+        .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
+        .execute(&self.pool)
+        .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 所有带做种限制豁免标记的任务 ID（做种求值 tick 用）。
@@ -3529,32 +6220,16 @@ impl Db {
         file_name: &str,
         total_bytes: i64,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET file_name = $1, total_bytes = $2 WHERE id = $3")
-            .bind(file_name)
-            .bind(total_bytes)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// A finalizer selected a different artifact; its metadata must not retain the old digest.
-    pub(crate) async fn replace_task_output(
-        &self,
-        id: &str,
-        file_name: &str,
-        total_bytes: i64,
-    ) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE tasks SET file_name = $1, total_bytes = $2, name_inferred = 0, file_hash = ''
-             WHERE id = $3",
+        let written = sqlx::query(
+            "UPDATE tasks SET file_name = $1, total_bytes = $2 WHERE id = $3 AND worker_nonce = $4",
         )
         .bind(file_name)
         .bind(total_bytes)
         .bind(id)
+        .bind(self.run_nonce(id)?)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     /// Resume-safe variant of `update_task_file_info`.
@@ -3590,11 +6265,17 @@ impl Db {
         // 读-判-写放进同一事务，避免池化并发下的读写间隙。
         let mut tx = self.begin_write().await?;
 
-        let stored_total: i64 = sqlx::query_scalar("SELECT total_bytes FROM tasks WHERE id = $1")
+        let lookup = match self.backend {
+            Backend::Sqlite => "SELECT total_bytes FROM tasks WHERE id = $1 AND worker_nonce = $2",
+            Backend::Postgres => {
+                "SELECT total_bytes FROM tasks WHERE id = $1 AND worker_nonce = $2 FOR UPDATE"
+            }
+        };
+        let stored_total: i64 = sqlx::query_scalar(lookup)
             .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .unwrap_or(0);
+            .bind(self.run_nonce(id)?)
+            .fetch_one(&mut *tx)
+            .await?;
 
         // Threshold: 1 % of stored size, capped at 1 MiB, floor 1 byte.
         // Must be kept in sync with the identical formula in
@@ -3668,11 +6349,12 @@ impl Db {
     ) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE tasks SET file_name = $1, name_inferred = $2 \
-             WHERE id = $3 AND (file_name = '' OR file_name IS NULL)",
+             WHERE id = $3 AND (file_name = '' OR file_name IS NULL) AND worker_nonce = $4",
         )
         .bind(file_name)
         .bind(if inferred { 1i32 } else { 0i32 })
         .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3686,13 +6368,14 @@ impl Db {
         file_name: &str,
         inferred: bool,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET file_name = $1, name_inferred = $2 WHERE id = $3")
+        let written = sqlx::query("UPDATE tasks SET file_name = $1, name_inferred = $2 WHERE id = $3 AND worker_nonce = $4")
             .bind(file_name)
             .bind(if inferred { 1i32 } else { 0i32 })
             .bind(task_id)
+            .bind(self.run_nonce(task_id)?)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     pub(crate) async fn rename_output_registrations(
@@ -3730,6 +6413,7 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn quarantine_failed_rename(&self, id: &str) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE tasks SET file_missing = CASE WHEN status = 3 THEN 2 ELSE 4 END,
@@ -3743,51 +6427,24 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn rename_task_outputs(
-        &self,
-        task: &TaskInfo,
-        name: &str,
-        moved: &[Option<(&Path, &Path)>],
-        raw_video: Option<&DashRawVideo>,
-    ) -> Result<(), DbError> {
-        let properties = serde_json::to_string(&task.properties)
-            .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
-        let task = task.task_id.as_str();
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '', edit_properties = $2 WHERE id = $3",
-        )
-        .bind(name)
-        .bind(properties)
-        .bind(task)
-        .execute(&mut *tx)
-        .await?;
-        for &(old, new) in moved.iter().flatten() {
-            Self::rename_output_registrations(&mut tx, task, old, new).await?;
-        }
-        if let Some(video) = raw_video {
-            Self::relocate_dash_video_checkpoint(&mut tx, task, video).await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// 无条件改写任务文件名，保留 `name_inferred`（引擎侧改名：启动序幕的 dedup、
     /// HLS/DASH 扩展名归一化）。来源随名字一起变时用 [`Self::set_task_file_name_with_source`]。
     pub async fn set_task_file_name(&self, task_id: &str, file_name: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET file_name = $1 WHERE id = $2")
-            .bind(file_name)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET file_name = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(file_name)
+                .bind(task_id)
+                .bind(self.run_nonce(task_id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 先读后写事务的入口。SQLite 的 deferred 事务在 SELECT 之后升级为写锁时，
     /// 若写锁被占或读快照已过期会立即返回 SQLITE_BUSY（不走 busy_timeout）；
     /// `BEGIN IMMEDIATE` 在开始时就拿写锁，冲突时按 busy_timeout 等待。
     /// PostgreSQL 的 READ COMMITTED 无此问题，沿用普通事务。
-    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
+    pub(crate) async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
         match self.backend {
             Backend::Sqlite => self.pool.begin_with("BEGIN IMMEDIATE").await,
             Backend::Postgres => self.pool.begin().await,
@@ -3799,20 +6456,93 @@ impl Db {
     /// 返回被矫正的任务 ID（按队列内顺序排列），供 `auto_resume_on_start` 恢复，
     /// 避免把用户原本手动暂停的任务一并拉起。
     pub async fn reset_incomplete_tasks_to_paused(&self) -> Result<Vec<String>, DbError> {
-        let mut tx = self.pool.begin().await?;
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE status IN (0, 1, 5) \
-             ORDER BY queue_order ASC, created_at ASC, id ASC",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        if !ids.is_empty() {
-            sqlx::query("UPDATE tasks SET status = 2 WHERE status IN (0, 1, 5)")
+        let mut tx = self.begin_write().await?;
+        if self.backend == Backend::Postgres {
+            sqlx::query("LOCK TABLE tasks IN SHARE ROW EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
         }
+        let ids = Self::reset_interrupted(&mut tx).await?;
         tx.commit().await?;
         Ok(ids)
+    }
+
+    async fn reset_interrupted(
+        tx: &mut sqlx::Transaction<'_, Any>,
+    ) -> Result<Vec<String>, DbError> {
+        // Old versions wrote implicit membership even after seeding. Boost
+        // yielders are already paused: repair membership, not resume intent.
+        Self::normalize_implicit_membership(tx).await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM tasks WHERE worker_nonce='' AND status IN (0, 1, 5) \
+             ORDER BY queue_order ASC, created_at ASC, id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+        if !ids.is_empty() {
+            sqlx::query(
+                "UPDATE tasks SET status = 2 WHERE worker_nonce='' AND status IN (0, 1, 5)",
+            )
+            .execute(&mut **tx)
+            .await?;
+            if sqlx::query(
+                "SELECT 1 FROM tasks WHERE worker_nonce='' AND status IN (0, 1, 5) LIMIT 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some()
+            {
+                return Err(DbError::InvalidConfig("incomplete startup reset".into()));
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(crate) async fn extend_task_directories(
+        &self,
+        dirs: &mut HashSet<std::path::PathBuf>,
+    ) -> Result<(), DbError> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT DISTINCT save_dir, CASE WHEN is_directory <> 0 THEN file_name END FROM tasks",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (dir, name) in rows {
+            let dir = std::path::PathBuf::from(dir);
+            if let Some(name) = name {
+                dirs.insert(dir.join(name));
+            }
+            dirs.insert(dir);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn load_tasks_snapshot(&self) -> Result<Vec<TaskInfo>, DbError> {
+        #[cfg(feature = "bt")]
+        {
+            let owner = self.seed_projection.lock().await;
+            let mut rows = self.load_all_tasks().await?;
+            if let Some(manager) = owner.as_ref() {
+                manager.project_rows(&mut rows).await?;
+            }
+            Ok(rows)
+        }
+        #[cfg(not(feature = "bt"))]
+        self.load_all_tasks().await
+    }
+
+    pub(crate) async fn load_task_snapshot(&self, id: &str) -> Result<Option<TaskInfo>, DbError> {
+        #[cfg(feature = "bt")]
+        {
+            let owner = self.seed_projection.lock().await;
+            let mut row = self.load_task_by_id(id).await?;
+            if let Some(manager) = owner.as_ref() {
+                manager.project_rows(row.as_mut_slice()).await?;
+            }
+            Ok(row)
+        }
+        #[cfg(not(feature = "bt"))]
+        self.load_task_by_id(id).await
     }
 
     pub async fn load_all_tasks(&self) -> Result<Vec<TaskInfo>, DbError> {
@@ -3833,8 +6563,13 @@ impl Db {
     /// （headless）或每次窗口获焦（桌面）跑一遍，几万任务时这是主要开销。
     pub async fn load_file_tracking_rows(&self) -> Result<Vec<FileTrackingRow>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, save_dir, file_name, file_missing, is_directory, status FROM tasks \
-             WHERE status IN (0, 1, 3, 5) AND file_missing IN (0, 1)",
+            "SELECT id, save_dir, file_name, file_missing, is_directory, status, tasks.result_revision, tasks.request_revision,
+             COALESCE(o.evidence,'') AS evidence, COALESCE(o.all_absent,0) AS all_absent
+             FROM tasks LEFT JOIN delivery_observations o ON o.task_id=tasks.id
+             AND o.result_revision=tasks.result_revision AND o.request_revision=tasks.request_revision
+             AND o.audio=tasks.audio_output_name AND o.source=tasks.source_mark_receipt
+             WHERE status IN (0, 1, 3, 5) AND file_missing IN (0, 1)
+             AND (status <> 3 OR NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=tasks.id))",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -3842,6 +6577,10 @@ impl Db {
         for row in &rows {
             out.push(FileTrackingRow {
                 task_id: row.try_get("id")?,
+                evidence: row.try_get("evidence")?,
+                all_absent: row.try_get::<i32, _>("all_absent")? != 0,
+                result_revision: row.try_get("result_revision")?,
+                request_revision: row.try_get("request_revision")?,
                 save_dir: row.try_get("save_dir").unwrap_or_default(),
                 file_name: row.try_get("file_name").unwrap_or_default(),
                 file_missing: row.try_get::<i32, _>("file_missing").unwrap_or(0) != 0,
@@ -3853,14 +6592,46 @@ impl Db {
     }
 
     pub async fn load_task_by_id(&self, id: &str) -> Result<Option<TaskInfo>, DbError> {
-        Ok(self.load_task_for_resume(id).await?.map(|(task, _)| task))
+        Ok(self
+            .load_task_for_resume(id)
+            .await?
+            .map(|(task, _, _, _)| task))
+    }
+
+    // Read source and replay constraints from one revision, not from two independent queries.
+    pub(crate) async fn load_task_for_probe(
+        &self,
+        id: &str,
+    ) -> Result<Option<(TaskInfo, bool)>, DbError> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS}, range_verified, probe_restricted, \
+             CASE WHEN resolver_plugin_id <> '' OR resolver_item <> '' OR resolver_choice_pending <> 0 \
+             THEN 1 ELSE 0 END AS resolver_owned FROM tasks WHERE id = $1"
+        );
+        let Some(row) = sqlx::query(AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let task = task_from_row(&row)?;
+        // Old captures can predate probe_restricted. An unverified browser hint is
+        // evidence against replay; an ordinary GET without Range support is not.
+        let restricted = row.try_get::<i32, _>("probe_restricted")? != 0
+            || row.try_get::<i32, _>("resolver_owned")? != 0
+            || (task.properties.browser_source.is_some()
+                && row.try_get::<i32, _>("range_verified")? == 0);
+        Ok(Some((task, restricted)))
     }
 
     pub(crate) async fn load_task_for_resume(
         &self,
         id: &str,
-    ) -> Result<Option<(TaskInfo, SourceChange)>, DbError> {
-        let sql = format!("SELECT {TASK_COLUMNS}, source_changed FROM tasks WHERE id = $1");
+    ) -> Result<Option<(TaskInfo, SourceChange, bool, i64)>, DbError> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS}, source_changed, range_verified, initial_http_hint FROM tasks WHERE id = $1"
+        );
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -3869,6 +6640,8 @@ impl Db {
             Some(row) => Ok(Some((
                 task_from_row(&row)?,
                 SourceChange::from_db(row.try_get("source_changed")?),
+                row.try_get::<i32, _>("range_verified")? != 0,
+                row.try_get("initial_http_hint")?,
             ))),
             None => Ok(None),
         }
@@ -3889,6 +6662,45 @@ impl Db {
             out.push((row.try_get("id")?, row.try_get("url")?));
         }
         Ok(out)
+    }
+
+    // Capture the transfer identity before join consumes the registry's writer.
+    pub(crate) fn stop_key(&self, id: &str) -> Option<(String, String)> {
+        self.run.as_ref()?;
+        match self.run_nonce(id) {
+            Ok(nonce) => Some((id.to_owned(), nonce.to_owned())),
+            Err(error) => {
+                crate::logger::report_error("db", "capture retiring writer", &error);
+                None
+            }
+        }
+    }
+
+    // Read the latest row, never the pre-deletion snapshot. A paused successor
+    // with the same task ID is not a surviving member of this retirement.
+    pub(crate) async fn retained_stops(
+        &self,
+        stops: &[(String, String)],
+    ) -> Result<Vec<TaskInfo>, DbError> {
+        let mut tasks = Vec::new();
+        for chunk in stops.chunks(400) {
+            let keys = (0..chunk.len())
+                .map(|i| format!("(${}, ${})", i * 2 + 1, i * 2 + 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE status=2 AND worker_nonce=''
+                 AND (id, run_nonce) IN (VALUES {keys})"
+            );
+            let mut query = sqlx::query(AssertSqlSafe(sql));
+            for (id, nonce) in chunk {
+                query = query.bind(id.as_str()).bind(nonce.as_str());
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                tasks.push(task_from_row(&row)?);
+            }
+        }
+        Ok(tasks)
     }
 
     /// Batch-load multiple tasks by ID with chunked IN clauses
@@ -3937,32 +6749,177 @@ impl Db {
         Ok(eligible)
     }
 
-    /// Recheck detached scan results before the actor removes task records.
-    pub async fn unexpectedly_missing_task_ids(
+    // A PostgreSQL scope reopens the deployment ledger with a nonblocking
+    // exclusive lock on every product check. Sibling probes must not race it.
+    pub(crate) fn scan_product_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        (self.backend == Backend::Postgres).then(Arc::default)
+    }
+
+    pub(crate) async fn missing_policy(&self) -> Result<Option<i64>, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT revision FROM missing_policy WHERE slot=1 AND EXISTS
+            (SELECT 1 FROM config WHERE key='file_missing_action' AND value='delete')",
+        )
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    pub(crate) async fn commit_file_scan(
         &self,
-        ids: &[String],
-    ) -> Result<Vec<String>, DbError> {
-        let mut results = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|i| format!("${i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT id FROM tasks WHERE status = 3 AND file_missing = 1 AND id IN ({placeholders})"
-            );
-            let mut query = sqlx::query_scalar::<Any, String>(AssertSqlSafe(sql));
-            for id in chunk {
-                query = query.bind(id.as_str());
-            }
-            results.extend(query.fetch_all(&self.pool).await?);
+        updates: Vec<(FileTrackingRow, bool, Option<DeliveryObservation>)>,
+        policy: Option<i64>,
+    ) -> Result<Vec<(String, bool)>, DbError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(results)
+        let mut tx = self.pool.begin().await?;
+        if policy.is_some() && self.backend == Backend::Postgres {
+            sqlx::query("SELECT revision FROM missing_policy WHERE slot=1 FOR UPDATE")
+                .fetch_one(&mut *tx)
+                .await?;
+        }
+        let mut changes = Vec::with_capacity(updates.len());
+        for (row, missing, observation) in updates {
+            let id = row.task_id;
+            if sqlx::query(
+                "UPDATE tasks SET file_missing=$1 WHERE id=$2 AND status=3 AND file_missing=$3
+                AND result_revision=$4 AND request_revision=$5 AND save_dir=$6 AND file_name=$7
+                AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=$2)",
+            )
+            .bind(i32::from(missing))
+            .bind(&id)
+            .bind(i32::from(row.file_missing))
+            .bind(row.result_revision)
+            .bind(row.request_revision)
+            .bind(&row.save_dir)
+            .bind(&row.file_name)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 0
+            {
+                continue;
+            }
+            sqlx::query("DELETE FROM missing_candidates WHERE task_id=$1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            if let Some(observed) = observation {
+                let mut artifacts: Vec<String> =
+                    sqlx::query_scalar("SELECT file_name FROM task_artifacts WHERE task_id=$1")
+                        .bind(&id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                artifacts.sort_unstable();
+                if observed.artifacts != artifacts {
+                    return Err(sqlx::Error::RowNotFound.into());
+                }
+                let list = serde_json::to_string(&artifacts).map_err(std::io::Error::other)?;
+                sqlx::query("INSERT INTO delivery_observations(task_id,result_revision,request_revision,evidence,all_absent,audio,artifacts,source)
+                    SELECT id,result_revision,request_revision,$2,$3,audio_output_name,$4,source_mark_receipt
+                    FROM tasks WHERE id=$1 AND audio_output_name=$5 AND source_mark_receipt=$6
+                    ON CONFLICT(task_id) DO UPDATE SET result_revision=excluded.result_revision,
+                    request_revision=excluded.request_revision,evidence=excluded.evidence,all_absent=excluded.all_absent,
+                    audio=excluded.audio,artifacts=excluded.artifacts,source=excluded.source RETURNING task_id")
+                    .bind(&id).bind(&observed.evidence).bind(i32::from(observed.all_absent)).bind(list)
+                    .bind(&observed.audio).bind(&observed.source).fetch_one(&mut *tx).await?;
+                if observed.all_absent
+                    && !row.all_absent
+                    && !row.evidence.is_empty()
+                    && let Some(policy) = policy
+                {
+                    sqlx::query("INSERT INTO missing_candidates(task_id,operation_id,policy_revision,result_revision,request_revision,save_dir,file_name,parents)
+                        SELECT id,$2,$3,result_revision,request_revision,save_dir,file_name,$4 FROM tasks
+                        WHERE id=$1 AND file_missing=1 AND is_directory=0
+                        AND EXISTS (SELECT 1 FROM missing_policy WHERE slot=1 AND revision=$3)
+                        AND EXISTS (SELECT 1 FROM config WHERE key='file_missing_action' AND value='delete')")
+                        .bind(&id).bind(uuid::Uuid::new_v4().to_string()).bind(policy).bind(observed.evidence)
+                        .execute(&mut *tx).await?;
+                }
+            }
+            if missing != row.file_missing {
+                changes.push((id, missing));
+            }
+        }
+        tx.commit().await?;
+        Ok(changes)
     }
 
     /// 删除任务及其 RSS 回链，返回状态/回链实际改变的订阅源 ID（去重）。
     pub async fn delete_task(&self, id: &str) -> Result<Vec<String>, DbError> {
         self.delete_task_with_rss_reason(id, RSS_TASK_REMOVED).await
+    }
+
+    /// Bind a deferred redownload to the exact terminal result seen before waiting.
+    pub async fn redownload_revision(&self, id: &str) -> Result<Option<i64>, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT result_revision FROM tasks WHERE id=$1 AND status IN (3,4)")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Pin both the terminal result and request across worker retirement.
+    pub async fn redownload_fence(&self, id: &str) -> Result<Option<(i64, i64)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT result_revision,request_revision FROM tasks WHERE id=$1 AND status IN (3,4)",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn split_recreation_supported(&self, id: &str) -> Result<bool, DbError> {
+        Ok(sqlx::query(
+            "SELECT 1 FROM tasks WHERE id=$1 AND status IN (3,4)
+            AND request_method='' AND cookies='' AND extra_headers IN ('','{}')
+            AND referrer='' AND proxy_url='' AND ignore_tls_errors=0 AND checksum=''
+            AND audio_url='' AND resolver_plugin_id='' AND resolver_item=''
+            AND resolver_choice_pending=0 AND offline_delivery='' AND html_only=0",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
+    /// Read a sealed history decision without reserving or resubmitting it.
+    /// Absence is inconclusive: the original transaction may still be running.
+    pub async fn history_decision(
+        &self,
+        operation: uuid::Uuid,
+        task: &str,
+        status: i32,
+        revision: i64,
+    ) -> Result<Option<bool>, DbError> {
+        let decision: Option<String> = sqlx::query_scalar(
+            "SELECT decision FROM history_removal_decisions
+             WHERE operation_id=$1 AND task_id=$2 AND status=$3 AND result_revision=$4",
+        )
+        .bind(operation.to_string())
+        .bind(task)
+        .bind(status)
+        .bind(revision)
+        .fetch_optional(&self.pool)
+        .await?;
+        match decision.as_deref() {
+            None => Ok(None),
+            Some("rejected") => Ok(Some(false)),
+            Some(value) => {
+                serde_json::from_str::<Vec<String>>(value).map_err(std::io::Error::other)?;
+                Ok(Some(true))
+            }
+        }
+    }
+
+    /// Complete identity snapshot, including nonterminal rows for prefix disambiguation.
+    pub async fn task_results(&self) -> Result<Vec<(String, i32, i64)>, DbError> {
+        Ok(
+            sqlx::query_as("SELECT id, status, result_revision FROM tasks ORDER BY created_at, id")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     #[cfg(feature = "bt")]
@@ -3979,19 +6936,245 @@ impl Db {
         id: &str,
         reason: &str,
     ) -> Result<Vec<String>, DbError> {
-        // RAII 事务：任何 `?` 提前返回时 Drop 自动 ROLLBACK，不会泄漏事务。
-        let mut tx = self.pool.begin().await?;
+        let operation = uuid::Uuid::new_v4().to_string();
+        self.commit_task_removal(id, reason, &operation).await
+    }
+
+    pub(crate) async fn commit_planned_removal(
+        &self,
+        id: &str,
+        operation: &str,
+    ) -> Result<Vec<String>, DbError> {
+        self.commit_task_removal(id, RSS_TASK_REMOVED, operation)
+            .await
+    }
+
+    async fn commit_task_removal(
+        &self,
+        id: &str,
+        reason: &str,
+        operation: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let mut tx = self.begin_write().await?;
+        Self::retain_record_scratch(&mut tx, &[id], false).await?;
+        let sources = Self::delete_task_rows(&mut tx, id, reason, operation, reason).await?;
+        let receipt = self.remux_scratch_for_tasks(&mut tx, &[id]).await?;
+        tx.commit().await?;
+        self.reclaim_remux_scratch(receipt).await;
+        Ok(sources)
+    }
+
+    pub(crate) async fn invalidate_removal_view(
+        tx: &mut sqlx::Transaction<'_, Any>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO removal_view(slot,revision) VALUES(1,1)
+            ON CONFLICT(slot) DO UPDATE SET revision=removal_view.revision+1 RETURNING revision",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn removal_pending(&self, task: &str) -> Result<bool, DbError> {
+        Ok(sqlx::query("SELECT 1 FROM removal_plans WHERE task_id=$1")
+            .bind(task)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    pub(crate) async fn pending_removals(&self) -> Result<Vec<String>, DbError> {
+        Ok(sqlx::query_scalar("SELECT task_id FROM removal_plans")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub(crate) async fn prepare_removal<'a>(
+        &self,
+        operation: &str,
+        task: &str,
+        mode: &str,
+        output: (&str, &str),
+        members: &[impl serde::Serialize],
+        deferred: impl ExactSizeIterator<Item = (&'a str, &'a str, Result<String, serde_json::Error>)>,
+    ) -> Result<(), DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let mut tx = write.begin().await?;
+        Self::invalidate_removal_view(&mut tx).await?;
+        let (dir, name) = output;
+        sqlx::query("INSERT INTO removal_plans(task_id,operation_id,mode,task_revision,run_nonce,prior_status,save_dir,file_name,members,deferred_count)
+            SELECT id,$1,$2,result_revision,run_nonce,status,save_dir,file_name,$3,$7 FROM tasks
+            WHERE id=$4 AND save_dir=$5 AND file_name=$6 AND worker_nonce='' AND file_missing NOT IN (2,3,4)
+            AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$4) RETURNING task_id")
+            .bind(operation).bind(mode).bind(members.len() as i64).bind(task).bind(dir).bind(name)
+            .bind(deferred.len() as i64).fetch_one(&mut *tx).await?;
+        for (dir, name, evidence) in deferred {
+            let evidence = evidence.map_err(std::io::Error::other)?;
+            if evidence == "null" {
+                return Err(DbError::InvalidConfig(
+                    "conflicting shared output evidence".into(),
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO removal_deferred(task_id,member_id,save_dir,name,evidence)
+                VALUES ($1,$2,$3,$4,$5) RETURNING member_id",
+            )
+            .bind(task)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(dir)
+            .bind(name)
+            .bind(evidence)
+            .fetch_one(&mut *tx)
+            .await?;
+        }
+        for (ordinal, member) in members.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO removal_steps(operation_id,task_id,member_id,ordinal,evidence,phase)
+                VALUES ($1,$2,$3,$4,$5,'pending') RETURNING member_id",
+            )
+            .bind(operation)
+            .bind(task)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(ordinal as i64)
+            .bind(serde_json::to_string(member).map_err(std::io::Error::other)?)
+            .fetch_one(&mut *tx)
+            .await?;
+        }
+        let result = tx.commit().await;
+        write.finish(result).await
+    }
+
+    pub(crate) async fn advance_removal(
+        &self,
+        operation: &str,
+        task: &str,
+        ordinal: usize,
+        completed: bool,
+    ) -> Result<(), DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let mut tx = write.begin().await?;
+        let (from, to) = if completed {
+            ("in_flight", "removed")
+        } else {
+            ("pending", "in_flight")
+        };
+        Self::invalidate_removal_view(&mut tx).await?;
+        sqlx::query("UPDATE removal_steps SET phase=$1 WHERE operation_id=$2 AND task_id=$3 AND ordinal=$4 AND phase=$5
+            AND EXISTS (SELECT 1 FROM removal_plans p JOIN tasks t ON t.id=p.task_id
+              WHERE p.operation_id=$2 AND p.task_id=$3 AND p.keep_reason='' AND t.result_revision=p.task_revision
+              AND t.run_nonce=p.run_nonce AND t.worker_nonce='' AND t.status=p.prior_status
+              AND t.file_name=p.file_name AND t.save_dir=p.save_dir)
+            RETURNING member_id")
+            .bind(to).bind(operation).bind(task).bind(ordinal as i64).bind(from)
+            .fetch_one(&mut *tx).await?;
+        let result = tx.commit().await;
+        write.finish(result).await
+    }
+
+    pub(crate) async fn retire_completed_plan(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        task: &str,
+        operation: &str,
+        child: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT deferred_count FROM removal_plans p
+            JOIN tasks t ON t.id=p.task_id WHERE p.task_id=$1 AND p.operation_id=$2
+            AND t.file_missing NOT IN (2,3,4) AND p.members>0
+            AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$1)
+            AND p.deferred_count=(SELECT COUNT(*) FROM removal_deferred WHERE task_id=$1)",
+        )
+        .bind(task)
+        .bind(operation)
+        .fetch_one(&mut **tx)
+        .await?;
+        if count > 0 {
+            sqlx::query(
+                "INSERT INTO shared_cleanup_batches(operation_id,deleted_tasks,member_count)
+                VALUES ($1,$2,$3) RETURNING operation_id",
+            )
+            .bind(child)
+            .bind(serde_json::to_string(&[task]).map_err(std::io::Error::other)?)
+            .bind(count)
+            .fetch_one(&mut **tx)
+            .await?;
+            let moved = sqlx::query("INSERT INTO shared_cleanup_members(operation_id,member_id,save_dir,name,evidence,phase,revision)
+                SELECT $1,member_id,save_dir,name,evidence,'pending',0 FROM removal_deferred WHERE task_id=$2")
+                .bind(child).bind(task).execute(&mut **tx).await?;
+            if moved.rows_affected() != count as u64
+                || sqlx::query("SELECT 1 FROM removal_deferred d WHERE d.task_id=$1 AND NOT EXISTS (
+                    SELECT 1 FROM shared_cleanup_members m WHERE m.operation_id=$2 AND m.member_id=d.member_id
+                    AND m.save_dir=d.save_dir AND m.name=d.name AND m.evidence=d.evidence AND m.phase='pending' AND m.revision=0)
+                    UNION ALL SELECT 1 FROM shared_cleanup_members m WHERE m.operation_id=$2 AND NOT EXISTS (
+                    SELECT 1 FROM removal_deferred d WHERE d.task_id=$1 AND d.member_id=m.member_id)")
+                    .bind(task).bind(child).fetch_optional(&mut **tx).await?.is_some()
+            {
+                return Err(DbError::InvalidConfig("incomplete removal handoff".into()));
+            }
+        }
+        // Record retirement is not permission to reclaim any additional files.
+        Self::retain_record_scratch(tx, &[task], true).await?;
+        Self::delete_task_rows(tx, task, RSS_TASK_REMOVED, operation, RSS_TASK_REMOVED).await
+    }
+    async fn release_removal_plans(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        operation: &str,
+        ids: &[impl AsRef<str>],
+    ) -> Result<(), DbError> {
+        let keys = numbered_placeholders(ids.len());
+        let sql = format!("DELETE FROM removal_plans WHERE task_id IN ({keys}) AND operation_id=${}
+            AND keep_reason=''
+            AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=removal_plans.task_id
+              AND t.result_revision=removal_plans.task_revision AND t.run_nonce=removal_plans.run_nonce
+              AND t.status=removal_plans.prior_status AND t.worker_nonce=''
+              AND t.save_dir=removal_plans.save_dir AND t.file_name=removal_plans.file_name)
+            AND members=(SELECT COUNT(*) FROM removal_steps s WHERE s.operation_id=removal_plans.operation_id
+              AND s.task_id=removal_plans.task_id AND (s.phase='removed' OR EXISTS (
+                SELECT 1 FROM removal_observations o WHERE o.operation_id=s.operation_id
+                AND o.member_id=s.member_id AND o.result='absent')))", ids.len()+1);
+        let mut release = sqlx::query(AssertSqlSafe(sql));
+        let mut outstanding = sqlx::query(AssertSqlSafe(format!(
+            "SELECT 1 FROM removal_plans WHERE task_id IN ({keys})"
+        )));
+        for id in ids {
+            release = release.bind(id.as_ref());
+            outstanding = outstanding.bind(id.as_ref());
+        }
+        if release
+            .bind(operation)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+            != 0
+        {
+            Self::invalidate_removal_view(tx).await?;
+        }
+        if outstanding.fetch_optional(&mut **tx).await?.is_some() {
+            return Err(DbError::InvalidConfig("unfinished file removal".into()));
+        }
+        Ok(())
+    }
+
+    async fn delete_task_rows(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        id: &str,
+        reason: &str,
+        operation: &str,
+        removal_reason: &str,
+    ) -> Result<Vec<String>, DbError> {
+        Self::release_removal_plans(tx, operation, &[id]).await?;
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("DELETE FROM torrent_files WHERE task_id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("DELETE FROM task_artifacts WHERE task_id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // Completion journals and HLS checkpoints belong to this task.
         sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4, $5, $6)")
@@ -4001,7 +7184,7 @@ impl Db {
             .bind(format!("hls_audio_resume_{id}"))
             .bind(format!("hls_filter_{id}"))
             .bind(format!("hls_audio_filter_{id}"))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // 已下载条目变为已读，而非 New：否则下一轮抓取会自动重新派发。
         // 已忽略/过滤等状态原样保留，只清除无效任务回链；与任务删除同事务。
@@ -4014,20 +7197,26 @@ impl Db {
         .bind(RssItemStatus::Ignored.as_i32())
         .bind(reason)
         .bind(id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
-        let properties: Option<Option<String>> = sqlx::query_scalar(
-            "DELETE FROM tasks WHERE id = $1 RETURNING NULLIF(edit_properties, '{}')",
+        let deleted = sqlx::query_as(
+            "DELETE FROM tasks WHERE id = $1 RETURNING id,status,result_revision,file_missing,NULLIF(edit_properties, '{}')",
         )
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
-        if let Some(properties) = properties.flatten() {
-            crate::task_edit::delete_inline_credential(&mut tx, &properties).await?;
+        if let Some(row) = deleted {
+            Self::record_removals(tx, operation, removal_reason, std::slice::from_ref(&row))
+                .await?;
+            Self::finish_deleted_row(tx, (row.3, row.4)).await?;
+        } else if sqlx::query("SELECT 1 FROM tasks WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some()
+        {
+            return Err(DbError::InvalidConfig("task removal was rejected".into()));
         }
-        let receipt = self.remux_scratch_for_tasks(&mut tx, &[id]).await?;
-        tx.commit().await?;
-        self.reclaim_remux_scratch(receipt).await;
         affected_sources.sort_unstable();
         affected_sources.dedup();
         Ok(affected_sources)
@@ -4040,8 +7229,242 @@ impl Db {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let operation = uuid::Uuid::new_v4().to_string();
+        self.commit_task_batch(ids, &operation, false).await
+    }
+
+    pub(crate) async fn commit_task_batch(
+        &self,
+        ids: &[String],
+        operation: &str,
+        require_all: bool,
+    ) -> Result<Vec<String>, DbError> {
+        let tx = self.begin_write().await?;
+        let (sources, receipts) = self
+            .delete_batch_in(tx, ids, false, require_all, operation)
+            .await?;
+        self.reclaim_remux_scratch(receipts).await;
+        Ok(sources)
+    }
+
+    pub(crate) async fn retire_expired_results(
+        &self,
+        rows: &[(String, String, i64)],
+    ) -> Result<(Vec<String>, Vec<String>), DbError> {
+        let mut tx = self.begin_write().await?;
+        let mut retired = Vec::with_capacity(rows.len());
+        for chunk in rows.chunks(250) {
+            let keys = (0..chunk.len())
+                .map(|i| {
+                    let n = i * 3;
+                    format!("(${}, ${}, ${})", n + 1, n + 2, n + 3)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("UPDATE tasks SET result_revision = result_revision
+                WHERE (id, completed_at, result_revision) IN (VALUES {keys})
+                AND status = 3 AND seeding_status NOT IN (1,8) AND file_missing NOT IN (2,3,4)
+                AND NOT EXISTS (SELECT 1 FROM removal_plans WHERE task_id=tasks.id)
+                AND NOT EXISTS (SELECT 1 FROM config WHERE key IN (${} || tasks.id, ${} || tasks.id))
+                RETURNING id", chunk.len()*3+1, chunk.len()*3+2);
+            let mut query = sqlx::query_scalar::<Any, String>(AssertSqlSafe(sql));
+            for (id, time, revision) in chunk {
+                query = query.bind(id.as_str()).bind(time.as_str()).bind(*revision);
+            }
+            retired.extend(
+                query
+                    .bind(crate::task_edit::storage::JOURNAL_PREFIX)
+                    .bind(BT_MOVE_JOURNAL_PREFIX)
+                    .fetch_all(&mut *tx)
+                    .await?,
+            );
+        }
+        let operation = uuid::Uuid::new_v4().to_string();
+        let (sources, _) = self
+            .delete_batch_in(tx, &retired, true, true, &operation)
+            .await?;
+        Ok((retired, sources))
+    }
+
+    pub(crate) async fn delete_with_shared_outputs<'a>(
+        &self,
+        ids: &[String],
+        operation: &str,
+        members: impl ExactSizeIterator<Item = (&'a str, &'a str, Result<String, serde_json::Error>)>,
+    ) -> Result<Vec<String>, DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let mut tx = write.begin().await?;
+        Self::invalidate_removal_view(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO shared_cleanup_batches(operation_id,deleted_tasks,member_count) VALUES ($1,$2,$3) RETURNING operation_id",
+        )
+        .bind(operation)
+        .bind(serde_json::to_string(ids).map_err(std::io::Error::other)?)
+        .bind(members.len() as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        for (dir, name, evidence) in members {
+            sqlx::query("INSERT INTO shared_cleanup_members(operation_id,save_dir,name,evidence,member_id,phase,revision) VALUES ($1,$2,$3,$4,$5,'pending',0) RETURNING revision")
+                .bind(operation).bind(dir).bind(name)
+                .bind(evidence.map_err(std::io::Error::other)?)
+                .bind(uuid::Uuid::new_v4().to_string())
+                .fetch_one(&mut *tx).await?;
+        }
+        let (sources, receipts) = self
+            .delete_batch_in(tx, ids, false, true, operation)
+            .await?;
+        write.finish(Ok(())).await?;
+        self.reclaim_remux_scratch(receipts).await;
+        Ok(sources)
+    }
+
+    // From this commit onward a crash may have interrupted an unlink.
+    // A missing receipt is never permission to dispatch the member again.
+    pub(crate) async fn claim_shared_output(
+        &self,
+        operation: &str,
+        dir: &str,
+        name: &str,
+    ) -> Result<(), DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let mut tx = write.begin().await?;
+        Self::invalidate_removal_view(&mut tx).await?;
+        sqlx::query("UPDATE shared_cleanup_members SET phase='in_flight',revision=1
+            WHERE operation_id=$1 AND save_dir=$2 AND name=$3 AND phase='pending' AND revision=0 RETURNING member_id")
+            .bind(operation).bind(dir).bind(name).fetch_one(&mut *tx).await?;
+        let result = tx.commit().await;
+        write.finish(result).await
+    }
+
+    pub(crate) async fn settle_shared_output(
+        &self,
+        operation: &str,
+        dir: &str,
+        name: &str,
+        outcome: crate::download_manager::SharedOutcome,
+    ) -> Result<(), DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let mut tx = write.begin().await?;
+        let (phase, revision) = match outcome {
+            crate::download_manager::SharedOutcome::Removed => ("in_flight", 1_i64),
+            _ => ("pending", 0_i64),
+        };
+        Self::invalidate_removal_view(&mut tx).await?;
+        sqlx::query("UPDATE shared_cleanup_members SET phase=$1,revision=revision+1
+            WHERE operation_id=$2 AND save_dir=$3 AND name=$4 AND phase=$5 AND revision=$6
+            AND NOT EXISTS (SELECT 1 FROM removal_observations o WHERE o.member_id=shared_cleanup_members.member_id)
+            RETURNING revision")
+            .bind(outcome.phase())
+            .bind(operation).bind(dir).bind(name).bind(phase).bind(revision).fetch_one(&mut *tx).await?;
+        let result = tx.commit().await;
+        write.finish(result).await
+    }
+
+    // Check the exact version consumed by DELETE, not a stale preflight.
+    // Rejecting a pending receipt rolls the entire cascade back.
+    async fn finish_deleted_row(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        (missing, properties): (i32, Option<String>),
+    ) -> Result<(), DbError> {
+        if missing == 3 {
+            return Err(DbError::InvalidConfig(
+                "output cleanup is unresolved".into(),
+            ));
+        }
+        if let Some(properties) = properties {
+            crate::task_edit::delete_inline_credential(tx, &properties).await?;
+        }
+        Ok(())
+    }
+
+    // History retirement is not a cleanup request, including on the next boot.
+    // Keep the original evidence outside the replayable namespace.
+    async fn retain_record_scratch(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        ids: &[impl AsRef<str>],
+        records_only: bool,
+    ) -> Result<(), DbError> {
+        let sql = format!(
+            "UPDATE config SET key = $1 || key WHERE key IN (
+            SELECT $2 || id FROM tasks WHERE ($3 = 1 OR file_missing IN (2, 3, 4)) AND id IN ({}))",
+            (4..ids.len() + 4)
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql))
+            .bind(format!("retained_{}_", uuid::Uuid::new_v4()))
+            .bind(crate::media_output::SCRATCH_RECEIPT_PREFIX)
+            .bind(i32::from(records_only));
+        for id in ids {
+            query = query.bind(id.as_ref());
+        }
+        query.execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    // Only DELETE RETURNING knows the last committed state. A missing row or
+    // an earlier snapshot cannot establish a stop, especially across a gap.
+    async fn record_removals(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        operation: &str,
+        reason: &str,
+        rows: &[(String, i32, i64, i32, Option<String>)],
+    ) -> Result<(), DbError> {
+        for chunk in rows.chunks(300) {
+            let values = (0..chunk.len())
+                .map(|i| {
+                    let n = 3 + i * 3;
+                    format!("($1,$2,${n},${},${})", n + 1, n + 2)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "INSERT INTO task_removal_facts(operation_id,reason,task_id,prior_status,result_revision) VALUES {values}"
+            );
+            let mut query = sqlx::query(AssertSqlSafe(sql)).bind(operation).bind(reason);
+            for (id, status, revision, _, _) in chunk {
+                query = query.bind(id.as_str()).bind(*status).bind(*revision);
+            }
+            query.execute(&mut **tx).await?;
+            let keys = (3..chunk.len() + 3)
+                .map(|n| format!("${n}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut read = sqlx::query_as::<Any, (String, i32, i64)>(AssertSqlSafe(format!(
+                "SELECT task_id,prior_status,result_revision FROM task_removal_facts
+                 WHERE operation_id=$1 AND reason=$2 AND task_id IN ({keys})"
+            )))
+            .bind(operation)
+            .bind(reason);
+            for (id, ..) in chunk {
+                read = read.bind(id);
+            }
+            let facts = read.fetch_all(&mut **tx).await?;
+            let expected: HashMap<_, _> = chunk
+                .iter()
+                .map(|(id, status, revision, ..)| (id, (*status, *revision)))
+                .collect();
+            if facts.len() != chunk.len()
+                || facts
+                    .iter()
+                    .any(|(id, status, revision)| expected.get(id) != Some(&(*status, *revision)))
+            {
+                return Err(DbError::InvalidConfig("incomplete removal facts".into()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_batch_in(
+        &self,
+        mut tx: sqlx::Transaction<'_, Any>,
+        ids: &[String],
+        records_only: bool,
+        require_all: bool,
+        operation: &str,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), DbError> {
         let mut affected_sources = HashSet::new();
-        let mut tx = self.pool.begin().await?;
         let mut receipts = Vec::new();
         const CHUNK: usize = 500;
         for chunk in ids.chunks(CHUNK) {
@@ -4050,6 +7473,23 @@ impl Db {
                 .collect::<Vec<_>>()
                 .join(",");
 
+            let lock = if self.backend == Backend::Postgres {
+                " FOR UPDATE"
+            } else {
+                ""
+            };
+            let mut select = sqlx::query_scalar::<Any, String>(AssertSqlSafe(format!(
+                "SELECT id FROM tasks WHERE id IN ({placeholders}) ORDER BY id{lock}"
+            )));
+            for id in chunk {
+                select = select.bind(id);
+            }
+            let mut expected: HashSet<_> = select.fetch_all(&mut *tx).await?.into_iter().collect();
+            if require_all && expected.len() != chunk.len() {
+                return Err(DbError::InvalidConfig("stale task retirement".into()));
+            }
+            Self::release_removal_plans(&mut tx, operation, chunk).await?;
+            Self::retain_record_scratch(&mut tx, chunk, records_only).await?;
             for table in ["task_segments", "torrent_files", "task_artifacts"] {
                 let sql = format!("DELETE FROM {table} WHERE task_id IN ({placeholders})");
                 let mut query = sqlx::query(AssertSqlSafe(sql));
@@ -4092,23 +7532,35 @@ impl Db {
             affected_sources.extend(sources);
 
             let sql = format!(
-                "DELETE FROM tasks WHERE id IN ({placeholders}) RETURNING NULLIF(edit_properties, '{{}}')"
+                "DELETE FROM tasks WHERE id IN ({placeholders}) RETURNING id,status,result_revision,file_missing,NULLIF(edit_properties, '{{}}')"
             );
-            let mut query = sqlx::query_scalar(AssertSqlSafe(sql));
+            let mut query = sqlx::query_as(AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id.as_str());
             }
-            let properties: Vec<Option<String>> = query.fetch_all(&mut *tx).await?;
-            for properties in properties.into_iter().flatten() {
-                crate::task_edit::delete_inline_credential(&mut tx, &properties).await?;
+            let removed: Vec<(String, i32, i64, i32, Option<String>)> =
+                query.fetch_all(&mut *tx).await?;
+            if removed.len() != expected.len() || removed.iter().any(|row| !expected.remove(&row.0))
+            {
+                return Err(DbError::InvalidConfig("incomplete task retirement".into()));
             }
-            receipts.extend(self.remux_scratch_for_tasks(&mut tx, chunk).await?);
+            let reason = if records_only {
+                "expired_result"
+            } else {
+                RSS_TASK_REMOVED
+            };
+            Self::record_removals(&mut tx, operation, reason, &removed).await?;
+            for (_, _, _, missing, properties) in removed {
+                Self::finish_deleted_row(&mut tx, (missing, properties)).await?;
+            }
+            if !records_only {
+                receipts.extend(self.remux_scratch_for_tasks(&mut tx, chunk).await?);
+            }
         }
         tx.commit().await?;
-        self.reclaim_remux_scratch(receipts).await;
         let mut affected_sources: Vec<_> = affected_sources.into_iter().collect();
         affected_sources.sort_unstable();
-        Ok(affected_sources)
+        Ok((affected_sources, receipts))
     }
 
     async fn remux_scratch_for_tasks(
@@ -4142,8 +7594,14 @@ impl Db {
     }
 
     async fn reclaim_remux_scratch(&self, receipts: Vec<(String, String)>) {
+        let deadline = crate::media_output::cleanup_deadline();
         for (key, receipt) in receipts {
-            if let Err(error) = crate::media_output::reclaim_scratch_receipt(&receipt).await {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if let Err(error) =
+                crate::media_output::reclaim_scratch_receipt(self, &receipt, deadline).await
+            {
                 tracing::warn!(%key, %error, "could not reclaim remux scratch; keeping ownership receipt");
             } else if let Err(error) =
                 sqlx::query("DELETE FROM config WHERE key = $1 AND value = $2")
@@ -4186,14 +7644,20 @@ impl Db {
     ///
     /// 幂等：重复登记同名产物为 no-op。
     pub async fn add_task_artifact(&self, task_id: &str, file_name: &str) -> Result<(), DbError> {
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        sqlx::query("SELECT 1 FROM tasks WHERE id = $1 AND file_missing <> 3")
+            .bind(task_id)
+            .fetch_one(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO task_artifacts (task_id, file_name) VALUES ($1, $2)
              ON CONFLICT (task_id, file_name) DO NOTHING",
         )
         .bind(task_id)
         .bind(file_name)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -4240,10 +7704,11 @@ impl Db {
     pub(crate) async fn record_http_partial(&self, task: &str, name: &str) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE tasks SET http_partial_name = $1, downloaded_bytes = 0, http_single_resume_bytes = 0,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0 WHERE id = $2",
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0 WHERE id = $2 AND worker_nonce = $3",
         )
         .bind(name)
         .bind(task)
+        .bind(self.run_nonce(task)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4268,10 +7733,11 @@ impl Db {
 
     pub(crate) async fn record_audio_partial(&self, task: &str, name: &str) -> Result<(), DbError> {
         sqlx::query(
-            "UPDATE tasks SET audio_partial_name = $1, audio_partial_version = '' WHERE id = $2",
+            "UPDATE tasks SET audio_partial_name = $1, audio_partial_version = '' WHERE id = $2 AND worker_nonce = $3",
         )
         .bind(name)
         .bind(task)
+        .bind(self.run_nonce(task)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4289,11 +7755,12 @@ impl Db {
             .map_err(|e| DbError::InvalidConfig(e.to_string()))?
             .unwrap_or_default();
         sqlx::query(
-            "UPDATE tasks SET audio_partial_version = $1 WHERE id = $2 AND audio_partial_name = $3",
+            "UPDATE tasks SET audio_partial_version = $1 WHERE id = $2 AND worker_nonce = $4 AND audio_partial_name = $3",
         )
         .bind(encoded)
         .bind(task)
         .bind(crate::output::file_name(path)?)
+        .bind(self.run_nonce(task)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4317,27 +7784,74 @@ impl Db {
     }
 
     /// Retire the audio layout and its ownership before any video rows are saved.
-    pub(crate) async fn discard_dash_audio_checkpoint(&self, task: &str) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
+    pub(crate) async fn discard_dash_audio_checkpoint(
+        &self,
+        task: &str,
+        expected_partial: &str,
+    ) -> Result<(), DbError> {
+        let mut tx = self.begin_write().await?;
+        let result = sqlx::query(
+            "UPDATE tasks SET audio_partial_name = '', audio_partial_version = '', downloaded_bytes = 0,
+                 http_single_resume_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0,
+                 src_nic_bytes = 0 WHERE id = $1 AND worker_nonce = $3 AND audio_partial_name = $2",
+        )
+        .bind(task)
+        .bind(expected_partial)
+        .bind(self.run_nonce(task)?)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(task)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "UPDATE tasks SET audio_partial_name = '', downloaded_bytes = 0,
-                 http_single_resume_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0,
-                 src_nic_bytes = 0 WHERE id = $1",
-        )
-        .bind(task)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
         Ok(())
     }
 
+    pub(crate) async fn clear_retired_audio(
+        &self,
+        task: &str,
+        expected_name: &str,
+        partial: bool,
+        checkpoint: Option<&str>,
+    ) -> Result<(), DbError> {
+        if expected_name.is_empty()
+            || checkpoint.is_some_and(|key| key.strip_prefix("hls_audio_resume_") != Some(task))
+        {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        let mut tx = self.begin_write().await?;
+        let statement = if partial {
+            "UPDATE tasks SET audio_partial_name = '', audio_partial_version = ''
+             WHERE id = $1 AND audio_partial_name = $2"
+        } else {
+            "UPDATE tasks SET audio_output_name = '' WHERE id = $1 AND audio_output_name = $2"
+        };
+        let updated = sqlx::query(statement)
+            .bind(task)
+            .bind(expected_name)
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        if let Some(key) = checkpoint {
+            sqlx::query("DELETE FROM config WHERE key = $1")
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn record_audio_output(&self, task: &str, name: &str) -> Result<(), DbError> {
         let result = sqlx::query(
-            "UPDATE tasks SET audio_partial_name = '', audio_output_name = $1 WHERE id = $2",
+            "UPDATE tasks SET audio_partial_name = '', audio_output_name = $1 WHERE id = $2 AND file_missing <> 3",
         )
         .bind(name)
         .bind(task)
@@ -4377,6 +7891,19 @@ impl Db {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(DeletionTask::from_row).transpose()?)
+    }
+
+    /// A different directory spelling or hard link can claim the same output.
+    pub(crate) async fn deletion_paths(&self) -> Result<Vec<(String, String, String)>, DbError> {
+        Ok(sqlx::query_as(
+            "WITH live AS (SELECT id,save_dir,file_name,audio_partial_name,audio_output_name,
+                    http_partial_name,status FROM tasks WHERE file_missing NOT IN (2,4))
+             SELECT id,save_dir,file_name FROM live WHERE file_name<>''
+             UNION ALL SELECT id,save_dir,audio_partial_name FROM live WHERE audio_partial_name<>''
+             UNION ALL SELECT id,save_dir,audio_output_name FROM live WHERE audio_output_name<>''
+             UNION ALL SELECT id,save_dir,http_partial_name FROM live WHERE status<>3 AND http_partial_name<>''
+             UNION ALL SELECT t.id,t.save_dir,a.file_name FROM live t JOIN task_artifacts a ON t.id=a.task_id",
+        ).fetch_all(&self.pool).await?)
     }
 
     /// 批量删除前一次读出整批任务的删除上下文，替代逐任务查询
@@ -4474,6 +8001,57 @@ impl Db {
         Ok(facts)
     }
 
+    #[cfg(feature = "bt")]
+    pub(crate) async fn confirm_bt_dialog(
+        &self,
+        task: &str,
+        from: &str,
+        to: &str,
+        selection: &str,
+        custom_name: Option<&str>,
+    ) -> Result<(), DbError> {
+        let nonce = self.run_nonce(task)?;
+        self.hold_destinations([to]).await?;
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            let expected: (String, String, String, i64) = sqlx::query_as(
+                "UPDATE tasks SET save_dir=$1, bt_selected_files=$2,
+                 bt_custom_name=COALESCE($3,bt_custom_name),
+                 result_revision=result_revision+1
+                 WHERE id=$4 AND save_dir=$5 AND worker_nonce=$6 AND bt_selected_files=''
+                 AND status<>3 AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$4)
+                 RETURNING save_dir,bt_selected_files,bt_custom_name,result_revision",
+            )
+            .bind(to)
+            .bind(selection)
+            .bind(custom_name)
+            .bind(task)
+            .bind(from)
+            .bind(nonce)
+            .fetch_one(&mut *tx)
+            .await?;
+            let actual: (String, String, String, i64) = sqlx::query_as(
+                "SELECT save_dir,bt_selected_files,bt_custom_name,result_revision FROM tasks
+                 WHERE id=$1 AND worker_nonce=$2",
+            )
+            .bind(task)
+            .bind(nonce)
+            .fetch_one(&mut *tx)
+            .await?;
+            if actual != expected
+                || actual.0 != to
+                || actual.1 != selection
+                || custom_name.is_some_and(|name| name != actual.2)
+            {
+                return Err(sqlx::Error::RowNotFound);
+            }
+            tx.commit().await
+        }
+        .await;
+        write.finish(result).await
+    }
+
     /// Persist the user's BT file selection so it survives app restart.
     ///
     /// DB encoding:
@@ -4495,12 +8073,30 @@ impl Db {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        sqlx::query("UPDATE tasks SET bt_selected_files = $1 WHERE id = $2")
-            .bind(value)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written = sqlx::query(
+            "UPDATE tasks SET bt_selected_files = $1 WHERE id = $2 AND worker_nonce = $3",
+        )
+        .bind(value)
+        .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
+        .execute(&self.pool)
+        .await?;
+        self.require_run_write(written.rows_affected())
+    }
+
+    #[cfg(feature = "bt")]
+    pub(crate) async fn bt_cleanup_inputs(
+        &self,
+        id: &str,
+    ) -> Result<(String, String, String, Option<Vec<u8>>), DbError> {
+        Ok(sqlx::query_as(
+            "SELECT t.url, t.bt_selected_files, t.bt_file_renames, f.file_bytes
+             FROM tasks t LEFT JOIN torrent_files f ON f.task_id = t.id
+             WHERE t.id = $1 AND t.file_missing NOT IN (2,3,4)",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Load the persisted BT file selection for a task.
@@ -4526,22 +8122,34 @@ impl Db {
             // Confirmed: download all files.
             return Ok(Some(Vec::new()));
         }
-        let indices = value
+        let mut indices = value
             .split(',')
-            .filter_map(|s| s.trim().parse::<i32>().ok())
-            .collect();
+            .map(|s| {
+                s.trim()
+                    .parse::<i32>()
+                    .map_err(|_| DbError::InvalidConfig("invalid BT selection".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        indices.sort_unstable();
+        if indices.first().is_some_and(|i| *i < 0)
+            || indices.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(DbError::InvalidConfig("invalid BT selection".into()));
+        }
         Ok(Some(indices))
     }
 
     /// 持久化音频轨 URL（离散音视频轨对下载）。空串 = 普通单 URL 任务。
     /// 与 `file_name`/`url` 独立，仅轨对任务写入，供重启恢复时重建轨对下载。
     pub async fn save_audio_url(&self, id: &str, audio_url: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET audio_url = $1 WHERE id = $2")
-            .bind(audio_url)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET audio_url = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(audio_url)
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 读取音频轨 URL。`None`/空串 = 非轨对任务。
@@ -4557,12 +8165,14 @@ impl Db {
     /// This column is independent of `file_name` and is never overwritten
     /// by the download engine's Phase 1 (dn=) or Phase 3 (metadata) updates.
     pub async fn save_bt_custom_name(&self, id: &str, name: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET bt_custom_name = $1 WHERE id = $2")
-            .bind(name)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET bt_custom_name = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(name)
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// Load the user-specified BT custom name.  Returns empty string when
@@ -4609,7 +8219,17 @@ impl Db {
         task_id: &str,
         segments: &[(i32, i64, i64)],
     ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        Self::insert_segments_in(&mut tx, task_id, segments).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_segments_in(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        task_id: &str,
+        segments: &[(i32, i64, i64)],
+    ) -> Result<(), DbError> {
         for (index, start, end) in segments {
             sqlx::query(
                 "INSERT INTO task_segments (task_id, segment_index, start_byte, end_byte, downloaded_bytes)
@@ -4619,10 +8239,9 @@ impl Db {
             .bind(*index)
             .bind(*start)
             .bind(*end)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -4697,6 +8316,7 @@ impl Db {
         segment_index: i32,
         downloaded_bytes: i64,
     ) -> Result<(), DbError> {
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
         sqlx::query(
             "UPDATE task_segments SET downloaded_bytes = $1
              WHERE task_id = $2 AND segment_index = $3",
@@ -4704,8 +8324,9 @@ impl Db {
         .bind(downloaded_bytes)
         .bind(task_id)
         .bind(segment_index)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -4713,108 +8334,16 @@ impl Db {
     /// 段行加载/建行调用（顺序即正确性：先夺主权，旧 spawn 的迟到写从这一刻
     /// 起全部失效，不存在"重建后、夺权前"的空窗）。
     pub async fn set_segments_epoch(&self, task_id: &str, epoch: i64) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET segments_epoch = $1 WHERE id = $2")
-            .bind(epoch)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// worker 侧的段进度写入：spawn 属主令牌 + `start_byte` 匹配双守卫 + 段长钳制。
-    ///
-    /// 防三类竞态污染：
-    /// (1) 快速 pause→resume 后，旧 spawn 迟到的写入落到新布局的段行——
-    ///     `segments_epoch` 存在性守卫使其 0 行受影响（含 start_byte 恒为 0、
-    ///     单靠边界匹配无法区分的段 0），该类静默空洞窗口彻底关闭；
-    /// (2) 同 spawn 内布局漂移的防御性兜底——`start_byte` 匹配；
-    /// (3) 写入值超过当前段长——CASE 钳制。
-    /// coordinator 侧的权威写入（`persist_split`/`flush_segments_progress`）
-    /// 在事件循环内串行执行、无跨 spawn 竞态，不经此守卫。
-    pub async fn update_segment_progress_bounded(
-        &self,
-        task_id: &str,
-        segment_index: i32,
-        downloaded_bytes: i64,
-        start_byte: i64,
-        epoch: i64,
-    ) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE task_segments SET downloaded_bytes = CASE
-                 WHEN $1 > end_byte - start_byte + 1 THEN end_byte - start_byte + 1
-                 ELSE $1 END
-             WHERE task_id = $2 AND segment_index = $3 AND start_byte = $4
-               AND EXISTS (SELECT 1 FROM tasks WHERE id = $5 AND segments_epoch = $6)",
-        )
-        .bind(downloaded_bytes)
-        .bind(task_id)
-        .bind(segment_index)
-        .bind(start_byte)
-        .bind(task_id)
-        .bind(epoch)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// 批量段进度写入（单事务）：每行复用 [`Self::update_segment_progress_bounded`]
-    /// 的 WHERE 守卫语义（epoch 存在性 + `start_byte` 匹配 + 段长钳制）。
-    ///
-    /// `rows` 为 `(segment_index, downloaded_bytes, start_byte)`；空切片为 no-op。
-    /// coordinator 周期/退出抽干 durable 水位时调用；完成写仍走单行 bounded。
-    pub(crate) async fn update_segments_progress_batch(
-        &self,
-        task_id: &str,
-        epoch: i64,
-        rows: &[(i32, i64, i64)],
-    ) -> Result<(), DbError> {
-        if rows.is_empty() {
-            return Ok(());
+        let claimed =
+            sqlx::query("UPDATE tasks SET segments_epoch = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(epoch)
+                .bind(task_id)
+                .bind(self.run_nonce(task_id)?)
+                .execute(&self.pool)
+                .await?;
+        if claimed.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
         }
-        let mut tx = self.pool.begin().await?;
-        for (seg_idx, dl_bytes, start_byte) in rows {
-            sqlx::query(
-                "UPDATE task_segments SET downloaded_bytes = CASE
-                     WHEN $1 > end_byte - start_byte + 1 THEN end_byte - start_byte + 1
-                     WHEN downloaded_bytes > $1 THEN downloaded_bytes
-                     ELSE $1 END
-                 WHERE task_id = $2 AND segment_index = $3 AND start_byte = $4
-                   AND EXISTS (SELECT 1 FROM tasks WHERE id = $5 AND segments_epoch = $6)",
-            )
-            .bind(*dl_bytes)
-            .bind(task_id)
-            .bind(*seg_idx)
-            .bind(*start_byte)
-            .bind(task_id)
-            .bind(epoch)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Flush final downloaded_bytes for all segments in a single transaction.
-    /// Used by the coordinator after download completes to ensure DB reflects
-    /// the authoritative in-memory state (capped to segment size, no overshoot).
-    pub async fn flush_segments_progress(
-        &self,
-        task_id: &str,
-        updates: Vec<(i32, i64)>, // (segment_index, downloaded_bytes)
-    ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
-        for (seg_idx, dl_bytes) in &updates {
-            sqlx::query(
-                "UPDATE task_segments SET downloaded_bytes = $1
-                 WHERE task_id = $2 AND segment_index = $3",
-            )
-            .bind(*dl_bytes)
-            .bind(task_id)
-            .bind(*seg_idx)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -4859,14 +8388,14 @@ impl Db {
         checkpoint: &str,
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query("UPDATE tasks SET file_name = $1 WHERE id = $2")
-            .bind(name)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        if updated.rows_affected() == 0 {
-            return Err(sqlx::Error::RowNotFound.into());
-        }
+        let updated =
+            sqlx::query("UPDATE tasks SET file_name = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(name)
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&mut *tx)
+                .await?;
+        self.require_run_write(updated.rows_affected())?;
         Self::write_dash_video_checkpoint(&mut tx, id, checkpoint).await?;
         tx.commit().await?;
         Ok(())
@@ -4906,7 +8435,11 @@ impl Db {
         id: &str,
     ) -> Result<DashPairVideoCheckpoint, DbError> {
         let checkpoint = self.get_config(&format!("hls_resume_{id}")).await?;
-        Ok(match checkpoint.as_deref() {
+        Ok(Self::decode_pair_checkpoint(checkpoint.as_deref()))
+    }
+
+    fn decode_pair_checkpoint(checkpoint: Option<&str>) -> DashPairVideoCheckpoint {
+        match checkpoint {
             None => DashPairVideoCheckpoint::Legacy,
             Some(value) => value
                 .strip_prefix(Self::DASH_PAIR_VIDEO_PREFIX)
@@ -4917,7 +8450,7 @@ impl Db {
                         .or_else(|| raw.parse().ok().map(DashPairVideoCheckpoint::Unverified))
                 })
                 .unwrap_or(DashPairVideoCheckpoint::Finalized),
-        })
+        }
     }
 
     pub async fn get_config(&self, key: &str) -> Result<Option<String>, DbError> {
@@ -4930,11 +8463,22 @@ impl Db {
 
     /// Set a config value (insert or update).
     pub async fn set_config(&self, key: &str, value: &str) -> Result<(), DbError> {
-        sqlx::query(CONFIG_UPSERT)
-            .bind(key)
-            .bind(value)
-            .execute(&self.pool)
-            .await?;
+        self.write_config_entry(key, Some(value)).await
+    }
+
+    async fn write_config_entry(&self, key: &str, value: Option<&str>) -> Result<(), DbError> {
+        let query = match value {
+            Some(value) => sqlx::query(CONFIG_UPSERT).bind(key).bind(value),
+            None => sqlx::query("DELETE FROM config WHERE key = $1").bind(key),
+        };
+        if self.run.is_some() || Self::media_task(key).is_some() {
+            let mut tx = self.begin_write().await?;
+            self.lock_run_config(&mut tx, key).await?;
+            query.execute(&mut *tx).await?;
+            tx.commit().await?;
+        } else {
+            query.execute(&self.pool).await?;
+        }
         Ok(())
     }
 
@@ -4946,9 +8490,7 @@ impl Db {
         };
         if self.backend == Backend::Sqlite {
             // FULL syncs the WAL at commit. This checkout alone uses it.
-            sqlx::query("PRAGMA synchronous=FULL")
-                .execute(&mut *write.connection)
-                .await?;
+            fence::require_full_sync(&mut write.connection).await?;
         }
         Ok(write)
     }
@@ -4959,10 +8501,13 @@ impl Db {
         let mut write = self.durable_storage_write().await?;
         let query = sqlx::query(CONFIG_UPSERT).bind(key).bind(value);
         let result = match self.backend {
-            Backend::Sqlite => query.execute(&mut *write.connection).await.map(|_| ()),
-            Backend::Postgres => {
+            Backend::Sqlite if self.run.is_none() && Self::media_task(key).is_none() => {
+                query.execute(&mut *write.connection).await.map(|_| ())
+            }
+            Backend::Sqlite | Backend::Postgres => {
                 async {
                     let mut tx = write.begin().await?;
+                    self.lock_run_config(&mut tx, key).await?;
                     query.execute(&mut *tx).await?;
                     tx.commit().await
                 }
@@ -4982,6 +8527,7 @@ impl Db {
         let result = async {
             let mut tx = write.begin().await?;
             for (key, value) in entries {
+                self.lock_run_config(&mut tx, key).await?;
                 sqlx::query(CONFIG_UPSERT)
                     .bind(key)
                     .bind(value)
@@ -5001,6 +8547,7 @@ impl Db {
         values: &BTreeMap<String, String>,
     ) -> Result<u64, ConfigPatchError> {
         let mut transaction = self.begin_write().await.map_err(DbError::from)?;
+        self.serialize_config(&mut transaction).await?;
         let current = Self::stored_config_revision(&mut transaction).await?;
         if current != expected_revision {
             return Err(ConfigPatchError::RevisionConflict {
@@ -5052,6 +8599,7 @@ impl Db {
             return Ok(None);
         }
         let mut transaction = self.begin_write().await.map_err(DbError::from)?;
+        self.serialize_config(&mut transaction).await?;
         let repaired = sqlx::query(on_dangling_default_queue!("UPDATE config SET value = $1"))
             .bind(MAIN_QUEUE_ID)
             .execute(&mut *transaction)
@@ -5072,7 +8620,7 @@ impl Db {
 
     /// 事务内读取用户配置 revision（缺失 = 0）。
     async fn stored_config_revision(
-        transaction: &mut sqlx::Transaction<'static, Any>,
+        transaction: &mut sqlx::Transaction<'_, Any>,
     ) -> Result<u64, ConfigPatchError> {
         let stored: Option<String> =
             sqlx::query_scalar("SELECT value FROM config WHERE key = 'daemon_config_revision'")
@@ -5088,7 +8636,7 @@ impl Db {
 
     /// 事务内写入用户配置 revision。
     async fn store_config_revision(
-        transaction: &mut sqlx::Transaction<'static, Any>,
+        transaction: &mut sqlx::Transaction<'_, Any>,
         revision: u64,
     ) -> Result<(), ConfigPatchError> {
         sqlx::query(
@@ -5209,11 +8757,7 @@ impl Db {
 
     /// Delete a config entry by key.
     pub async fn delete_config(&self, key: &str) -> Result<(), DbError> {
-        sqlx::query("DELETE FROM config WHERE key = $1")
-            .bind(key)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.write_config_entry(key, None).await
     }
 
     /// List all config rows whose key starts with `prefix` (literal match).
@@ -5293,7 +8837,7 @@ impl Db {
         &self,
         paths: impl Iterator<Item = &'a Path>,
     ) -> Result<(), String> {
-        use crate::download_manager::content_reuse::canonicalize_lenient;
+        use crate::download_manager::content_reuse::protection::Scope;
         use crate::task_edit::storage::{JOURNAL_PREFIX, MovePlan};
 
         let edits = self
@@ -5305,25 +8849,27 @@ impl Db {
         }
         let paths: Vec<_> = paths.map(Path::to_owned).collect();
         tokio::task::spawn_blocking(move || {
-            let paths: Vec<_> = paths
-                .into_iter()
-                .map(|path| {
-                    let resolved = canonicalize_lenient(&path).ok();
-                    (path, resolved)
+            let inspect = |path: &Path| {
+                Scope::read(path).map_err(|error| {
+                    format!(
+                        "cannot check file operations at {}: {error}",
+                        path.display()
+                    )
                 })
-                .collect();
-            let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+            };
+            let scopes = paths
+                .iter()
+                .map(|path| inspect(path))
+                .collect::<Result<Vec<_>, _>>()?;
             for (_, raw) in edits {
                 let plan: MovePlan = serde_json::from_str(&raw)
                     .map_err(|_| "invalid file relocation journal".to_owned())?;
                 for target in plan.pairs.iter().flat_map(|(from, to)| [from, to]) {
-                    let resolved = canonicalize_lenient(target).ok();
-                    for (path, resolved_path) in &paths {
-                        if overlap(path, target)
-                            || resolved
-                                .as_ref()
-                                .zip(resolved_path.as_ref())
-                                .is_some_and(|(target, path)| overlap(path, target))
+                    let resolved = inspect(target)?;
+                    for (path, scope) in paths.iter().zip(&scopes) {
+                        if path.starts_with(target)
+                            || target.starts_with(path)
+                            || scope.overlaps(&resolved)
                         {
                             return Err(format!("file operations are busy at {}", path.display()));
                         }
@@ -5341,35 +8887,67 @@ impl Db {
     }
 
     /// Publish a remuxed DASH track and retire the original segment checkpoint atomically.
-    pub(crate) async fn record_dash_final_output(
+    pub(crate) async fn decide_dash_output(
         &self,
         id: &str,
         name: &str,
         bytes: i64,
         checkpoint: &str,
+        operation: &PublicationId,
     ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query(
-            "UPDATE tasks SET file_name = $1, total_bytes = $2, file_hash = '' WHERE id = $3",
-        )
-        .bind(name)
-        .bind(bytes)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() == 0 {
-            return Err(sqlx::Error::RowNotFound.into());
+        let nonce = self.run_nonce(id)?;
+        let mut write = self.durable_storage_write().await?;
+        let mut tx = write.begin().await?;
+        let decision = async {
+            operation.commit_direction(&mut tx, id, nonce).await?;
+            sqlx::query(
+                "UPDATE tasks SET file_name=$1, total_bytes=$2, file_hash='', name_inferred=0,
+                    result_revision=result_revision+1
+                 WHERE id=$3 AND worker_nonce=$4 AND EXISTS (
+                    SELECT 1 FROM output_publications p WHERE p.operation=$5 AND p.task_id=tasks.id
+                    AND p.old_name=tasks.file_name AND p.old_dir=tasks.save_dir
+                    AND p.old_revision=tasks.result_revision AND p.old_request=tasks.request_revision
+                    AND p.committed=1) RETURNING id",
+            )
+            .bind(name)
+            .bind(bytes)
+            .bind(id)
+            .bind(nonce)
+            .bind(operation.key())
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO config (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value RETURNING key",
+            )
+            .bind(checkpoint)
+            .bind(Self::DASH_FINALIZED_CHECKPOINT)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query(
+                "SELECT 1 FROM tasks t JOIN config c ON c.key=$1 AND c.value=$2
+                 JOIN output_publications p ON p.task_id=t.id AND p.operation=$7 AND p.committed=1
+                 WHERE t.id=$3 AND t.worker_nonce=$4 AND t.file_name=$5 AND t.total_bytes=$6
+                 AND t.file_hash='' AND t.name_inferred=0 AND t.save_dir=p.old_dir",
+            )
+            .bind(checkpoint)
+            .bind(Self::DASH_FINALIZED_CHECKPOINT)
+            .bind(id)
+            .bind(nonce)
+            .bind(name)
+            .bind(bytes)
+            .bind(operation.key())
+            .fetch_one(&mut *tx)
+            .await
         }
-        sqlx::query(
-            "INSERT INTO config (key, value) VALUES ($1, $2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(checkpoint)
-        .bind(Self::DASH_FINALIZED_CHECKPOINT)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await;
+        if let Err(error) = decision {
+            let rollback = tx.rollback().await;
+            write.finish(rollback).await?;
+            return Err(error.into());
+        }
+        let commit = tx.commit().await;
+        write.finish(commit).await
     }
 
     pub(crate) async fn unfinished_dash_paths(&self) -> Result<Vec<(String, String)>, DbError> {
@@ -5474,6 +9052,45 @@ impl Db {
         .await?)
     }
 
+    pub(crate) async fn adoption_binding(&self, id: &str) -> Result<AdoptionBinding, DbError> {
+        let (directory, name, result, request, decision) = sqlx::query_as(
+            "SELECT save_dir,file_name,result_revision,request_revision,exists_decision
+             FROM tasks WHERE id=$1 AND worker_nonce=$2",
+        )
+        .bind(id)
+        .bind(self.run_nonce(id)?)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(AdoptionBinding {
+            nonce: self.run_nonce(id)?.to_owned(),
+            directory,
+            name,
+            result,
+            request,
+            decision,
+        })
+    }
+
+    pub(crate) async fn adopt_file(
+        &self,
+        id: &str,
+        adoption: Adoption<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<bool, DbError> {
+        let Adoption {
+            binding,
+            destination,
+            size,
+            hash,
+            version,
+        } = adoption;
+        let receipt = serde_json::to_string(&(uuid::Uuid::new_v4().to_string(), version))
+            .map_err(std::io::Error::other)?;
+        self.commit_adoption(id, binding, destination, (size, hash), &receipt, cancel)
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn complete_reused_file(
         &self,
         id: &str,
@@ -5483,11 +9100,45 @@ impl Db {
         expected_decision: crate::file_exists::ExistsDecision,
         cancel: &CancellationToken,
     ) -> Result<bool, DbError> {
-        let (save_dir, name) = destination;
+        let binding = self.adoption_binding(id).await?;
+        if binding.decision != expected_decision.as_db() {
+            return Ok(false);
+        }
+        self.commit_adoption(
+            id,
+            &binding,
+            destination,
+            (size, file_hash),
+            "fixture",
+            cancel,
+        )
+        .await
+    }
+
+    async fn commit_adoption(
+        &self,
+        id: &str,
+        binding: &AdoptionBinding,
+        (save_dir, name): (&str, &str),
+        (size, file_hash): (i64, &str),
+        receipt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool, DbError> {
+        use crate::file_exists::ExistsDecision;
         if cancel.is_cancelled() {
             return Ok(false);
         }
-        let mut tx = self.pool.begin().await?;
+        let decision = if file_hash.is_empty() {
+            ExistsDecision::Skip
+        } else {
+            ExistsDecision::Reuse
+        };
+        let nonce = self.run_nonce(id)?;
+        if nonce != binding.nonce {
+            return Ok(false);
+        }
+        let mut write = self.durable_storage_write().await?;
+        let mut tx = write.begin().await?;
         // Reusing elsewhere would remove a member from its manifest's directory layout.
         // RSS enclosure placement follows the subscription or its archive route;
         // a verified duplicate must not silently redirect it to another directory.
@@ -5496,8 +9147,11 @@ impl Db {
         let result = sqlx::query(
             "UPDATE tasks SET save_dir = $1, file_name = $2, total_bytes = $3, downloaded_bytes = $3,
                     file_hash = $4, completed_at = $5, exists_decision = $6, status = 3,
-                    name_inferred = 0, file_missing = 0, is_directory = 0, error_message = ''
-             WHERE id = $7 AND exists_decision = $8
+                    name_inferred = 0, file_missing = 0, is_directory = 0, error_message = '',
+                    adoption_receipt = $14, source_mark_receipt = ''
+             WHERE id = $7 AND worker_nonce = $9 AND exists_decision = $8
+               AND save_dir=$10 AND file_name=$11 AND result_revision=$12 AND request_revision=$13
+               AND finalize_receipt='' AND NOT EXISTS (SELECT 1 FROM output_publications WHERE task_id=$7)
                AND (status IN (0, 1, 5) OR (status = 2 AND save_dir = $1 AND file_name = $2))
                AND (rss_source_id = '' OR save_dir = $1)
                AND (($8 = '' AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0)
@@ -5508,18 +9162,53 @@ impl Db {
         .bind(size)
         .bind(file_hash)
         .bind(chrono_now())
-        .bind(crate::file_exists::ExistsDecision::Reuse.as_db())
+        .bind(decision.as_db())
         .bind(id)
-        .bind(expected_decision.as_db())
+        .bind(&binding.decision)
+        .bind(nonce)
+        .bind(&binding.directory)
+        .bind(&binding.name)
+        .bind(binding.result)
+        .bind(binding.request)
+        .bind(receipt)
         .execute(&mut *tx)
         .await?;
         // Cancellation may follow the initial check while the update waits for
         // another writer. Until commit the completed row is not yet published.
         if result.rows_affected() == 0 || cancel.is_cancelled() {
-            tx.rollback().await?;
+            let rollback = tx.rollback().await;
+            write.finish(rollback).await?;
             return Ok(false);
         }
-        tx.commit().await?;
+        // Both task_result_changed and task_request_retired fire on adoption.
+        let confirmed = || {
+            sqlx::query(
+                "SELECT 1 FROM tasks WHERE id=$1 AND worker_nonce=$2 AND adoption_receipt=$3
+                 AND status=3 AND save_dir=$4 AND file_name=$5 AND total_bytes=$6 AND downloaded_bytes=$6
+                 AND file_hash=$7 AND exists_decision=$8 AND result_revision=$9 AND request_revision=$10",
+            )
+            .bind(id)
+            .bind(nonce)
+            .bind(receipt)
+            .bind(save_dir)
+            .bind(name)
+            .bind(size)
+            .bind(file_hash)
+            .bind(decision.as_db())
+            .bind(binding.result.checked_add(1))
+            .bind(binding.request.checked_add(1))
+        };
+        if let Err(error) = confirmed().fetch_one(&mut *tx).await {
+            let rollback = tx.rollback().await;
+            write.finish(rollback).await?;
+            return Err(error.into());
+        }
+        let committed = tx.commit().await;
+        if let Err(error) = write.finish(committed).await
+            && confirmed().fetch_optional(&self.pool).await?.is_none()
+        {
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -5810,21 +9499,21 @@ impl Db {
         let rows = self
             .list_expired_completed_task_ids_after(cutoff_secs, limit, None)
             .await?;
-        Ok(rows.into_iter().map(|(id, _)| id).collect())
+        Ok(rows.into_iter().map(|(id, _, _)| id).collect())
     }
 
     /// 同 [`Self::list_expired_completed_task_ids`]，但从 `(completed_at, id)` 之后继续。
-    /// `after` 为 `None` 时从头开始。返回 `(id, completed_at)`，调用方据此推进游标，
+    /// `after` 为 `None` 时从头开始。返回 `(id, completed_at, result_revision)`，调用方据此推进游标，
     /// 以免本轮要跳过的 id 占满一页后反复选中同一批。
     pub(crate) async fn list_expired_completed_task_ids_after(
         &self,
         cutoff_secs: i64,
         limit: i64,
         after: Option<(&str, &str)>,
-    ) -> Result<Vec<(String, String)>, DbError> {
+    ) -> Result<Vec<(String, String, i64)>, DbError> {
         let (after_completed_at, after_id) = after.unwrap_or(("", ""));
         let sql = format!(
-            "SELECT id, completed_at FROM tasks
+            "SELECT id, completed_at, result_revision FROM tasks
              WHERE status = 3 AND completed_at <> ''
                AND seeding_status NOT IN ({active}, {queued})
                AND (CASE WHEN completed_at = '' THEN 0 ELSE CAST(completed_at AS BIGINT) END) < $1
@@ -5843,7 +9532,11 @@ impl Db {
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            out.push((row.try_get("id")?, row.try_get("completed_at")?));
+            out.push((
+                row.try_get("id")?,
+                row.try_get("completed_at")?,
+                row.try_get("result_revision")?,
+            ));
         }
         Ok(out)
     }
@@ -5924,10 +9617,19 @@ impl Db {
 
     /// Delete all segment rows for a task (used when total_bytes changes on resume).
     pub async fn delete_segments(&self, task_id: &str) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        Self::delete_segments_in(&mut tx, task_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_segments_in(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        task_id: &str,
+    ) -> Result<(), DbError> {
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(task_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // Discard representation evidence with the bytes it described.
         sqlx::query(
@@ -5936,9 +9638,8 @@ impl Db {
              WHERE id = $1",
         )
         .bind(task_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -5947,23 +9648,27 @@ impl Db {
         &self,
         task_id: &str,
     ) -> Result<bool, DbError> {
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
         let deleted = sqlx::query(
             "DELETE FROM task_segments WHERE task_id = $1 AND NOT EXISTS (
                  SELECT 1 FROM task_segments WHERE task_id = $1 AND downloaded_bytes > 0
              )",
         )
         .bind(task_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(deleted.rows_affected() > 0)
     }
 
     /// Discard a completed reuse task's segment layout without changing its counters.
     pub(crate) async fn delete_segment_rows(&self, task_id: &str) -> Result<(), DbError> {
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(task_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -5973,7 +9678,7 @@ impl Db {
 
     /// Initialise missing block rows in bounded batches without overwriting resume state.
     pub async fn init_ed2k_blocks(&self, task_id: &str, block_count: u64) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
         let mut first = 0_u64;
         while first < block_count {
             let end = first.saturating_add(256).min(block_count);
@@ -5998,10 +9703,16 @@ impl Db {
 
     /// Invalidated temp data must not retain verified block markers.
     pub async fn reset_ed2k_blocks(&self, task_id: &str) -> Result<(), DbError> {
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
         sqlx::query("UPDATE ed2k_blocks SET state = 0, downloaded_bytes = 0 WHERE task_id = $1")
             .bind(task_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("UPDATE tasks SET ed2k_binding = '', downloaded_bytes = 0 WHERE id = $1")
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -6057,7 +9768,36 @@ impl Db {
         if blocks.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        Self::write_ed2k_blocks(&mut tx, task_id, blocks).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn begin_checkpoint_write(
+        &self,
+        task_id: &str,
+    ) -> Result<sqlx::Transaction<'static, Any>, DbError> {
+        let mut tx = self.begin_write().await?;
+        let lock = match self.backend {
+            Backend::Sqlite => "SELECT 1 FROM tasks WHERE id = $1 AND worker_nonce = $2",
+            Backend::Postgres => {
+                "SELECT 1 FROM tasks WHERE id = $1 AND worker_nonce = $2 FOR UPDATE"
+            }
+        };
+        sqlx::query(lock)
+            .bind(task_id)
+            .bind(self.run_nonce(task_id)?)
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    async fn write_ed2k_blocks(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        task_id: &str,
+        blocks: &[(u64, i64, i64, bool)],
+    ) -> Result<(), DbError> {
         for chunk in blocks.chunks(128) {
             let values = (0..chunk.len())
                 .map(|i| {
@@ -6088,8 +9828,52 @@ impl Db {
                     .bind(bytes)
                     .bind(i64::from(bump_retry));
             }
-            query.execute(&mut *tx).await?;
+            query.execute(&mut **tx).await?;
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "ed2k")]
+    pub(crate) async fn ed2k_binding(&self, task_id: &str) -> Result<Option<String>, DbError> {
+        let value: String = sqlx::query_scalar(
+            "SELECT ed2k_binding FROM tasks WHERE id = $1 AND worker_nonce = $2",
+        )
+        .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((!value.is_empty()).then_some(value))
+    }
+
+    #[cfg(feature = "ed2k")]
+    pub(crate) async fn checkpoint_ed2k(
+        &self,
+        task_id: &str,
+        expected: Option<&str>,
+        binding: &str,
+        blocks: &[(u64, i64, i64, bool)],
+        hashes: Option<&[u8]>,
+    ) -> Result<(), DbError> {
+        if binding.is_empty() {
+            return Err(DbError::InvalidConfig("empty eD2K binding".into()));
+        }
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        let changed =
+            sqlx::query("UPDATE tasks SET ed2k_binding = $1 WHERE id = $2 AND ed2k_binding = $3")
+                .bind(binding)
+                .bind(task_id)
+                .bind(expected.unwrap_or_default())
+                .execute(&mut *tx)
+                .await?;
+        if changed.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        Self::write_ed2k_blocks(&mut tx, task_id, blocks).await?;
+        if let Some(hashes) = hashes {
+            Self::write_ed2k_hashset(&mut tx, task_id, hashes).await?;
+        }
+        sqlx::query("UPDATE tasks SET downloaded_bytes = (SELECT COALESCE(SUM(downloaded_bytes),0) FROM ed2k_blocks WHERE task_id = $1 AND state = 3) WHERE id = $1")
+            .bind(task_id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -6097,13 +9881,24 @@ impl Db {
     /// Persist the verified hashset blob (concatenated 16B * part_count block
     /// hashes, network order, no phantom-tail append). Idempotent (upsert).
     pub async fn save_ed2k_hashset(&self, task_id: &str, hashes: &[u8]) -> Result<(), DbError> {
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        Self::write_ed2k_hashset(&mut tx, task_id, hashes).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn write_ed2k_hashset(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        task_id: &str,
+        hashes: &[u8],
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO ed2k_hashset (task_id, hashes) VALUES ($1, $2)
              ON CONFLICT (task_id) DO UPDATE SET hashes = excluded.hashes",
         )
         .bind(task_id)
         .bind(hashes)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
@@ -6120,10 +9915,19 @@ impl Db {
 
     /// Reset all segment progress for a task back to zero.
     pub async fn reset_segments_progress(&self, task_id: &str) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        Self::reset_segments_progress_in(&mut tx, task_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn reset_segments_progress_in(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        task_id: &str,
+    ) -> Result<(), DbError> {
         sqlx::query("UPDATE task_segments SET downloaded_bytes = 0 WHERE task_id = $1")
             .bind(task_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query(
             "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0,
@@ -6131,20 +9935,21 @@ impl Db {
              WHERE id = $1",
         )
         .bind(task_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
     /// Update the segment count for a task (e.g. after dynamic calculation).
     pub async fn update_task_segments(&self, id: &str, segments: i32) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET segments = $1 WHERE id = $2")
-            .bind(segments)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET segments = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(segments)
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// Persist a task's proxy override; an empty value follows global routing.
@@ -6157,128 +9962,16 @@ impl Db {
         Ok(())
     }
 
-    /// Insert or replace a single segment row (used by dynamic segment coordinator).
-    ///
-    /// This is the upsert counterpart to `insert_segments` — it handles a single
-    /// segment that may or may not already exist in the DB.
-    pub async fn upsert_segment(
-        &self,
-        task_id: &str,
-        segment_index: i32,
-        start_byte: i64,
-        end_byte: i64,
-        downloaded_bytes: i64,
-    ) -> Result<(), DbError> {
-        // Atomic DELETE + INSERT inside a transaction.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM task_segments WHERE task_id = $1 AND segment_index = $2")
-            .bind(task_id)
-            .bind(segment_index)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO task_segments (task_id, segment_index, start_byte, end_byte, downloaded_bytes)
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(task_id)
-        .bind(segment_index)
-        .bind(start_byte)
-        .bind(end_byte)
-        .bind(downloaded_bytes)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Atomically persist a segment split: upsert the new child segment **and**
-    /// shrink the parent's `end_byte` in a single transaction.
-    ///
-    /// This prevents the scenario where the process crashes between the two
-    /// operations, leaving overlapping byte ranges that `validate_coverage`
-    /// would have to reset.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn persist_split(
-        &self,
-        task_id: &str,
-        child_index: i32,
-        child_start: i64,
-        child_end: i64,
-        child_downloaded: i64,
-        parent_index: i32,
-        parent_new_end: i64,
-    ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
-        // 1. Upsert child segment (DELETE + INSERT).
-        sqlx::query("DELETE FROM task_segments WHERE task_id = $1 AND segment_index = $2")
-            .bind(task_id)
-            .bind(child_index)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO task_segments (task_id, segment_index, start_byte, end_byte, downloaded_bytes)
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(task_id)
-        .bind(child_index)
-        .bind(child_start)
-        .bind(child_end)
-        .bind(child_downloaded)
-        .execute(&mut *tx)
-        .await?;
-        // 2. Shrink parent's end_byte.
-        sqlx::query(
-            "UPDATE task_segments SET end_byte = $1
-             WHERE task_id = $2 AND segment_index = $3",
-        )
-        .bind(parent_new_end)
-        .bind(task_id)
-        .bind(parent_index)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// 原子持久化【开放式首段合并】：延长父段 `end_byte` 并删除全部被吸收的
-    /// Pending 段行，单事务提交（与 `persist_split` 对称——防止崩溃残留
-    /// 重叠/缺口区间，否则 resume 时 `validate_coverage` 会整体重置进度）。
-    pub async fn persist_merge(
-        &self,
-        task_id: &str,
-        parent_index: i32,
-        parent_new_end: i64,
-        absorbed: &[i32],
-    ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "UPDATE task_segments SET end_byte = $1
-             WHERE task_id = $2 AND segment_index = $3",
-        )
-        .bind(parent_new_end)
-        .bind(task_id)
-        .bind(parent_index)
-        .execute(&mut *tx)
-        .await?;
-        for idx in absorbed {
-            sqlx::query("DELETE FROM task_segments WHERE task_id = $1 AND segment_index = $2")
-                .bind(task_id)
-                .bind(*idx)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Update the total_bytes for a task.
     pub async fn update_task_total_bytes(&self, id: &str, total_bytes: i64) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET total_bytes = $1 WHERE id = $2")
-            .bind(total_bytes)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET total_bytes = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(total_bytes)
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 记录首次下载时 probe 看到的【原始】版本标识（ETag / Last-Modified）。
@@ -6289,13 +9982,14 @@ impl Db {
         etag: &str,
         last_modified: &str,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET orig_etag = $1, orig_last_modified = $2 WHERE id = $3")
+        let written = sqlx::query("UPDATE tasks SET orig_etag = $1, orig_last_modified = $2 WHERE id = $3 AND worker_nonce = $4")
             .bind(etag)
             .bind(last_modified)
             .bind(id)
+            .bind(self.run_nonce(id)?)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     /// 读取首次下载记录的原始版本标识，返回 `(orig_etag, orig_last_modified)`。
@@ -6316,12 +10010,14 @@ impl Db {
 
     /// 设置任务的 Range 能力验证标记（见 schema migration 注释）。
     pub async fn set_task_range_verified(&self, id: &str, verified: bool) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET range_verified = $1 WHERE id = $2")
-            .bind(if verified { 1i32 } else { 0i32 })
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET range_verified = $1, initial_http_hint = 0 WHERE id = $2 AND worker_nonce = $3")
+                .bind(if verified { 1i32 } else { 0i32 })
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 读取任务的 Range 能力验证标记。任务不存在/旧库默认视为已验证（true），
@@ -6348,27 +10044,19 @@ impl Db {
         if name.is_empty() && mime.is_empty() {
             return Ok(());
         }
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE tasks SET \
              resp_name = CASE WHEN resp_name = '' THEN $1 ELSE resp_name END, \
              resp_mime = CASE WHEN resp_mime = '' THEN $2 ELSE resp_mime END \
-             WHERE id = $3",
+             WHERE id = $3 AND worker_nonce = $4",
         )
         .bind(name)
         .bind(mime)
         .bind(id)
+        .bind(self.run_nonce(id)?)
         .execute(&self.pool)
         .await?;
-        Ok(())
-    }
-
-    /// 清空响应命名证据（换下载地址后旧响应不再代表新资源）。
-    pub async fn clear_task_response_naming(&self, id: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET resp_name = '', resp_mime = '' WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.require_run_write(written.rows_affected())
     }
 
     // 启动时同一快照读取名称和来源，避免在两次查询之间把用户改名当成占位名。
@@ -6401,7 +10089,7 @@ impl Db {
         }
     }
 
-    /// 设置任务的 resolver 插件 ID（空串 = 清除，供「忽略插件重试」逃生舱）。
+    /// 绑定非空的 resolver 插件 ID。手动解绑必须和失败任务的接管一起提交。
     /// 仅存 ID、不存解析结果 —— 每次 start/resume 重新 resolve 是惰性防直链过期。
     /// 显式绑定即终结多插件待选（`resolver_choice_pending` 清 0）。
     pub async fn set_task_resolver(
@@ -6409,12 +10097,18 @@ impl Db {
         id: &str,
         resolver_plugin_id: &str,
     ) -> Result<(), DbError> {
+        if resolver_plugin_id.is_empty() {
+            return Err(DbError::InvalidConfig("empty resolver binding".into()));
+        }
         sqlx::query(
-            "UPDATE tasks SET resolver_plugin_id = $1, resolver_choice_pending = 0 WHERE id = $2",
+            "UPDATE tasks SET resolver_plugin_id = $1, resolver_choice_pending = 0 WHERE id = $2
+             AND NOT EXISTS (SELECT 1 FROM resolver_retry_decisions
+                 WHERE operation_id = tasks.run_nonce AND task_id = tasks.id AND admitted = 1)
+             RETURNING id",
         )
         .bind(resolver_plugin_id)
         .bind(id)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
         Ok(())
     }
@@ -6428,6 +10122,13 @@ impl Db {
         Ok(row
             .map(|r| r.try_get::<i32, _>("resolver_choice_pending").unwrap_or(0) != 0)
             .unwrap_or(false))
+    }
+
+    #[cfg(feature = "plugins")]
+    pub(crate) async fn resolver_binding(&self, id: &str) -> Result<(String, i64, i32), DbError> {
+        Ok(sqlx::query_as(
+            "SELECT resolver_plugin_id, request_revision, resolver_choice_pending FROM tasks WHERE id=$1",
+        ).bind(id).fetch_one(&self.pool).await?)
     }
 
     /// 读取任务的 resolver 插件 ID（空串 = 无）。
@@ -6491,6 +10192,16 @@ impl Db {
     // Named queue CRUD
     // -----------------------------------------------------------------------
 
+    // An imported queue with a retired ID cannot inherit the old subscription.
+    pub(crate) async fn webhook_queue_ids(&self) -> Result<HashSet<String>, DbError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM queues EXCEPT SELECT queue_id FROM queue_deletion_receipts",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// Insert a new named download queue.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_queue(
@@ -6553,38 +10264,32 @@ impl Db {
         Ok(())
     }
 
-    /// Delete a queue; its tasks are reassigned to the builtin main queue
-    /// (清除显式 `queue_order`，按 `created_at` 先来先启动)。返回原子迁移的任务 id，
-    /// 供宿主发送定向任务归属增量，避免其物化快照继续引用已删除队列。
-    pub async fn delete_queue(&self, id: &str) -> Result<Vec<String>, DbError> {
-        let mut tx = self.pool.begin().await?;
-        let moved_ids = sqlx::query_scalar(
-            "UPDATE tasks SET queue_id = $1, queue_order = 0 WHERE queue_id = $2 RETURNING id",
-        )
-        .bind(MAIN_QUEUE_ID)
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM queues WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(moved_ids)
-    }
-
     /// Load all named queues ordered by position.
     pub async fn load_all_queues(&self) -> Result<Vec<QueueInfo>, DbError> {
+        self.queue_snapshot(|_, _, _, _| Ok(())).await
+    }
+
+    pub(crate) async fn queue_snapshot(
+        &self,
+        mut restore: impl FnMut(&str, i64, i64, &str) -> Result<(), DbError>,
+    ) -> Result<Vec<QueueInfo>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, name, speed_limit_kbps, upload_limit_kbps, max_concurrent, default_save_dir, position, default_segments, default_user_agent, is_running, schedule_enabled, schedule_start, schedule_stop, schedule_days
+            "SELECT id, name, speed_limit_kbps, upload_limit_kbps, max_concurrent, default_save_dir, position, default_segments, default_user_agent, is_running, schedule_enabled, schedule_start, schedule_stop, schedule_days, schedule_through, control_revision, control_pending
              FROM queues ORDER BY position ASC",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut queues = Vec::with_capacity(rows.len());
         for row in &rows {
+            let queue_id: String = row.try_get("id")?;
+            restore(
+                &queue_id,
+                row.try_get("schedule_through")?,
+                row.try_get("control_revision")?,
+                row.try_get::<String, _>("control_pending")?.as_str(),
+            )?;
             queues.push(QueueInfo {
-                queue_id: row.try_get("id")?,
+                queue_id,
                 name: row.try_get("name")?,
                 speed_limit_kbps: row.try_get("speed_limit_kbps")?,
                 // 迁移新增列：旧库缺列时回退 0（不限）。
@@ -6608,18 +10313,51 @@ impl Db {
     /// Move a task to a different queue, appending to the target queue's
     /// tail (`queue_order` = 目标队列现有最大值 +1)。
     pub async fn move_task_to_queue(&self, task_id: &str, queue_id: &str) -> Result<(), DbError> {
-        let next_order: i64 = sqlx::query_scalar(
-            "SELECT CAST(COALESCE(MAX(queue_order), 0) + 1 AS BIGINT) FROM tasks WHERE queue_id = $1",
+        let mut tx = self.begin_write().await?;
+        if self.backend == Backend::Postgres {
+            sqlx::query("LOCK TABLE queues, tasks IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("SELECT 1 FROM queues WHERE id=$1")
+            .bind(queue_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let current: String = sqlx::query_scalar("SELECT queue_id FROM tasks WHERE id=$1")
+            .bind(task_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if current == queue_id {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let last: i64 = sqlx::query_scalar(
+            "SELECT CAST(COALESCE(MAX(queue_order),0) AS BIGINT) FROM tasks WHERE queue_id=$1",
         )
         .bind(queue_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        sqlx::query("UPDATE tasks SET queue_id = $1, queue_order = $2 WHERE id = $3")
-            .bind(queue_id)
-            .bind(next_order as i32)
+        let next = i32::try_from(last)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .filter(|n| *n > 0)
+            .ok_or_else(|| DbError::InvalidConfig("invalid queue order".into()))?;
+        sqlx::query(
+            "UPDATE tasks SET queue_id=$1, queue_order=$2 WHERE id=$3 AND queue_id=$4 RETURNING id",
+        )
+        .bind(queue_id)
+        .bind(next)
+        .bind(task_id)
+        .bind(current)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("SELECT 1 FROM tasks WHERE id=$1 AND queue_id=$2 AND queue_order=$3")
             .bind(task_id)
-            .execute(&self.pool)
+            .bind(queue_id)
+            .bind(next)
+            .fetch_one(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -6640,6 +10378,7 @@ impl Db {
         Ok(count)
     }
 
+    #[cfg(test)]
     /// 更新队列运行状态（启动/停止队列的持久化半边）。
     pub async fn set_queue_running(&self, id: &str, running: bool) -> Result<(), DbError> {
         sqlx::query("UPDATE queues SET is_running = $1 WHERE id = $2")
@@ -6650,6 +10389,7 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     /// 更新队列的每日定时计划。`start`/`stop` 为 `HH:MM`（空 = 不定时），
     /// `days` 为星期位掩码（bit0=周一 … bit6=周日）。
     pub async fn set_queue_schedule(
@@ -6673,6 +10413,18 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn failed_in_scope(
+        &self,
+        queue: Option<&str>,
+    ) -> Result<Vec<String>, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM tasks WHERE status=4 AND (CAST($1 AS TEXT) IS NULL OR queue_id=$1)",
+        )
+        .bind(queue)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// 队列启动时应恢复的任务 ID（status ∈ {0 pending, 2 paused}），按
     /// 队列内顺序（`queue_order` → `created_at` → `id`）排列。
     pub async fn queue_startable_task_ids(&self, queue_id: &str) -> Result<Vec<String>, DbError> {
@@ -6686,37 +10438,17 @@ impl Db {
     }
 
     /// 「全局恢复」候选：所有 paused 任务中排除**已停止队列**内的任务
-    /// （停止队列由「启动队列」显式恢复；孤儿 queue_id 视作运行中）。
+    /// （停止队列由「启动队列」显式恢复；失效队列须先显式改绑）。
     pub async fn eligible_resume_task_ids(&self) -> Result<Vec<String>, DbError> {
         let rows = sqlx::query_scalar(
-            "SELECT t.id FROM tasks t LEFT JOIN queues q ON t.queue_id = q.id \
-             WHERE t.status = 2 AND COALESCE(q.is_running, 1) = 1 \
+            "SELECT t.id FROM tasks t JOIN queues q ON t.queue_id = q.id \
+             WHERE t.status = 2 AND q.is_running = 1 \
              AND COALESCE(t.request_method, '') = '' \
              ORDER BY t.queue_order ASC, t.created_at ASC, t.id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
-    }
-
-    /// 持久化队列内任务顺序：把 `ordered_ids` 依次写为 1..N 的
-    /// `queue_order`（仅更新仍属于该队列的行，容忍并发移动竞态）。
-    pub async fn reorder_queue_tasks(
-        &self,
-        queue_id: &str,
-        ordered_ids: &[String],
-    ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
-        for (i, id) in ordered_ids.iter().enumerate() {
-            sqlx::query("UPDATE tasks SET queue_order = $1 WHERE id = $2 AND queue_id = $3")
-                .bind((i + 1) as i32)
-                .bind(id.as_str())
-                .bind(queue_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(())
     }
 
     /// 播种内置队列（幂等、进程间安全）：
@@ -6744,6 +10476,23 @@ impl Db {
         .bind(MAIN_QUEUE_ID)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn normalize_implicit_membership(
+        tx: &mut sqlx::Transaction<'_, Any>,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE tasks SET queue_id = $1 WHERE queue_id = ''")
+            .bind(MAIN_QUEUE_ID)
+            .execute(&mut **tx)
+            .await?;
+        if sqlx::query("SELECT 1 FROM tasks WHERE queue_id = '' LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some()
+        {
+            return Err(DbError::InvalidConfig("unresolved implicit queue".into()));
+        }
         Ok(())
     }
 
@@ -6777,10 +10526,7 @@ impl Db {
         .bind("Download Later")
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE tasks SET queue_id = $1 WHERE queue_id = ''")
-            .bind(MAIN_QUEUE_ID)
-            .execute(&mut *tx)
-            .await?;
+        Self::normalize_implicit_membership(&mut tx).await?;
         sqlx::query(
             "INSERT INTO config (key, value) VALUES ('default_queue_id', $1) ON CONFLICT (key) DO NOTHING",
         )
@@ -6942,6 +10688,16 @@ impl Db {
 
     /// 读取逐任务「文件已存在」决定（'' / rename / overwrite / skip）；任务不存在按 '' 处理。
     pub async fn get_exists_decision(&self, task_id: &str) -> Result<String, DbError> {
+        let mut value = self.exists_record(task_id).await?;
+        if crate::file_exists::ExistsDecision::from_db(&value)
+            == crate::file_exists::ExistsDecision::Overwrite
+        {
+            value.truncate("overwrite".len());
+        }
+        Ok(value)
+    }
+
+    pub(crate) async fn exists_record(&self, task_id: &str) -> Result<String, DbError> {
         let row = sqlx::query("SELECT exists_decision FROM tasks WHERE id = $1")
             .bind(task_id)
             .fetch_optional(&self.pool)
@@ -6954,12 +10710,20 @@ impl Db {
 
     /// 写入逐任务「文件已存在」决定；空串 = 清除。
     pub async fn set_exists_decision(&self, task_id: &str, decision: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET exists_decision = $1 WHERE id = $2")
-            .bind(decision)
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        if crate::file_exists::ExistsDecision::from_db(decision).as_db() != decision {
+            return Err(DbError::InvalidConfig(
+                "invalid file conflict decision".into(),
+            ));
+        }
+        let written = sqlx::query(
+            "UPDATE tasks SET exists_decision = $1 WHERE id = $2 AND worker_nonce = $3",
+        )
+        .bind(decision)
+        .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
+        .execute(&self.pool)
+        .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 组内成员任务 ID，按启动顺序排列（`queue_order` → `created_at`）。
@@ -7024,21 +10788,31 @@ impl Db {
 
     /// 任务的分类目录路由列值（空串 = 不路由 / 任务不存在）。
     pub async fn load_task_category_route(&self, id: &str) -> Result<String, DbError> {
-        let route: Option<String> =
-            sqlx::query_scalar("SELECT category_route FROM tasks WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(route.unwrap_or_default())
+        let Some((route, stamps)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT t.category_route, COALESCE(r.route_stamps,'') FROM tasks t
+             LEFT JOIN task_creation_roots r ON r.task_id=t.id WHERE t.id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(String::new());
+        };
+        if !route.is_empty() && !stamps.is_empty() {
+            self.verify_route_anchors(&route, &stamps).await?;
+        }
+        Ok(route)
     }
     /// 持久化单个任务的分类与归档路由选择。
     pub async fn set_task_category_route(&self, id: &str, route: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET category_route = $1 WHERE id = $2")
-            .bind(route)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let written =
+            sqlx::query("UPDATE tasks SET category_route = $1 WHERE id = $2 AND worker_nonce = $3")
+                .bind(route)
+                .bind(id)
+                .bind(self.run_nonce(id)?)
+                .execute(&self.pool)
+                .await?;
+        self.require_run_write(written.rows_affected())
     }
 
     /// 任务落库的非 GET 请求方法（空串 = GET / 任务不存在）。
@@ -7110,6 +10884,37 @@ impl Db {
     /// 整体回滚（RAII：任何 `?` 早返回时 Drop 自动 ROLLBACK，母任务保持改写前状态，
     /// 调用方据此按 status=4 兜底，见 `on_resolve_ready`）。
     pub async fn fission_into_group(&self, spec: &FissionSpec) -> Result<(), DbError> {
+        if self.commit_fission(spec, None).await? {
+            Ok(())
+        } else {
+            Err(DbError::InvalidConfig("manifest mother changed".into()))
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    pub(crate) async fn resolving_revision(&self, id: &str) -> Result<i64, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT request_revision FROM tasks WHERE id=$1 AND status=5")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn commit_fission(
+        &self,
+        spec: &FissionSpec,
+        expected: Option<i64>,
+    ) -> Result<bool, DbError> {
+        let destinations = std::iter::once(spec.mother_save_dir.as_str())
+            .chain(spec.siblings.iter().map(|sib| sib.save_dir.as_str()));
+        self.hold_destinations(destinations.clone().chain([spec.group_save_dir.as_str()]))
+            .await?;
+        let dirs = destinations
+            .filter(|dir| std::path::Path::new(dir).is_absolute())
+            .map(str::to_owned)
+            .collect();
+        let anchors = Self::capture_creation_dirs(dirs, None).await?;
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT url, proxy_url, queue_id, ignore_tls_errors, segments, resolver_plugin_id, \
@@ -7127,7 +10932,19 @@ impl Db {
         let cookies: String = row.try_get("cookies").unwrap_or_default();
         let referrer: String = row.try_get("referrer").unwrap_or_default();
         let extra_headers: String = row.try_get("extra_headers").unwrap_or_default();
-        let base_order: i32 = row.try_get("queue_order").unwrap_or(0);
+        let base_order: i32 = row.try_get("queue_order")?;
+        let last_order = i32::try_from(spec.siblings.len())
+            .ok()
+            .and_then(|count| base_order.checked_add(count))
+            .ok_or_else(|| DbError::InvalidConfig("manifest queue order overflow".into()))?;
+        use crate::download_manager::BatchItemOutcome;
+        let members = std::iter::once(&spec.mother_task_id)
+            .chain(spec.siblings.iter().map(|item| &item.id))
+            .cloned()
+            .map(BatchItemOutcome::Created)
+            .collect::<Vec<_>>();
+        let receipt = serde_json::to_string(&members)
+            .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
         let properties: crate::task_edit::TaskProperties =
             serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
@@ -7147,7 +10964,7 @@ impl Db {
 
         let now = chrono_now();
         sqlx::query(
-            "INSERT INTO task_groups (id, name, source_url, save_dir, base_dir, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO task_groups (id, name, source_url, save_dir, base_dir, created_at, creation_receipt) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(&spec.group_id)
         .bind(&spec.group_name)
@@ -7155,13 +10972,16 @@ impl Db {
         .bind(&spec.group_save_dir)
         .bind(&spec.group_base_dir)
         .bind(&now)
+        .bind(&receipt)
         .execute(&mut *tx)
         .await?;
 
         // 母任务成为组成员：组以基准目录为根、成员保持组内结构，不再按分类路由。
-        sqlx::query(
+        let changed = sqlx::query(
             "UPDATE tasks SET group_id = $1, resolver_item = $2, file_name = $3, save_dir = $4,
-                 total_bytes = $5, checksum = '', status = $6, category_route = '' WHERE id = $7",
+                 total_bytes = $5, checksum = '', status = $6, category_route = '' WHERE id = $7
+                 AND group_id='' AND downloaded_bytes=0 AND url=$8
+                 AND (CAST($9 AS BIGINT) IS NULL OR (request_revision=$9 AND status=5))",
         )
         .bind(&spec.group_id)
         .bind(&spec.mother_resolver_item)
@@ -7170,11 +10990,17 @@ impl Db {
         .bind(spec.mother_total_bytes)
         .bind(spec.mother_status)
         .bind(&spec.mother_task_id)
+        .bind(&spec.group_source_url)
+        .bind(expected)
         .execute(&mut *tx)
         .await?;
+        if changed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
 
-        for (i, sib) in spec.siblings.iter().enumerate() {
-            let queue_order = base_order + 1 + i as i32;
+        for (queue_order, sib) in (base_order..last_order).zip(&spec.siblings) {
+            let queue_order = queue_order + 1;
             sqlx::query(
                 "INSERT INTO tasks (id, url, file_name, save_dir, status, segments, total_bytes, \
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, \
@@ -7204,8 +11030,35 @@ impl Db {
             .await?;
         }
 
-        tx.commit().await?;
-        Ok(())
+        for (id, dir) in std::iter::once((&spec.mother_task_id, &spec.mother_save_dir))
+            .chain(spec.siblings.iter().map(|sib| (&sib.id, &sib.save_dir)))
+        {
+            if let Some(stamp) = anchors.get(dir) {
+                sqlx::query(
+                    "INSERT INTO task_creation_roots(task_id,directory,stamp,reuse_dir,reuse_stamp)
+                    VALUES ($1,$2,$3,$2,$3) ON CONFLICT(task_id) DO UPDATE SET
+                    directory=excluded.directory,stamp=excluded.stamp,reuse_dir=excluded.reuse_dir,
+                    reuse_stamp=excluded.reuse_stamp,route_stamps=''",
+                )
+                .bind(id)
+                .bind(dir)
+                .bind(stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        if let Err(error) = tx.commit().await {
+            let stored: Option<String> =
+                sqlx::query_scalar("SELECT creation_receipt FROM task_groups WHERE id=$1")
+                    .bind(&spec.group_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(DbError::CreationUnknown)?;
+            if stored.as_ref() != Some(&receipt) {
+                return Err(DbError::CreationUnknown(error));
+            }
+        }
+        Ok(true)
     }
 
     /// 读取旧版遗留的已配对设备名册（按最近活跃降序），仅供 daemon 向 agent
@@ -7299,6 +11152,7 @@ impl Db {
         source: &RssSourceInfo,
         synced_position: Option<i32>,
     ) -> Result<(), DbError> {
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE rss_sources SET provider_id = $1, provider_config = $2, url = $3, name = $4, enabled = $5, auto_download = $6, start_paused = $7, \
              queue_id = $8, save_dir = $9, interval_minutes = $10, include_pattern = $11, exclude_pattern = $12, \
@@ -7332,8 +11186,11 @@ impl Db {
         .bind(source.updated_at)
         .bind(synced_position)
         .bind(&source.source_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE rss_items SET download_claim = '' WHERE source_id = $1 AND download_claim <> ''")
+            .bind(&source.source_id).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -7478,7 +11335,7 @@ impl Db {
         let rows = sqlx::query(
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
              status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items \
-             WHERE source_id = $1 AND status = 0 AND retry_after <= $3 \
+             WHERE source_id = $1 AND status = 0 AND retry_after <= $3 AND download_claim = '' \
              ORDER BY CASE WHEN reason = '' THEN 0 ELSE 1 END ASC, pub_date ASC, fetched_at ASC, guid ASC LIMIT $2",
         )
         .bind(source_id)
@@ -7500,7 +11357,7 @@ impl Db {
     ) -> Result<Vec<RssItemInfo>, DbError> {
         let rows = sqlx::query(
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
-             status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items WHERE source_id = $1 \
+             status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items WHERE source_id = $1 AND compacted = 0 \
              ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2",
         )
         .bind(source_id)
@@ -7521,7 +11378,7 @@ impl Db {
     ) -> Result<Option<RssItemInfo>, DbError> {
         let items = sqlx::query(
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
-             status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items WHERE source_id = $1 AND guid = $2",
+             status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items WHERE source_id = $1 AND guid = $2 AND compacted = 0",
         )
         .bind(source_id)
         .bind(guid)
@@ -7531,10 +11388,11 @@ impl Db {
         Ok(Some(rss_item_from_row(&row)?))
     }
 
-    /// 该源已入库的全部 guid（去重判定的第一层）。
+    /// Currently materialized entries. A compacted entry must recover its
+    /// display fields on reappearance, without reacquiring auto eligibility.
     pub async fn rss_known_guids(&self, source_id: &str) -> Result<HashSet<String>, DbError> {
         let rows: Vec<String> =
-            sqlx::query_scalar("SELECT guid FROM rss_items WHERE source_id = $1")
+            sqlx::query_scalar("SELECT guid FROM rss_items WHERE source_id = $1 AND compacted=0")
                 .bind(source_id)
                 .fetch_all(&self.pool)
                 .await?;
@@ -7573,7 +11431,12 @@ impl Db {
                 "INSERT INTO rss_items (source_id, guid, title, link, enclosure_url, enclosure_type, resolver_item, \
                  enclosure_length, pub_date, fetched_at, status, task_id, episode_key, reason, image_urls) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
-                 ON CONFLICT (source_id, guid) DO NOTHING",
+                 ON CONFLICT (source_id, guid) DO UPDATE SET compacted=0,
+                 title=excluded.title, link=excluded.link, enclosure_url=excluded.enclosure_url,
+                 enclosure_type=excluded.enclosure_type, resolver_item=excluded.resolver_item,
+                 enclosure_length=excluded.enclosure_length, pub_date=excluded.pub_date,
+                 fetched_at=excluded.fetched_at, image_urls=excluded.image_urls
+                 WHERE rss_items.compacted=1",
             )
             .bind(&item.source_id)
             .bind(&item.guid)
@@ -7688,7 +11551,7 @@ impl Db {
         let mut updated = 0u64;
         for (guid, resolver_item) in items {
             let r = sqlx::query(
-                "UPDATE rss_items SET resolver_item = $1 \
+                "UPDATE rss_items SET resolver_item = $1, download_claim = '' \
                  WHERE source_id = $2 AND guid = $3 AND resolver_item = ''",
             )
             .bind(resolver_item)
@@ -7712,7 +11575,7 @@ impl Db {
         task_id: &str,
     ) -> Result<(), DbError> {
         sqlx::query(
-            "UPDATE rss_items SET status = $1, reason = $2, task_id = $3 WHERE source_id = $4 AND guid = $5",
+            "UPDATE rss_items SET status = $1, reason = $2, task_id = $3, download_claim = '' WHERE source_id = $4 AND guid = $5",
         )
         .bind(status.as_i32())
         .bind(reason)
@@ -7722,6 +11585,116 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    // Called only at exclusive engine startup, before any new session can claim.
+    pub(crate) async fn recover_rss_claims(&self) -> Result<(), DbError> {
+        let mut tx = self.begin_write().await?;
+        let claims: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT source_id, guid, download_claim FROM rss_items WHERE download_claim <> ''",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for (source, guid, claim) in claims {
+            let mut parts = claim.split(':');
+            let uuid = |s: &str| s.len() == 36 && uuid::Uuid::parse_str(s).is_ok();
+            if !matches!(parts.next(), Some("auto" | "manual"))
+                || !parts.next().is_some_and(uuid)
+                || parts.next() != Some("v1")
+                || !parts.next().is_some_and(uuid)
+                || !parts
+                    .next()
+                    .is_some_and(|s| hex::decode_to_slice(s, &mut [0; 32]).is_ok())
+                || parts.next().is_some()
+            {
+                tracing::warn!("preserving unrecognized RSS download claim");
+                continue;
+            }
+            sqlx::query(
+                "UPDATE rss_items SET download_claim = '' WHERE source_id=$1 AND guid=$2
+                 AND download_claim=$3 RETURNING guid",
+            )
+            .bind(source)
+            .bind(guid)
+            .bind(claim)
+            .fetch_one(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn claim_rss_download(
+        &self,
+        source: &str,
+        guid: &str,
+        session: &str,
+        manual: bool,
+        operation: &str,
+    ) -> Result<Option<String>, DbError> {
+        let kind = if manual { "manual" } else { "auto" };
+        let claim = format!("{kind}:{session}:{operation}");
+        let mut tx = self.begin_write().await?;
+        let accepted = sqlx::query(
+            "UPDATE rss_items SET download_claim = $1,
+             fetch_failures = CASE WHEN $4 = 1 THEN 0 ELSE fetch_failures END,
+             retry_after = CASE WHEN $4 = 1 THEN 0 ELSE retry_after END
+             WHERE source_id = $2 AND guid = $3 AND compacted=0
+             AND (($4 = 1 AND download_claim NOT LIKE $5)
+               OR ($4 = 0 AND status = 0 AND download_claim = '' AND EXISTS
+                   (SELECT 1 FROM rss_sources WHERE id = $2 AND enabled = 1 AND auto_download = 1)))",
+        )
+        .bind(&claim)
+        .bind(source)
+        .bind(guid)
+        .bind(i32::from(manual))
+        .bind(format!("manual:{session}:%"))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(accepted.then_some(claim))
+    }
+
+    pub(crate) async fn rss_claim_current(
+        &self,
+        source: &str,
+        guid: &str,
+        claim: &str,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query(
+            "SELECT 1 FROM rss_items WHERE source_id=$1 AND guid=$2
+            AND download_claim=$3 AND download_claim<>'' AND resolver_item=''",
+        )
+        .bind(source)
+        .bind(guid)
+        .bind(claim)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
+    pub(crate) async fn release_rss_download(
+        &self,
+        source: &str,
+        guid: &str,
+        claim: &str,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_write().await?;
+        let released = sqlx::query(
+            "UPDATE rss_items SET download_claim = '' WHERE source_id = $1 AND guid = $2
+             AND download_claim = $3 AND download_claim <> ''",
+        )
+        .bind(source)
+        .bind(guid)
+        .bind(claim)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(released)
     }
 
     /// 记一次种子抓取失败：条目保持 `New`、写入失败码，失败计数 +1，并按
@@ -7734,18 +11707,38 @@ impl Db {
         now: i64,
         delay_for: fn(i64) -> i64,
     ) -> Result<i64, DbError> {
-        let mut tx = self.pool.begin().await?;
+        self.record_claim_failure(source_id, guid, "", reason, now, delay_for)
+            .await
+    }
+
+    pub(crate) async fn record_claim_failure(
+        &self,
+        source_id: &str,
+        guid: &str,
+        claim: &str,
+        reason: &str,
+        now: i64,
+        delay_for: fn(i64) -> i64,
+    ) -> Result<i64, DbError> {
+        let mut tx = self.begin_write().await?;
         let previous: Option<i64> = sqlx::query_scalar(
-            "SELECT fetch_failures FROM rss_items WHERE source_id = $1 AND guid = $2",
+            "SELECT fetch_failures FROM rss_items WHERE source_id = $1 AND guid = $2 AND download_claim = $3 AND status = 0",
         )
         .bind(source_id)
         .bind(guid)
+        .bind(claim)
         .fetch_optional(&mut *tx)
         .await?;
-        let failures = previous.unwrap_or(0).saturating_add(1);
+        let Some(previous) = previous else {
+            sqlx::query("UPDATE rss_items SET download_claim = '' WHERE source_id = $1 AND guid = $2 AND download_claim = $3 AND download_claim <> ''")
+                .bind(source_id).bind(guid).bind(claim).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(0);
+        };
+        let failures = previous.saturating_add(1);
         sqlx::query(
-            "UPDATE rss_items SET status = $1, reason = $2, fetch_failures = $3, retry_after = $4 \
-             WHERE source_id = $5 AND guid = $6",
+            "UPDATE rss_items SET status = $1, reason = $2, fetch_failures = $3, retry_after = $4, download_claim = '' \
+             WHERE source_id = $5 AND guid = $6 AND download_claim = $7 RETURNING guid",
         )
         .bind(RssItemStatus::New.as_i32())
         .bind(reason)
@@ -7753,7 +11746,8 @@ impl Db {
         .bind(now.saturating_add(delay_for(failures)))
         .bind(source_id)
         .bind(guid)
-        .execute(&mut *tx)
+        .bind(claim)
+        .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(failures)
@@ -7775,7 +11769,7 @@ impl Db {
     /// 把该源全部「新」条目标记为已忽略（工具条「全部标记已读」）。
     /// 返回受影响行数。
     pub async fn mark_all_rss_items_read(&self, source_id: &str) -> Result<u64, DbError> {
-        let r = sqlx::query("UPDATE rss_items SET status = $1 WHERE source_id = $2 AND status = 0")
+        let r = sqlx::query("UPDATE rss_items SET status = $1, download_claim = CASE WHEN download_claim LIKE 'manual:%' THEN download_claim ELSE '' END WHERE source_id = $2 AND status = 0")
             .bind(RssItemStatus::Ignored.as_i32())
             .bind(source_id)
             .execute(&self.pool)
@@ -7783,12 +11777,15 @@ impl Db {
         Ok(r.rows_affected())
     }
 
-    /// 条目保留策略：每源只留最近 `keep` 条，超量的**非已下载**条目按发布/
-    /// 抓取时间淘汰最旧的（已下载条目是任务溯源的锚，永不淘汰）。
+    /// Shrink display-only rows in place. Keep the original GUID and decision
+    /// in their source scope; never copy a potentially credential-bearing GUID.
     pub async fn prune_rss_items(&self, source_id: &str, keep: i32) -> Result<u64, DbError> {
         let r = sqlx::query(
-            "DELETE FROM rss_items WHERE source_id = $1 AND status <> 1 AND guid NOT IN ( \
-             SELECT guid FROM rss_items WHERE source_id = $1 \
+            "UPDATE rss_items SET compacted=1, title='', link='', enclosure_url='', enclosure_type='',
+             resolver_item='', enclosure_length=0, image_urls=NULL
+             WHERE source_id = $1 AND compacted=0 AND status NOT IN (0, 1)
+             AND download_claim = '' AND task_id = '' AND guid NOT IN ( \
+             SELECT guid FROM rss_items WHERE source_id = $1 AND compacted=0 \
              ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2)",
         )
         .bind(source_id)
@@ -7843,11 +11840,12 @@ impl Db {
                      AND NOT EXISTS (SELECT 1 FROM task_segments WHERE task_id = $2 AND downloaded_bytes > 0)
                      THEN $1 ELSE '!' END,
                  http_single_resume_bytes = CASE WHEN $3 = 1 THEN 0 ELSE http_single_resume_bytes END
-             WHERE id = $2 AND ($3 = 1 OR (http_resume_identity <> $1 AND http_resume_identity <> '!'))",
+             WHERE id = $2 AND worker_nonce=$4 AND ($3 = 1 OR (http_resume_identity <> $1 AND http_resume_identity <> '!'))",
         )
         .bind(identity)
         .bind(task_id)
         .bind(i32::from(starts_from_zero))
+        .bind(self.run_nonce(task_id)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -7894,7 +11892,7 @@ impl Db {
             "UPDATE tasks SET source_changed = 0, http_resume_identity = '', downloaded_bytes = 0,
                  file_name = $2, total_bytes = $3, orig_etag = '', orig_last_modified = '',
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, http_single_resume_bytes = 0
-             WHERE id = $1 AND source_changed = 1
+             WHERE id = $1 AND worker_nonce=$4 AND source_changed = 1
                  AND (html_only <> 0 OR http_single_resume_bytes = 0)
                  AND NOT EXISTS (
                      SELECT 1 FROM task_segments WHERE task_id = $1 AND downloaded_bytes > 0
@@ -7903,6 +11901,7 @@ impl Db {
         .bind(task_id)
         .bind(file_name)
         .bind(total_bytes)
+        .bind(self.run_nonce(task_id)?)
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() != 1 {
@@ -7916,21 +11915,36 @@ impl Db {
         Ok(true)
     }
 
-    /// 更换任务下载源地址并保留断点。新地址是显式直链，不重放原地址的解析器或请求体。
-    pub async fn update_task_url(&self, task_id: &str, url: &str) -> Result<(), DbError> {
-        self.replace_task_sources(task_id, url, None).await
+    #[cfg(test)]
+    pub(crate) async fn update_task_url(&self, task_id: &str, url: &str) -> Result<(), DbError> {
+        let task = self
+            .load_task_by_id(task_id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let audio = self.load_audio_url(task_id).await?;
+        self.replace_task_sources(&task, audio.as_deref(), url, None, true)
+            .await
     }
 
     pub(crate) async fn replace_task_sources(
         &self,
-        task_id: &str,
+        expected: &crate::model::TaskInfo,
+        previous_audio: Option<&str>,
         url: &str,
         audio: Option<&str>,
+        retain_validator: bool,
     ) -> Result<(), DbError> {
         // Unattended also controls non-interactive downloads (including RSS).
         // Revoking cloud ownership must not change that independent policy.
         sqlx::query(
             "UPDATE tasks SET url = $1, audio_url = COALESCE($3, audio_url),
+                 probe_restricted = CASE WHEN url = $1 THEN probe_restricted ELSE 0 END,
+                 referrer = CASE WHEN url <> $1 AND (request_automatic & 2) <> 0 THEN '' ELSE referrer END,
+                 request_automatic = CASE WHEN url <> $1 THEN request_automatic & 1 ELSE request_automatic END,
+                 initial_http_hint = 0,
+                 error_message = '', resp_name = '', resp_mime = '',
+                 orig_etag = CASE WHEN $4 = 1 THEN orig_etag ELSE '' END,
+                 orig_last_modified = CASE WHEN $4 = 1 THEN orig_last_modified ELSE '' END,
                  hls_hint = 0, source_changed = CASE WHEN hls_hint <> 0 OR source_changed = 2 OR EXISTS (
                      SELECT 1 FROM config WHERE key IN ('hls_resume_' || $2, 'hls_audio_resume_' || $2)
                  ) THEN 2 ELSE 1 END, offline_renewal_revoked = 1,
@@ -7938,14 +11952,43 @@ impl Db {
                      THEN offline_failure_revision + 1 ELSE offline_failure_revision END,
                  offline_failure_audio = 0,
                  http_resume_identity = CASE WHEN request_method <> '' THEN '!' ELSE http_resume_identity END,
-                 request_method = '', resolver_plugin_id = '', offline_delivery = '' WHERE id = $2",
+                 request_method = '', resolver_plugin_id = '', offline_delivery = '', offline_audio_only = 0
+             WHERE id = $2 AND status = $5 AND url = $6 AND COALESCE(audio_url, '') = $7
+               AND error_message = $8 RETURNING id",
         )
         .bind(url)
-        .bind(task_id)
+        .bind(&expected.task_id)
         .bind(audio)
-        .execute(&self.pool)
+        .bind(i32::from(retain_validator))
+        .bind(expected.status)
+        .bind(&expected.url)
+        .bind(previous_audio.unwrap_or_default())
+        .bind(&expected.error_message)
+        .fetch_one(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub(crate) async fn offline_audio_only(&self, id: &str) -> Result<bool, DbError> {
+        Ok(
+            sqlx::query_scalar::<_, i32>("SELECT offline_audio_only FROM tasks WHERE id=$1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?
+                != 0,
+        )
+    }
+
+    pub(crate) async fn has_renewable_delivery(&self, id: &str) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar::<_, i32>(
+            "SELECT CASE WHEN unattended<>0 AND offline_renewal_revoked=0
+                AND offline_delivery<>'' AND offline_delivery<>'[]' THEN 1 ELSE 0 END
+             FROM tasks WHERE id=$1 AND status=4",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?
+            != 0)
     }
 
     pub(crate) async fn load_offline_delivery(
@@ -7977,7 +12020,9 @@ impl Db {
         let revision: Option<(i64, i32)> = sqlx::query_as(
             "SELECT offline_failure_revision, offline_failure_audio FROM tasks
              WHERE id = $1 AND status = 4 AND error_message <> ''
-               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''",
+               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''
+               AND EXISTS (SELECT 1 FROM task_retry_cycles c WHERE c.task_id=tasks.id
+                   AND c.blocked=0 AND c.charged_failure<>tasks.result_revision)",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -7995,7 +12040,9 @@ impl Db {
             "SELECT error_message, CASE WHEN $3 <> 0 THEN audio_url ELSE url END,
                     offline_delivery FROM tasks
              WHERE id = $1 AND status = 4 AND error_message <> '' AND offline_failure_revision = $2
-               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''",
+               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''
+               AND EXISTS (SELECT 1 FROM task_retry_cycles c WHERE c.task_id=tasks.id
+                   AND c.blocked=0 AND c.charged_failure<>tasks.result_revision)",
         )
         .bind(id)
         .bind(failure_revision)
@@ -8094,15 +12141,20 @@ impl Db {
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
                  offline_failure_audio = 0,
                  error_message = '', completed_at = '', file_hash = '', exists_decision = 'rename',
-                 cookies = '', referrer = '', extra_headers = '', request_method = '',
+                 cookies = '', referrer = '', extra_headers = '', request_method = '', request_automatic = 0,
                  orig_etag = '', orig_last_modified = '', range_verified = 1, resolver_plugin_id = '',
+                 probe_restricted = CASE WHEN url = $1 THEN probe_restricted ELSE 0 END,
+                 initial_http_hint = 0,
                  source_changed = 0, http_resume_identity = '', http_single_resume_bytes = 0,
                  http_checksum_discard = '',
                  resp_name = '', resp_mime = '',
                  http_partial_name = '', audio_partial_name = '', audio_output_name = '',
-                 offline_audio_cleanup = $8
-             WHERE id = $4 AND status = 4 AND error_message <> '' AND offline_failure_revision = $7
-               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''",
+                 offline_audio_cleanup = $8,
+                 offline_audio_only = CASE WHEN $5 = 4 THEN 0 ELSE 1 END
+             WHERE id = $4 AND worker_nonce='' AND status = 4 AND error_message <> '' AND offline_failure_revision = $7
+               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''
+               AND EXISTS (SELECT 1 FROM task_retry_cycles c WHERE c.task_id=tasks.id
+                   AND c.blocked=0 AND c.charged_failure<>tasks.result_revision)",
         )
         .bind(url)
         .bind(audio_url)
@@ -8134,6 +12186,28 @@ impl Db {
                 .bind(format!("hls_audio_filter_{id}"))
                 .execute(&mut *tx)
                 .await?;
+        } else {
+            // Planning and taking cleanup leases can suspend. Revalidate the
+            // retained object under the task write lock, before committing
+            // the audio-only source or retiring any segment checkpoints.
+            let (directory, name, checkpoint): (String, String, Option<String>) = sqlx::query_as(
+                "SELECT save_dir, file_name, (SELECT value FROM config WHERE key=$2)
+                     FROM tasks WHERE id=$1",
+            )
+            .bind(id)
+            .bind(format!("hls_resume_{id}"))
+            .fetch_one(&mut *tx)
+            .await?;
+            if Path::new(&name).file_name() != Some(name.as_ref())
+                || Self::decode_pair_checkpoint(checkpoint.as_deref())
+                    .validated(&Path::new(&directory).join(name))
+                    .await?
+                    .map(|video| video.bytes)
+                    != video_bytes
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
         }
         tx.commit().await?;
         Ok(true)
@@ -8146,10 +12220,11 @@ impl Db {
     ) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE tasks SET hls_hint = 1, source_changed = 0, downloaded_bytes = $1, total_bytes = 0
-             WHERE id = $2 AND source_changed = 2",
+             WHERE id = $2 AND worker_nonce=$3 AND source_changed = 2",
         )
         .bind(retained_bytes)
         .bind(id)
+        .bind(self.run_nonce(id)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -8165,52 +12240,29 @@ impl Db {
         Ok(flag.is_some_and(|flag| flag != 0))
     }
 
-    /// FTP 首次换源探测按已知大小判断是否重置进度。
-    pub(crate) async fn settle_ftp_source_change(
+    /// The FTP writer must also exclude a retained local file. SIZE alone
+    /// cannot prove that an earlier prefix belongs to this representation.
+    pub(crate) async fn accept_fresh_ftp_source(
         &self,
         task_id: &str,
-        probed_total_bytes: i64,
-    ) -> Result<bool, DbError> {
-        let mut tx = self.begin_write().await?;
-        let row = sqlx::query("SELECT source_changed, total_bytes FROM tasks WHERE id = $1")
-            .bind(task_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(row) = row else {
-            tx.commit().await?;
-            return Ok(false);
-        };
-        let flagged: i32 = row.try_get("source_changed")?;
-        if flagged != 1 {
-            tx.commit().await?;
-            return Ok(false);
+        total: i64,
+    ) -> Result<(), DbError> {
+        let mut tx = self.begin_checkpoint_write(task_id).await?;
+        let changed = sqlx::query(
+            "UPDATE tasks SET source_changed=0, total_bytes=$1
+             WHERE id=$2 AND source_changed=1 AND downloaded_bytes=0 AND http_single_resume_bytes=0
+               AND NOT EXISTS (SELECT 1 FROM task_segments WHERE task_id=$2 AND downloaded_bytes>0)",
+        )
+        .bind(total)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
         }
-        let stored_total: i64 = row.try_get("total_bytes")?;
-        let replaced =
-            stored_total > 0 && probed_total_bytes > 0 && stored_total != probed_total_bytes;
-        if replaced {
-            sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
-                .bind(task_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0, total_bytes = $1,
-                     src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
-                     source_changed = 0
-                 WHERE id = $2",
-            )
-            .bind(probed_total_bytes)
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query("UPDATE tasks SET source_changed = 0 WHERE id = $1")
-                .bind(task_id)
-                .execute(&mut *tx)
-                .await?;
-        }
+        Self::delete_segments_in(&mut tx, task_id).await?;
         tx.commit().await?;
-        Ok(replaced)
+        Ok(())
     }
 
     /// 原 HLS 地址已确认换成普通文件，原子清除旧分片和 HTTP 续传证据。
@@ -8225,10 +12277,11 @@ impl Db {
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
                  http_resume_identity = '', orig_etag = '', orig_last_modified = '',
                  hls_hint = 0, source_changed = 0
-             WHERE id = $2 AND source_changed = 2",
+             WHERE id = $2 AND worker_nonce=$3 AND source_changed = 2",
         )
         .bind(probed_total_bytes)
         .bind(task_id)
+        .bind(self.run_nonce(task_id)?)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -8263,11 +12316,24 @@ impl Db {
     // 去没有」，重启清零等于这个面板在最需要它的时候是空的。
     // -----------------------------------------------------------------------
 
-    /// 投递日志（新→旧，最多 `limit` 条）。
-    pub async fn load_webhook_deliveries(
+    async fn lock_webhook_history(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Any>,
+    ) -> Result<i64, sqlx::Error> {
+        let sql = match self.backend {
+            Backend::Sqlite => "SELECT generation FROM webhook_history WHERE slot=1",
+            Backend::Postgres => "SELECT generation FROM webhook_history WHERE slot=1 FOR UPDATE",
+        };
+        sqlx::query_scalar(sql).fetch_one(&mut **tx).await
+    }
+
+    /// The watermark outlives the last visible row, including after restart.
+    pub(crate) async fn load_webhook_history(
         &self,
         limit: i64,
-    ) -> Result<Vec<WebhookDeliveryRow>, DbError> {
+    ) -> Result<(i64, Vec<WebhookDeliveryRow>), DbError> {
+        let mut tx = self.begin_write().await?;
+        let generation = self.lock_webhook_history(&mut tx).await?;
         let rows = sqlx::query(
             "SELECT delivery_id, timestamp_ms, event, endpoint_id, endpoint_name, url, \
              request_headers, request_body, status_code, response_body, latency_ms, \
@@ -8275,25 +12341,101 @@ impl Db {
              ORDER BY timestamp_ms DESC, delivery_id DESC LIMIT $1",
         )
         .bind(limit.max(1))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        rows.iter()
+        tx.commit().await?;
+        let history = rows
+            .iter()
             .map(webhook_delivery_from_row)
-            .collect::<Result<_, _>>()
-            .map_err(Into::into)
+            .collect::<Result<_, _>>()?;
+        Ok((generation, history))
     }
 
-    /// 落一条投递记录，并把总量裁到 `keep` 条（超出的按时间从旧到新删）。
-    ///
-    /// 裁剪和插入放在同一个事务里：中途崩了要么两者都在、要么都不在，不会
-    /// 留下一个「删了旧的但新的没进来」的空窗。
-    pub async fn insert_webhook_delivery(
+    /// The one-shot origin is consumed on admission, never reconstructed from a
+    /// displayed row. Once any receipt is retired, unknown replays fail closed.
+    pub(crate) async fn insert_webhook_delivery_at(
         &self,
+        generation: i64,
         d: &WebhookDeliveryRow,
         keep: i64,
-    ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        origin: Option<crate::webhook::DeliveryOrigin>,
+    ) -> Result<bool, DbError> {
+        if origin
+            .as_ref()
+            .is_some_and(|source| !source.matches(&d.delivery_id))
+        {
+            return Ok(false);
+        }
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            let claimed: Option<i64> = sqlx::query_scalar(
+                "UPDATE webhook_history SET accepted=accepted+1 WHERE slot=1 AND generation=$1
+                 AND (retired=0 OR $2=1) AND accepted<9223372036854775807 RETURNING accepted",
+            )
+            .bind(generation)
+            .bind(i32::from(origin.is_some()))
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(position) = claimed else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            let receipt = sqlx::query(
+                "INSERT INTO webhook_receipts(delivery_id,generation,position) VALUES($1,$2,$3)
+                 ON CONFLICT(delivery_id) DO NOTHING",
+            )
+            .bind(&d.delivery_id)
+            .bind(generation)
+            .bind(position)
+            .execute(&mut *tx)
+            .await?;
+            if receipt.rows_affected() != 1 || !self.store_webhook_row(&mut tx, d, keep).await? {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            // Results have no replay owner after their origin has been consumed.
+            // Retain a bounded receipt window independent of display time and clear.
+            let floor = position - keep.max(1);
+            if floor > 0 {
+                sqlx::query("UPDATE webhook_history SET retired=$1 WHERE slot=1 AND retired<$1")
+                    .bind(floor)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM webhook_receipts WHERE position<=$1")
+                    .bind(floor)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let confirmed: Option<i64> = sqlx::query_scalar(
+                "SELECT r.position FROM webhook_receipts r JOIN webhook_history h
+                 ON h.slot=1 AND h.generation=r.generation AND h.accepted=r.position
+                 WHERE r.delivery_id=$1 AND h.generation=$2 AND h.retired>=$3
+                 AND NOT EXISTS(SELECT 1 FROM webhook_receipts WHERE position<=$3)",
+            )
+            .bind(&d.delivery_id)
+            .bind(generation)
+            .bind(floor)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if confirmed != Some(position) {
+                tx.rollback().await?;
+                return Err(sqlx::Error::RowNotFound);
+            }
+            tx.commit().await?;
+            Ok(true)
+        }
+        .await;
+        write.finish(result).await
+    }
+
+    async fn store_webhook_row(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Any>,
+        d: &WebhookDeliveryRow,
+        keep: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
             "INSERT INTO webhook_deliveries (delivery_id, timestamp_ms, event, endpoint_id, \
              endpoint_name, url, request_headers, request_body, status_code, response_body, \
              latency_ms, attempts, success, error) \
@@ -8314,8 +12456,11 @@ impl Db {
         .bind(d.attempts)
         .bind(i32::from(d.success))
         .bind(&d.error)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
+        if inserted.rows_affected() != 1 {
+            return Ok(false);
+        }
         // `LIMIT -1` 是 SQLite 的「无上限」写法，pg 不认，那边用 `LIMIT ALL`。
         let prune = match self.backend {
             Backend::Sqlite => {
@@ -8331,23 +12476,40 @@ impl Db {
         };
         sqlx::query(prune)
             .bind(keep.max(1))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
-        Ok(())
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhook_deliveries")
+            .fetch_one(&mut **tx)
+            .await?;
+        if count > keep.max(1) {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        Ok(true)
     }
 
-    /// 清空投递日志（用户显式点「清空」时才会发生）。
-    pub async fn clear_webhook_deliveries(&self) -> Result<(), DbError> {
-        sqlx::query("DELETE FROM webhook_deliveries")
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) async fn clear_webhook_history(
+        &self,
+        generation: i64,
+    ) -> Result<Option<i64>, DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            if self.lock_webhook_history(&mut tx).await? != generation {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            let next = webhook_clear::advance(&mut tx, generation).await?;
+            tx.commit().await?;
+            Ok(Some(next))
+        }
+        .await;
+        write.finish(result).await
     }
 }
 
 /// 一条已落库的投递记录。字段与 `webhook::WebhookDelivery` 一一对应；
-/// db 层不依赖 webhook 模块的类型，转换在 `webhook.rs` 里做。
+/// 展示字段转换在 `webhook.rs` 里做，记录本身不携带首次投递权限。
 #[derive(Debug, Clone, Default)]
 pub struct WebhookDeliveryRow {
     pub delivery_id: String,
@@ -8466,6 +12628,339 @@ mod tests {
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+    #[tokio::test]
+    async fn source_mark_reopen_refreshes_only_the_original_content() -> anyhow::Result<()> {
+        let store = tempfile::tempdir()?;
+        let output = tempfile::tempdir()?;
+        let base = output.path().to_str().unwrap();
+        let db = Db::open(store.path()).await?;
+        for id in ["marked", "changed"] {
+            let path = output.path().join(id);
+            std::fs::write(&path, b"first")?;
+            db.insert_task(id, "https://example.org", id, base, 1, 0, "", "", "", 1)
+                .await?;
+            let run = db.claim_run(id, 1).await?;
+            run.transition_finalize(id, base, id, "", "returned")
+                .await?;
+            let proof = crate::intercept::drive::Finalized {
+                primary: crate::file_hash::PersistentFileVersion::capture(&path).await?,
+                ..Default::default()
+            };
+            run.seal_delivery(id, &proof).await?;
+            run.release_run().await?;
+            assert!(db.recover_delivery(id).await?);
+            let prior: String =
+                sqlx::query_scalar("SELECT source_mark_receipt FROM tasks WHERE id=$1")
+                    .bind(id)
+                    .fetch_one(db.pool())
+                    .await?;
+            db.prepare_source_mark(id, &prior, db.source_mark_members(id).await?)
+                .await?;
+            let modified = path.metadata()?.modified()?;
+            if id == "changed" {
+                std::fs::write(&path, b"other")?;
+            }
+            let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+            file.set_modified(modified)?;
+        }
+        db.close().await;
+        drop(db);
+
+        let db = Db::open(store.path()).await?;
+        for _ in 0..2 {
+            db.recover_source_marks().await?;
+            let pending: Vec<String> =
+                sqlx::query_scalar("SELECT task_id FROM source_mark_intents")
+                    .fetch_all(db.pool())
+                    .await?;
+            assert_eq!(pending, ["changed"]);
+            assert!(db.source_mark_members("marked").await?[0].open().is_ok());
+            assert_eq!(std::fs::read(output.path().join("changed"))?, b"other");
+        }
+        db.close().await;
+        Ok(())
+    }
+
+    async fn webhook_generation_fences_old_writes(db: &Db) -> anyhow::Result<()> {
+        let row = |id: &str, timestamp_ms| WebhookDeliveryRow {
+            delivery_id: id.into(),
+            timestamp_ms,
+            ..Default::default()
+        };
+        let (old, _) = db.load_webhook_history(2).await?;
+        assert!(
+            db.insert_webhook_delivery_at(old, &row("old", 90), 2, None)
+                .await?
+        );
+        let (install, remove) = match db.backend {
+            Backend::Sqlite => (
+                "CREATE TRIGGER refuse_clear BEFORE DELETE ON webhook_deliveries
+                 BEGIN SELECT RAISE(IGNORE); END",
+                "DROP TRIGGER refuse_clear",
+            ),
+            Backend::Postgres => (
+                "CREATE FUNCTION refuse_clear() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RETURN NULL; END; $$;
+                 CREATE TRIGGER refuse_clear BEFORE DELETE ON webhook_deliveries
+                 FOR EACH ROW EXECUTE FUNCTION refuse_clear()",
+                "DROP TRIGGER refuse_clear ON webhook_deliveries; DROP FUNCTION refuse_clear()",
+            ),
+        };
+        sqlx::raw_sql(install).execute(db.pool()).await?;
+        assert!(db.clear_webhook_history(old).await.is_err());
+        let (unchanged, retained) = db.load_webhook_history(2).await?;
+        assert_eq!(unchanged, old);
+        assert_eq!(retained[0].delivery_id, "old");
+        sqlx::raw_sql(remove).execute(db.pool()).await?;
+        let (late, id) = crate::webhook::fresh_delivery_origin();
+        let new = db.clear_webhook_history(old).await?.unwrap();
+        assert_eq!(db.load_webhook_history(2).await?.0, new);
+        assert!(
+            !db.insert_webhook_delivery_at(new, &row("old", 110), 2, None)
+                .await?
+        );
+        let first_generation: i64 =
+            sqlx::query_scalar("SELECT generation FROM webhook_receipts WHERE delivery_id='old'")
+                .fetch_one(db.pool())
+                .await?;
+        assert_eq!(first_generation, old);
+        for id in ["b", "a"] {
+            assert!(
+                db.insert_webhook_delivery_at(new, &row(id, 1), 2, None)
+                    .await?
+            );
+        }
+        assert!(
+            !db.insert_webhook_delivery_at(old, &row("old", 90), 1, None)
+                .await?
+        );
+        assert!(
+            !db.insert_webhook_delivery_at(new, &row("b", 99), 1, None)
+                .await?
+        );
+        assert!(
+            !db.insert_webhook_delivery_at(new, &row("old", 100), 1, None)
+                .await?
+        );
+        assert_eq!(db.clear_webhook_history(old).await?, None);
+        let (generation, rows) = db.load_webhook_history(2).await?;
+        assert_eq!(generation, new);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.delivery_id.as_str(), r.timestamp_ms))
+                .collect::<Vec<_>>(),
+            [("b", 1), ("a", 1)]
+        );
+        assert!(
+            db.insert_webhook_delivery_at(new, &row(&id, 2), 2, Some(late))
+                .await?
+        );
+        let receipts: Vec<(String, i64)> =
+            sqlx::query_as("SELECT delivery_id,generation FROM webhook_receipts ORDER BY position")
+                .fetch_all(db.pool())
+                .await?;
+        assert_eq!(receipts, [("a".into(), new), (id.clone(), new)]);
+        let (other, _) = crate::webhook::fresh_delivery_origin();
+        assert!(
+            !db.insert_webhook_delivery_at(new, &row("old", 111), 2, Some(other))
+                .await?
+        );
+        assert!(
+            !db.insert_webhook_delivery_at(new, &row("b", 112), 2, None)
+                .await?
+        );
+        let (_, visible) = db.load_webhook_history(2).await?;
+        assert_eq!(visible[0].delivery_id, id);
+        assert_eq!(visible[1].delivery_id, "b");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn webhook_history_legacy_baseline_survives_clear_and_reopen() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Db::open(root.path()).await?;
+        sqlx::raw_sql(
+            "DROP TABLE webhook_receipts;
+             DROP TABLE webhook_history;
+             CREATE TABLE webhook_history(slot INTEGER PRIMARY KEY, generation BIGINT NOT NULL);
+             INSERT INTO webhook_history VALUES(1,7);
+             INSERT INTO webhook_deliveries(delivery_id,request_body) VALUES('prior','secret')",
+        )
+        .execute(db.pool())
+        .await?;
+        db.close().await;
+        drop(db);
+        let db = Db::open(root.path()).await?;
+        assert_eq!(db.clear_webhook_history(7).await?, Some(8));
+        db.close().await;
+        drop(db);
+        let db = Db::open(root.path()).await?;
+        let old = WebhookDeliveryRow {
+            delivery_id: "prior".into(),
+            ..Default::default()
+        };
+        assert!(!db.insert_webhook_delivery_at(8, &old, 2, None).await?);
+        let (generation, rows) = db.load_webhook_history(2).await?;
+        assert_eq!(generation, 8);
+        assert!(rows.is_empty());
+        let original: i64 =
+            sqlx::query_scalar("SELECT generation FROM webhook_receipts WHERE delivery_id='prior'")
+                .fetch_one(db.pool())
+                .await?;
+        assert_eq!(original, 7);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn webhook_history_fence_survives_clear_and_reopen() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let generation = {
+            let db = Db::open(root.path()).await?;
+            webhook_generation_fences_old_writes(&db).await?;
+            let generation = db.clear_webhook_history(1).await?.unwrap();
+            db.close().await;
+            generation
+        };
+        for _ in 0..2 {
+            let db = Db::open(root.path()).await?;
+            let (actual, rows) = db.load_webhook_history(2).await?;
+            assert_eq!(actual, generation);
+            assert!(rows.is_empty());
+            let replay = WebhookDeliveryRow {
+                delivery_id: "old".into(),
+                ..Default::default()
+            };
+            assert!(
+                !db.insert_webhook_delivery_at(actual, &replay, 2, None)
+                    .await?
+            );
+            assert_eq!(db.clear_webhook_history(1).await?, None);
+            db.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated empty PG_TEST_URL"]
+    async fn webhook_history_fence_postgres() -> anyhow::Result<()> {
+        let db = Db::postgres_fixture(&std::env::var("PG_TEST_URL")?).await?;
+        webhook_generation_fences_old_writes(&db).await
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn bt_priority_batch_requires_writer_and_exact_readback() -> anyhow::Result<()> {
+        use crate::bt_task_files::TorrentFileFact;
+        let db = Db::connect("sqlite::memory:").await?;
+        db.insert_task(
+            "bt",
+            "magnet:?xt=urn:btih:abc",
+            "raw",
+            "dir",
+            1,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        for bad in ["0,no", "-2", "1,1"] {
+            sqlx::query("UPDATE tasks SET bt_selected_files=$1")
+                .bind(bad)
+                .execute(db.pool())
+                .await?;
+            assert!(db.load_bt_selected_files("bt").await.is_err());
+        }
+        db.save_bt_selected_files("bt", &[0], false).await?;
+        let writer = db.claim_run("bt", 1).await?;
+        let files = [0, 1, 2].map(|i| TorrentFileFact {
+            path: i.to_string(),
+            size: 8,
+            offset: i * 8,
+            padding: i == 1,
+        });
+        let update = async |db: &Db| {
+            db.commit_bt_priorities(
+                "bt",
+                db.bt_priority_revision("bt").await?,
+                &files,
+                &[0, 0, 7],
+                &[8, 8, 3],
+            )
+            .await
+        };
+        assert!(update(&db).await.is_err());
+        sqlx::query(
+            "CREATE TRIGGER drift AFTER UPDATE OF bt_file_priorities ON tasks
+            BEGIN UPDATE tasks SET total_bytes=99 WHERE id=NEW.id; END",
+        )
+        .execute(db.pool())
+        .await?;
+        assert!(update(&writer).await.is_err());
+        assert_eq!(db.load_bt_selected_files("bt").await?, Some(vec![0]));
+        assert_eq!(db.get_task_bt_file_state("bt").await?.unwrap().0, "");
+        sqlx::query("DROP TRIGGER drift").execute(db.pool()).await?;
+        let prior = writer.bt_priority_revision("bt").await?;
+        update(&writer).await?;
+        assert!(
+            writer
+                .commit_bt_priorities("bt", prior, &files, &[7, 0, 0], &[8, 8, 3])
+                .await
+                .is_err()
+        );
+        let task = db.load_task_by_id("bt").await?.unwrap();
+        assert_eq!((task.total_bytes, task.downloaded_bytes), (8, 3));
+        assert_eq!(db.load_bt_selected_files("bt").await?, Some(vec![2]));
+        Ok(())
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn bt_dialog_rejects_rewritten_or_replayed_answer() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.insert_task(
+            "bt",
+            "magnet:?xt=urn:btih:abc",
+            "raw",
+            "old",
+            1,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        sqlx::query(
+            "CREATE TRIGGER drift AFTER UPDATE OF bt_selected_files ON tasks
+            BEGIN UPDATE tasks SET bt_custom_name='foreign' WHERE id=NEW.id; END",
+        )
+        .execute(db.pool())
+        .await?;
+        assert!(
+            db.confirm_bt_dialog("bt", "old", "new", "0,2", Some("named"))
+                .await
+                .is_err()
+        );
+        assert_eq!(db.load_task_by_id("bt").await?.unwrap().save_dir, "old");
+        assert_eq!(db.load_bt_selected_files("bt").await?, None);
+        assert_eq!(db.load_bt_custom_name("bt").await?, "");
+        sqlx::query("DROP TRIGGER drift").execute(db.pool()).await?;
+        db.confirm_bt_dialog("bt", "old", "new", "0,2", Some("named"))
+            .await?;
+        assert!(
+            db.confirm_bt_dialog("bt", "new", "other", "all", None)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.load_task_by_id("bt").await?.unwrap().save_dir, "new");
+        assert_eq!(db.load_bt_selected_files("bt").await?, Some(vec![0, 2]));
+        assert_eq!(db.load_bt_custom_name("bt").await?, "named");
+        Ok(())
+    }
+
     /// Open a fresh Db in a unique temporary directory.
     /// Returns (Db, dir_path) — caller should clean up via [`close_test_db`].
     ///
@@ -8567,62 +13062,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settle_ftp_source_change_resets_only_after_url_change_with_size_mismatch() {
+    async fn ftp_source_change_preserves_old_ranges_even_at_equal_size() -> anyhow::Result<()> {
         let (db, dir) = open_test_db().await;
-        for id in ["swapped", "same", "untouched"] {
-            insert_task(&db, id).await;
-            db.update_task_total_bytes(id, 1_000_000)
-                .await
-                .expect("total");
-            db.insert_segments(id, &[(0, 0, 499_999), (1, 500_000, 999_999)])
-                .await
-                .expect("segments");
+        for (id, size) in [("same", 1000), ("different", 2000), ("fresh", 0)] {
+            insert_task_with_size(&db, id, 1000).await;
+            db.insert_segments(id, &[(0, 0, 999)]).await?;
+            if id != "fresh" {
+                db.update_segment_progress(id, 0, 400).await?;
+            }
+            db.update_task_url(id, "ftp://example.com/other.bin")
+                .await?;
+            if id == "fresh" {
+                db.accept_fresh_ftp_source(id, size).await?;
+                assert!(!db.task_source_changed(id).await?);
+                assert!(db.load_segments(id).await?.is_empty());
+            } else {
+                assert!(db.accept_fresh_ftp_source(id, size).await.is_err());
+                assert!(db.task_source_changed(id).await?);
+                assert_eq!(db.load_segments(id).await?[0].downloaded_bytes, 400);
+                assert_eq!(db.load_task_by_id(id).await?.unwrap().total_bytes, 1000);
+            }
         }
-        db.update_task_url("swapped", "ftp://example.com/other.bin")
-            .await
-            .expect("swap url");
-        db.update_task_url("same", "ftp://cdn.example.com/file.bin?sig=new")
-            .await
-            .expect("refresh url");
-
-        // 新文件只大 1 KB：在 CDN 漂移容差内，换源后仍必须判为另一个文件。
-        assert!(
-            db.settle_ftp_source_change("swapped", 1_001_024)
-                .await
-                .expect("settle")
-        );
-        assert!(db.load_segments("swapped").await.expect("segs").is_empty());
-        let swapped = db
-            .load_task_by_id("swapped")
-            .await
-            .expect("load")
-            .expect("exists");
-        assert_eq!(
-            (swapped.total_bytes, swapped.downloaded_bytes),
-            (1_001_024, 0)
-        );
-        // 标记已清除：后续续传回到常规容差路径。
-        assert!(
-            !db.settle_ftp_source_change("swapped", 2_000_000)
-                .await
-                .expect("settle")
-        );
-
-        assert!(
-            !db.settle_ftp_source_change("same", 1_000_000)
-                .await
-                .expect("settle")
-        );
-        assert_eq!(db.load_segments("same").await.expect("segs").len(), 2);
-
-        assert!(
-            !db.settle_ftp_source_change("untouched", 2_000_000)
-                .await
-                .expect("settle")
-        );
-        assert_eq!(db.load_segments("untouched").await.expect("segs").len(), 2);
-
         close_test_db(&db, dir).await;
+        Ok(())
     }
     #[tokio::test]
     async fn confirmed_file_replacement_only_resets_pending_hls() {
@@ -8777,6 +13239,7 @@ mod tests {
             Err(DbError::InvalidActivityQuery(_))
         ));
         db.pool.close().await;
+        drop(db);
         let reopened = Db::open(&dir).await.expect("reopen");
         let page = reopened
             .query_task_activity(&crate::task_activity::TaskActivityQuery {
@@ -9426,15 +13889,14 @@ mod tests {
             Some((String::new(), String::new())),
             "nothing set for a new task"
         );
-        db.set_task_bt_file_priorities("t-bt", "1,0,7")
-            .await
-            .expect("priorities");
-        db.set_task_bt_file_renames("t-bt", r#"{"2":"字幕/第 1 集.srt"}"#)
+        sqlx::query("UPDATE tasks SET bt_file_renames=$1 WHERE id='t-bt'")
+            .bind(r#"{"2":"字幕/第 1 集.srt"}"#)
+            .execute(&db.pool)
             .await
             .expect("renames");
         assert_eq!(
             db.get_task_bt_file_state("t-bt").await.expect("state"),
-            Some(("1,0,7".to_owned(), r#"{"2":"字幕/第 1 集.srt"}"#.to_owned()))
+            Some((String::new(), r#"{"2":"字幕/第 1 集.srt"}"#.to_owned()))
         );
         assert_eq!(
             db.get_task_bt_file_state("missing").await.expect("state"),
@@ -9480,9 +13942,14 @@ mod tests {
         db.set_task_group("second", "g1").await.expect("set group");
         db.set_task_group("first", "g1").await.expect("set group");
         // 显式 queue_order：first(1) 排在 second(2) 前面，即使插入顺序相反。
-        db.reorder_queue_tasks("", &["first".to_string(), "second".to_string()])
-            .await
-            .expect("reorder");
+        db.seed_builtin_queues().await.unwrap();
+        db.reorder_queue_tasks(
+            MAIN_QUEUE_ID,
+            &["first".to_string(), "second".to_string()],
+            super::QueueOrderScope::AllPending,
+        )
+        .await
+        .expect("reorder");
         let ids = db.group_member_ids("g1").await.expect("member ids");
         assert_eq!(ids, vec!["first".to_string(), "second".to_string()]);
         close_test_db(&db, dir).await;
@@ -9618,7 +14085,7 @@ mod tests {
     async fn pg_smoke_fission_into_group_copies_mother_context() {
         let url = std::env::var("PG_TEST_URL")
             .expect("set PG_TEST_URL to a disposable PostgreSQL database");
-        let db = Db::connect(&url).await.expect("connect pg");
+        let db = Db::postgres_fixture(&url).await.expect("connect pg");
         assert_fission_copies_mother_context(&db).await;
     }
 
@@ -9690,7 +14157,49 @@ mod tests {
                 status: 0,
             }],
         };
+        let set_order = async |order: i32| {
+            sqlx::query("UPDATE tasks SET queue_order=$1 WHERE id=$2")
+                .bind(order)
+                .bind(&mother_id)
+                .execute(db.pool())
+                .await
+                .expect("set order");
+        };
+        set_order(i32::MAX).await;
+        assert!(db.fission_into_group(&spec).await.is_err());
+        assert!(db.load_group_by_id(&group_id).await.unwrap().is_none());
+        set_order(0).await;
+        db.update_task_status(&mother_id, 5, "").await.unwrap();
+        let revision: i64 = sqlx::query_scalar("SELECT request_revision FROM tasks WHERE id=$1")
+            .bind(&mother_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        for queue in ["other", ""] {
+            sqlx::query("UPDATE tasks SET queue_id=$1 WHERE id=$2")
+                .bind(queue)
+                .bind(&mother_id)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        assert!(!db.commit_fission(&spec, Some(revision)).await.unwrap());
+        assert!(db.load_group_by_id(&group_id).await.unwrap().is_none());
         db.fission_into_group(&spec).await.expect("fission");
+        let receipt: String =
+            sqlx::query_scalar("SELECT creation_receipt FROM task_groups WHERE id=$1")
+                .bind(&group_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        use crate::download_manager::BatchItemOutcome;
+        assert_eq!(
+            serde_json::from_str::<Vec<BatchItemOutcome>>(&receipt).unwrap(),
+            [
+                BatchItemOutcome::Created(mother_id.clone()),
+                BatchItemOutcome::Created(sibling_id.clone())
+            ]
+        );
 
         assert!(
             db.load_group_by_id(&group_id)
@@ -9824,6 +14333,57 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test]
+    async fn stale_history_cannot_delete_a_second_failure() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        insert_task_with_size(&db, "again", 42).await;
+        db.update_task_status("again", 4, "failed").await?;
+        let (_, status, revision) = db.task_results().await?.remove(0);
+        db.update_task_status("again", 1, "").await?;
+        assert!(
+            db.remove_task_result("again", status, revision, None)
+                .await
+                .is_err()
+        );
+        db.update_task_status("again", 4, "failed").await?;
+        assert!(
+            db.remove_task_result("again", status, revision, None)
+                .await
+                .is_err()
+        );
+        let (_, status, current) = db.task_results().await?.remove(0);
+        let operation = uuid::Uuid::new_v4();
+        assert_eq!(
+            db.history_decision(operation, "again", status, current)
+                .await?,
+            None
+        );
+        db.remove_history_operation(operation.to_string(), "again", status, current, None)
+            .await?;
+        assert_eq!(
+            db.history_decision(operation, "again", status, current)
+                .await?,
+            Some(true)
+        );
+        assert_eq!(
+            db.history_decision(operation, "again", status, revision)
+                .await?,
+            None
+        );
+        assert_eq!(
+            db.history_decision(operation, "other", status, current)
+                .await?,
+            None
+        );
+        assert_eq!(
+            db.history_decision(uuid::Uuid::new_v4(), "again", status, current)
+                .await?,
+            None
+        );
+        assert!(db.task_results().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn delete_task_removes_from_tasks_table() {
         let (db, dir) = open_test_db().await;
         insert_task(&db, "t1").await;
@@ -9909,6 +14469,33 @@ mod tests {
             "stale task_id back-link must be cleared"
         );
         close_test_db(&db, dir).await;
+    }
+
+    #[tokio::test]
+    async fn batch_retirement_rejects_silent_skip_and_rewritten_fact() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let ids = ["one".to_owned(), "two".to_owned(), "three".to_owned()];
+        for id in &ids {
+            insert_task(&db, id).await;
+        }
+        for trigger in [
+            "CREATE TRIGGER reject_member BEFORE DELETE ON tasks WHEN OLD.id='two' BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER reject_member AFTER INSERT ON task_removal_facts WHEN NEW.task_id='two' BEGIN UPDATE task_removal_facts SET result_revision=result_revision+1 WHERE task_id='two'; END",
+        ] {
+            sqlx::query(trigger).execute(db.pool()).await?;
+            assert!(db.delete_tasks_batch(&ids).await.is_err());
+            for id in &ids {
+                assert!(db.load_task_by_id(id).await?.is_some());
+            }
+            sqlx::query("DROP TRIGGER reject_member")
+                .execute(db.pool())
+                .await?;
+        }
+        db.delete_tasks_batch(&ids).await?;
+        for id in &ids {
+            assert!(db.load_task_by_id(id).await?.is_none());
+        }
+        Ok(())
     }
 
     // 批量删除保持同样的已读语义。
@@ -10013,6 +14600,45 @@ mod tests {
         );
         assert_eq!(untouched.task_id, "other-task");
         close_test_db(&db, dir).await;
+    }
+
+    #[tokio::test]
+    async fn rss_reappearing_guid_keeps_read_decision_and_pending_claim_does_not_starve_new()
+    -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        sqlx::query("INSERT INTO rss_sources (id,url) VALUES ('s','https://example.test')")
+            .execute(db.pool())
+            .await?;
+        let item = |guid: &str, pub_date| RssItemInfo {
+            source_id: "s".into(),
+            guid: guid.into(),
+            pub_date,
+            title: format!("title {pub_date}"),
+            ..Default::default()
+        };
+        db.insert_rss_items(&[item("old", 1)]).await?;
+        db.mark_all_rss_items_read("s").await?;
+        db.insert_rss_items(&[item("claimed", 2), item("new", 3)])
+            .await?;
+        assert!(
+            db.claim_rss_download("s", "claimed", "previous", false, "a")
+                .await?
+                .is_some()
+        );
+        assert_eq!(db.prune_rss_items("s", 1).await?, 1);
+        assert!(db.rss_item("s", "old").await?.is_none());
+        db.insert_rss_items(&[item("old", 4)]).await?;
+        let restored = db.rss_item("s", "old").await?.unwrap();
+        assert_eq!(restored.title, "title 4");
+        assert_eq!(restored.status, crate::rss::model::RssItemStatus::Ignored);
+        let plans = db.rss_dispatchable_items("s", 1, 10).await?;
+        assert_eq!(plans[0].guid, "new");
+        assert!(
+            db.claim_rss_download("s", "old", "current", true, "b")
+                .await?
+                .is_some()
+        );
+        Ok(())
     }
 
     // 种子抓取失败进入指数退避：退避期内不参与自动派发，到期后回到派发队列并排在
@@ -10218,7 +14844,15 @@ mod tests {
         .await
         .expect("insert segments");
 
-        db.persist_merge("merge-task", 0, 2999, &[1, 2])
+        db.set_segments_epoch("merge-task", 2).await.expect("claim");
+        assert!(
+            db.segment_writer("merge-task", 1)
+                .persist_merge(0, 0, 999, &[(1, 1999), (2, 2999)])
+                .await
+                .is_err()
+        );
+        db.segment_writer("merge-task", 2)
+            .persist_merge(0, 0, 999, &[(1, 1999), (2, 2999)])
             .await
             .expect("persist merge");
 
@@ -10504,6 +15138,7 @@ mod tests {
 
         let totals = db
             .apply_seeding_tick(
+                "first",
                 &[("s1".to_string(), 25), ("ghost".to_string(), 9)],
                 &[("s1".to_string(), 600), ("s2".to_string(), 30)],
             )
@@ -10516,8 +15151,130 @@ mod tests {
         let s2 = db.load_task_by_id("s2").await.expect("load").expect("s2");
         assert_eq!((s1.uploaded_bytes, s1.seeding_time_secs), (75, 600));
         assert_eq!((s2.uploaded_bytes, s2.seeding_time_secs), (0, 30));
+        for (session, mark, expected) in [
+            ("first", 25, 75),
+            ("first", 31, 81),
+            ("first", 24, 81),
+            ("next", 6, 87),
+            ("first", 31, 87),
+            ("first", 33, 89),
+        ] {
+            assert_eq!(
+                db.apply_seeding_tick(session, &[("s1".into(), mark)], &[])
+                    .await
+                    .expect("replay"),
+                vec![("s1".to_owned(), expected)]
+            );
+        }
 
         close_test_db(&db, dir).await;
+    }
+
+    async fn startup_claim_boundary(db: &Db) -> anyhow::Result<()> {
+        db.seed_builtin_queues().await?;
+        db.set_config("auto_resume_on_start", "true").await?;
+        for (rank, id) in ["A", "B", "C", "D"].into_iter().enumerate() {
+            insert_task_with_size(db, id, 100).await;
+            sqlx::query("UPDATE tasks SET status=$1,queue_order=$2 WHERE id=$3")
+                .bind(if id == "C" { 2_i32 } else { 1 })
+                .bind(i32::try_from(rank)?)
+                .bind(id)
+                .execute(db.pool())
+                .await?;
+        }
+        db.set_config("boost_state", "broken").await?;
+        assert!(db.claim_startup().await.is_err());
+        assert_eq!(db.load_task_by_id("A").await?.unwrap().status, 1);
+        assert_eq!(
+            db.get_config("boost_state").await?.as_deref(),
+            Some("broken")
+        );
+        db.set_config("boost_state", r#"{"priority":"A","autoPaused":["C","B"]}"#)
+            .await?;
+        let first = db.claim_startup().await?;
+        assert_eq!(first.ids, ["C", "B", "A", "D"]);
+        assert_eq!(first.priority.as_deref(), Some("A"));
+        assert!(db.get_config("boost_state").await?.is_none());
+        let next = db.claim_startup().await?;
+        assert_eq!(next.ids, first.ids);
+        assert!(db.finish_startup(&first, &[], None).await.is_err());
+        assert!(db.finish_startup(&next, &next.ids, None).await.is_err());
+        db.update_task_status("A", 1, "").await?;
+        sqlx::query("UPDATE tasks SET request_revision=request_revision+1 WHERE id='C'")
+            .execute(db.pool())
+            .await?;
+        let retry = db.claim_startup().await?;
+        assert_eq!(retry.ids, ["B", "A", "D"]);
+        assert_eq!(retry.priority.as_deref(), Some("A"));
+        db.set_config("auto_resume_on_start", "false").await?;
+        let closed = db.claim_startup().await?;
+        assert!(closed.ids.is_empty());
+        db.finish_startup(&closed, &[], None).await?;
+        db.set_config("auto_resume_on_start", "true").await?;
+        assert!(db.claim_startup().await?.ids.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_claim_sqlite() -> anyhow::Result<()> {
+        let (db, dir) = open_test_db().await;
+        let result = startup_claim_boundary(&db).await;
+        close_test_db(&db, dir).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated empty PG_TEST_URL"]
+    async fn startup_claim_postgres() -> anyhow::Result<()> {
+        let db = Db::postgres_fixture(&std::env::var("PG_TEST_URL")?).await?;
+        let result = startup_claim_boundary(&db).await;
+        db.close().await;
+        result
+    }
+
+    async fn seed_replay_boundary(db: &Db) -> anyhow::Result<()> {
+        let id = "seed-replay";
+        insert_task_with_size(db, id, 100).await;
+        db.add_task_uploaded_bytes(id, 100).await?;
+        db.set_task_seeding_time(id, 40).await?;
+        for (session, mark, seconds, expected) in [
+            ("old", 29, 46, 129),
+            ("new", 7, 49, 136),
+            ("old", 29, 46, 136),
+        ] {
+            let result = db
+                .apply_seeding_tick(session, &[(id.into(), mark)], &[(id.into(), seconds)])
+                .await?;
+            assert_eq!(result, [(id.to_owned(), expected)]);
+        }
+        db.apply_seeding_tick("new", &[], &[(id.into(), 51)])
+            .await?;
+        db.set_task_seeding_time(id, 45).await?;
+        assert!(
+            db.apply_seeding_tick("overflow", &[(id.into(), i64::MAX)], &[])
+                .await
+                .is_err()
+        );
+        let row = db.load_task_by_id(id).await?.unwrap();
+        assert_eq!((row.uploaded_bytes, row.seeding_time_secs), (136, 51));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn seed_replay_sqlite() -> anyhow::Result<()> {
+        let (db, dir) = open_test_db().await;
+        let result = seed_replay_boundary(&db).await;
+        close_test_db(&db, dir).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated empty PG_TEST_URL"]
+    async fn seed_replay_postgres() -> anyhow::Result<()> {
+        let db = Db::postgres_fixture(&std::env::var("PG_TEST_URL")?).await?;
+        let result = seed_replay_boundary(&db).await;
+        db.close().await;
+        result
     }
 
     /// Exact byte-for-byte equality → no update, returns stored value.
@@ -10655,6 +15412,122 @@ mod tests {
     // update_task_status: completed_at 维护
     // -----------------------------------------------------------------------
 
+    #[tokio::test]
+    async fn dash_final_output_requires_current_run_and_both_writes() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.insert_task(
+            "dash",
+            "https://example.org",
+            "raw",
+            "",
+            1,
+            100,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let key = "hls_resume_dash";
+        db.set_config(key, "partial").await?;
+        let old = db.claim_run("dash", 1).await?;
+        old.release_run().await?;
+        let run = db.claim_run("dash", 2).await?;
+        let op = super::PublicationId::new();
+        run.prepare_publication(&op, "dash", "", "raw", "decision")
+            .await?;
+        assert!(
+            old.decide_dash_output("dash", "stale", 200, key, &op)
+                .await
+                .is_err()
+        );
+        sqlx::query(
+            "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON config
+                     WHEN NEW.key='hls_resume_dash' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(db.pool())
+        .await?;
+        assert!(
+            run.decide_dash_output("dash", "mux", 300, key, &op)
+                .await
+                .is_err()
+        );
+        let row = db.load_task_by_id("dash").await?.unwrap();
+        assert_eq!((row.file_name.as_str(), row.total_bytes), ("raw", 100));
+        assert_eq!(db.get_config(key).await?.as_deref(), Some("partial"));
+        sqlx::query("DROP TRIGGER reject_checkpoint")
+            .execute(db.pool())
+            .await?;
+        run.decide_dash_output("dash", "mux", 300, key, &op).await?;
+        let row = db.load_task_by_id("dash").await?.unwrap();
+        assert_eq!((row.file_name.as_str(), row.total_bytes), ("mux", 300));
+        assert_eq!(
+            db.get_config(key).await?.as_deref(),
+            Some(Db::DASH_FINALIZED_CHECKPOINT)
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn rejected_final_size_preserves_checkpoint_and_allows_failure_status() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_task_with_size(&db, "partial", 1000).await;
+        let run = db.claim_run("partial", 1).await.unwrap();
+        run.update_task_status("partial", 1, "").await.unwrap();
+        run.update_task_progress("partial", 450).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_size BEFORE UPDATE OF total_bytes, downloaded_bytes ON tasks
+             BEGIN SELECT RAISE(FAIL, 'checkpoint rejected'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(run.complete_transfer("partial", 900).await.is_err());
+        let row = db.load_task_by_id("partial").await.unwrap().unwrap();
+        assert_eq!(
+            (row.status, row.downloaded_bytes, row.total_bytes),
+            (1, 450, 1000)
+        );
+        assert!(row.completed_at.is_empty());
+        run.record_dash_failure("partial", "checkpoint rejected", true)
+            .await
+            .unwrap();
+        let row = db.load_task_by_id("partial").await.unwrap().unwrap();
+        assert_eq!(
+            (row.status, row.downloaded_bytes, row.total_bytes),
+            (4, 450, 1000)
+        );
+        assert_eq!(row.error_message, "checkpoint rejected");
+    }
+
+    #[tokio::test]
+    async fn completion_rejects_rewritten_sizes_and_conflicting_replay() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        insert_task_with_size(&db, "atomic", 90).await;
+        let run = db.claim_run("atomic", 1).await?;
+        run.update_task_status("atomic", 1, "").await?;
+        run.update_task_progress("atomic", 30).await?;
+        sqlx::query("CREATE TRIGGER rewrite_size AFTER UPDATE OF status ON tasks WHEN NEW.status=3 BEGIN UPDATE tasks SET downloaded_bytes=1 WHERE id=NEW.id; END")
+            .execute(db.pool()).await?;
+        assert!(run.complete_transfer("atomic", 80).await.is_err());
+        let task = db.load_task_by_id("atomic").await?.unwrap();
+        assert_eq!(
+            (task.status, task.downloaded_bytes, task.total_bytes),
+            (1, 30, 90)
+        );
+        sqlx::query("DROP TRIGGER rewrite_size")
+            .execute(db.pool())
+            .await?;
+        run.complete_transfer("atomic", 80).await?;
+        run.complete_transfer("atomic", 80).await?;
+        assert!(run.complete_transfer("atomic", 91).await.is_err());
+        let task = db.load_task_by_id("atomic").await?.unwrap();
+        assert_eq!(
+            (task.status, task.downloaded_bytes, task.total_bytes),
+            (3, 80, 80)
+        );
+        Ok(())
+    }
+
     /// completed_at 生命周期契约：
     /// - status→3 首次写入时间戳；重复写 3 不覆盖首次记录（幂等竞态）；
     /// - 暂停/错误（2/4）保持不变；
@@ -10735,12 +15608,18 @@ mod tests {
         db.update_task_status("h1", 3, "")
             .await
             .expect("completed again");
+        let revision = db
+            .hash_revision(&load(db.clone()).await)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             !db.commit_task_file_hash(
                 "h1",
                 "stale-generation",
                 (&done.save_dir, &done.file_name),
                 "sha1=bb",
+                &revision,
             )
             .await
             .expect("commit stale"),
@@ -10752,11 +15631,28 @@ mod tests {
                 &done.completed_at,
                 (&done.save_dir, &done.file_name),
                 "sha1=bb",
+                &revision,
             )
             .await
             .expect("commit"),
         );
         assert_eq!(load(db.clone()).await.file_hash, "sha1=bb");
+        assert!(
+            !db.commit_task_file_hash(
+                "h1",
+                &done.completed_at,
+                (&done.save_dir, &done.file_name),
+                "sha1=late",
+                &revision,
+            )
+            .await
+            .unwrap()
+        );
+        let revision = db
+            .hash_revision(&load(db.clone()).await)
+            .await
+            .unwrap()
+            .unwrap();
         db.add_task_artifact("h1", "sidecar.bin").await.unwrap();
         assert!(
             !db.commit_task_file_hash(
@@ -10764,6 +15660,7 @@ mod tests {
                 &done.completed_at,
                 (&done.save_dir, &done.file_name),
                 "sha1=cc",
+                &revision,
             )
             .await
             .unwrap(),
@@ -10778,6 +15675,7 @@ mod tests {
                 &done.completed_at,
                 (&done.save_dir, &done.file_name),
                 "sha1=bb",
+                &revision,
             )
             .await
             .expect("commit after restart"),
@@ -10930,10 +15828,12 @@ mod tests {
         db.set_segments_epoch("seg-sync", 1)
             .await
             .expect("set epoch");
-        db.update_segment_progress_bounded("seg-sync", 0, 600, 0, 1)
+        db.segment_writer("seg-sync", 1)
+            .checkpoint(0, 600, 0, 999)
             .await
             .expect("segment 0");
-        db.update_segment_progress_bounded("seg-sync", 1, 300, 1000, 1)
+        db.segment_writer("seg-sync", 1)
+            .checkpoint(1, 300, 1000, 1999)
             .await
             .expect("segment 1");
 
@@ -11048,6 +15948,7 @@ mod tests {
             .await
             .expect("idempotent init");
         db.pool.close().await;
+        drop(db);
         let reopened = Db::open(&dir).await.expect("reopen");
         let rows = reopened.load_ed2k_blocks("e-batch").await.expect("load");
         assert_eq!(rows[0], (0, 3, 1000, 0));
@@ -11155,6 +16056,56 @@ mod tests {
         assert!(matches!(err, Err(DbError::UnsupportedUrl(_))));
     }
 
+    #[tokio::test]
+    async fn public_open_cannot_migrate_or_take_over_an_owned_library() -> Result<(), DbError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("flux_down.db");
+        let url = super::sqlite_url(&path);
+        for address in [
+            &*url,
+            "postgres://localhost/fixture",
+            "postgresql://localhost/fixture",
+            "sqlite:other?mode=memory&mode=rwc",
+        ] {
+            assert!(matches!(
+                Db::connect(address).await,
+                Err(DbError::InvalidConfig(_))
+            ));
+        }
+        assert!(!path.exists());
+        let db = Db::open(dir.path()).await?;
+        let worker = db.clone();
+        db.set_config("owner", "original").await?;
+        drop(db);
+        assert!(matches!(
+            Db::open(dir.path()).await,
+            Err(DbError::WriterLeaseHeld(_))
+        ));
+        assert!(matches!(
+            Db::connect_exclusive(&url, dir.path()).await,
+            Err(DbError::WriterLeaseHeld(_))
+        ));
+        assert!(matches!(
+            Db::connect(&url).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+        worker.set_config("owner", "uninterrupted").await?;
+        worker.close().await;
+        assert!(matches!(
+            Db::open(dir.path()).await,
+            Err(DbError::WriterLeaseHeld(_))
+        ));
+        drop(worker);
+        let (next, guard) = Db::open_exclusive(dir.path()).await?;
+        guard.verify_lease().await?;
+        assert_eq!(
+            next.get_config("owner").await?.as_deref(),
+            Some("uninterrupted")
+        );
+        next.close().await;
+        Ok(())
+    }
+
     /// 重复 open 同一目录（模拟 App 重启）：迁移幂等、数据保留。
     #[tokio::test]
     async fn reopen_same_dir_is_idempotent() {
@@ -11187,7 +16138,7 @@ mod tests {
     async fn pg_smoke_roundtrip() {
         let url = std::env::var("PG_TEST_URL")
             .expect("set PG_TEST_URL to a disposable PostgreSQL database");
-        let db = Db::connect(&url).await.expect("connect pg");
+        let db = Db::postgres_fixture(&url).await.expect("connect pg");
         let id = format!("pg-smoke-{}", std::process::id());
         // 清理上次残留（幂等）。
         db.delete_task(&id).await.expect("pre-clean");
@@ -11232,6 +16183,39 @@ mod tests {
         let segs = db.load_segments(&id).await.expect("load segs");
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[1].end_byte, 4_999_999_999);
+        db.set_segments_epoch(&id, 7).await.expect("claim layout");
+        db.segment_writer(&id, 7)
+            .checkpoint(0, 80, 0, 2_499_999_999)
+            .await
+            .expect("bounded");
+        db.segment_writer(&id, 7)
+            .checkpoint_batch(&[(1, 120, 2_500_000_000, 4_999_999_999)])
+            .await
+            .expect("batch");
+        let rows = [
+            (0, 0, 2_499_999_999, 90),
+            (1, 2_500_000_000, 4_999_999_999, 130),
+        ];
+        assert!(
+            db.segment_writer(&id, 6)
+                .finish_segments(rows.into_iter())
+                .await
+                .is_err()
+        );
+        let before = db.load_segments(&id).await.expect("before finish");
+        assert_eq!(
+            (before[0].downloaded_bytes, before[1].downloaded_bytes),
+            (80, 120)
+        );
+        db.segment_writer(&id, 7)
+            .finish_segments(rows.into_iter())
+            .await
+            .expect("finish");
+        let after = db.load_segments(&id).await.expect("after finish");
+        assert_eq!(
+            (after[0].downloaded_bytes, after[1].downloaded_bytes),
+            (90, 130)
+        );
         assert!(
             db.has_resume_checkpoint(&id)
                 .await
@@ -11451,7 +16435,12 @@ mod tests {
     async fn rss_images_upgrade(url: &str, schema: &str) -> Result<(), DbError> {
         let db = Db::connect_uninitialized(url).await?;
         // Run the old table definitions before production initialization performs the migration.
-        let legacy_schema = schema.replace("    image_urls TEXT,\n", "");
+        let legacy_schema = schema
+            .replace("    image_urls TEXT,\n", "")
+            .replace("    route_stamps TEXT NOT NULL DEFAULT '',\n    creation_operation TEXT NOT NULL DEFAULT ''", "    legacy_marker TEXT")
+            .replace("    download_claim TEXT NOT NULL DEFAULT '',\n", "")
+            .replace("    download_receipt TEXT NOT NULL DEFAULT '',\n", "")
+            .replace("    compacted INTEGER NOT NULL DEFAULT 0,\n", "");
         sqlx::raw_sql(AssertSqlSafe(legacy_schema))
             .execute(&db.pool)
             .await?;
@@ -11469,11 +16458,18 @@ mod tests {
         .await?;
 
         db.init_schema().await?;
+        sqlx::query("SELECT route_stamps,creation_operation FROM task_creation_roots LIMIT 0")
+            .execute(db.pool())
+            .await?;
         let before = db
             .rss_item(source, "known")
             .await?
             .ok_or(sqlx::Error::RowNotFound)?;
         assert_eq!(before.image_urls, None);
+        let claims = sqlx::query("SELECT download_claim, download_receipt FROM rss_items WHERE source_id = $1 AND guid = 'known'")
+            .bind(source).fetch_one(&db.pool).await?;
+        assert_eq!(claims.try_get::<&str, _>("download_claim")?, "");
+        assert_eq!(claims.try_get::<&str, _>("download_receipt")?, "");
         let refs = ["https://example.com/cover.png".to_owned()];
         assert!(db.backfill_rss_images(source, &[("known", &refs)]).await?);
         let after = db
@@ -11501,7 +16497,7 @@ mod tests {
     async fn pg_smoke_bt_guard_roundtrip() {
         let url = std::env::var("PG_TEST_URL")
             .expect("set PG_TEST_URL to a disposable PostgreSQL database");
-        let db = Db::connect(&url).await.expect("connect pg");
+        let db = Db::postgres_fixture(&url).await.expect("connect pg");
         let tag = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -11997,6 +16993,391 @@ mod tests {
     // 文件跟踪（FluxDown #11）：update_task_file_missing / file_missing 读回一致性
     // -----------------------------------------------------------------------
 
+    #[tokio::test]
+    async fn retired_audio_does_not_clear_a_successor_or_another_checkpoint() -> Result<(), DbError>
+    {
+        let db = Db::connect("sqlite::memory:").await?;
+        insert_task(&db, "audio").await;
+        let key = "hls_audio_resume_audio";
+        db.set_config(key, "cursor").await?;
+        db.record_audio_output("audio", "old.m4a").await?;
+        db.record_audio_partial("audio", "new.part").await?;
+        assert!(
+            db.clear_retired_audio("audio", "old.part", true, Some(key))
+                .await
+                .is_err()
+        );
+        assert!(
+            db.clear_retired_audio("audio", "new.part", true, Some("hls_audio_resume_other"))
+                .await
+                .is_err()
+        );
+        db.clear_retired_audio("audio", "old.m4a", false, None)
+            .await?;
+        assert_eq!(db.audio_partial_name("audio").await?, "new.part");
+        assert_eq!(db.get_config(key).await?.as_deref(), Some("cursor"));
+        db.clear_retired_audio("audio", "new.part", true, Some(key))
+            .await?;
+        assert!(db.get_config(key).await?.is_none());
+        assert!(db.audio_partial_name("audio").await?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_restart_properties_preserve_unknown_values() -> Result<(), DbError> {
+        let raw = r#" {"x":[184467440737095516161,0.12345678901234567890123,{"freshDownload":false},"a\"b"],"fresh\u0044ownload" : false } "#;
+        let expected = raw.replace(": false }", ": true }");
+        assert_eq!(Db::missing_restart_properties(raw)?, expected);
+        assert_eq!(
+            Db::missing_restart_properties(&expected)?.as_ptr(),
+            expected.as_ptr()
+        );
+        assert_eq!(
+            Db::missing_restart_properties(" { } ")?,
+            " { \"freshDownload\":true} "
+        );
+        assert_eq!(
+            Db::missing_restart_properties(r#"{"x":0.00 }"#)?,
+            r#"{"x":0.00 ,"freshDownload":true}"#
+        );
+        for bad in [
+            "[]",
+            "null",
+            "{",
+            r#"{"freshDownload":true,"freshDownload":false}"#,
+        ] {
+            assert!(Db::missing_restart_properties(bad).is_err());
+        }
+        Ok(())
+    }
+
+    async fn missing_restart_stale_inputs(db: &Db) -> anyhow::Result<()> {
+        let id = "stale-restart";
+        insert_task(db, id).await;
+        db.update_task_status(id, 3, "").await?;
+        let mut tx = db.begin_write().await?;
+        let read =
+            "SELECT result_revision,request_revision,edit_properties,status FROM tasks WHERE id=$1";
+        let original: (i64, i64, String, i32) =
+            sqlx::query_as(read).bind(id).fetch_one(&mut *tx).await?;
+        let (r, q, raw, _) = &original;
+        for (revision, request, text) in [
+            (r + 1, *q, raw.as_str()),
+            (*r, q + 1, raw.as_str()),
+            (*r, *q, " { } "),
+        ] {
+            assert_eq!(
+                Db::missing_restart_update(&mut tx, id, true, (revision, request), 0, text, "{}")
+                    .await?,
+                0
+            );
+            assert_eq!(
+                sqlx::query_as::<_, (i64, i64, String, i32)>(read)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?,
+                original
+            );
+        }
+        if db.backend == Backend::Postgres {
+            sqlx::query("UPDATE tasks SET request_revision=request_revision+1 WHERE id=$1")
+                .bind(id)
+                .execute(db.pool())
+                .await?;
+            assert_eq!(
+                Db::missing_restart_update(&mut tx, id, true, (*r, *q), 0, raw, "{}").await?,
+                0
+            );
+        }
+        let current = *q + i64::from(db.backend == Backend::Postgres);
+        assert_eq!(
+            Db::missing_restart_update(&mut tx, id, true, (*r, current), 0, raw, "{}").await?,
+            1
+        );
+        tx.rollback().await?;
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().status, 3);
+        Ok(())
+    }
+
+    async fn missing_restart_intent_matrix(db: &Db) -> anyhow::Result<()> {
+        missing_restart_stale_inputs(db).await?;
+        sqlx::raw_sql(match db.backend {
+            Backend::Sqlite => "CREATE TRIGGER unexpected_seal BEFORE INSERT ON retry_cycle_decisions
+                WHEN NEW.decision=0 BEGIN UPDATE task_retry_cycles SET blocked=1 WHERE task_id=NEW.task_id; END;",
+            Backend::Postgres => "CREATE FUNCTION unexpected_seal() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN UPDATE task_retry_cycles SET blocked=1 WHERE task_id=NEW.task_id; RETURN NEW; END; $$;
+                CREATE TRIGGER unexpected_seal BEFORE INSERT ON retry_cycle_decisions
+                FOR EACH ROW WHEN (NEW.decision=0) EXECUTE FUNCTION unexpected_seal();",
+        }).execute(db.pool()).await?;
+        for fault in ["ok", "ignore", "request", "properties", "cycle", "half"] {
+            for fresh in [false, true] {
+                let id = format!("restart-{fault}-{fresh}");
+                insert_task(db, &id).await;
+                let raw = format!(r#"{{"other":1.00,"freshDownload":{fresh}}}"#);
+                sqlx::query("UPDATE tasks SET edit_properties=$1,status=3 WHERE id=$2")
+                    .bind(&raw)
+                    .bind(&id)
+                    .execute(db.pool())
+                    .await?;
+                sqlx::query(if fresh {
+                    "DELETE FROM task_retry_cycles WHERE task_id=$1"
+                } else {
+                    "UPDATE task_retry_cycles SET auto_used=3,intercept_used=2,routes=7,recording=1,blocked=1,charged_failure=0 WHERE task_id=$1"
+                }).bind(&id).execute(db.pool()).await?;
+                let old = db.retry_budget(&id).await?;
+                let now = std::time::Instant::now();
+                crate::speed_history::observe(db, &id, true, 123, now).await;
+                crate::speed_history::observe(
+                    db,
+                    &id,
+                    true,
+                    456,
+                    now + std::time::Duration::from_secs(2),
+                )
+                .await;
+                db.flush_speed_history().await?;
+                assert!(db.task_speed_history(&id).await?.is_some());
+                let history = "SELECT bucket_secs,samples,pending_sum,pending_secs,active_secs,transferred_bytes,peak_bps
+                    FROM task_speed_history WHERE task_id=$1";
+                let persisted: (i64, String, i64, i64, i64, i64, i64) = sqlx::query_as(history)
+                    .bind(&id)
+                    .fetch_one(db.pool())
+                    .await?;
+                let read = "SELECT result_revision,request_revision,edit_properties,status,file_missing,
+                    (SELECT CAST(COUNT(*) AS BIGINT) FROM removal_actions WHERE result='restart_retained') FROM tasks WHERE id=$1";
+                let before: (i64, i64, String, i32, i32, i64) =
+                    sqlx::query_as(read).bind(&id).fetch_one(db.pool()).await?;
+                let pg = db.backend == Backend::Postgres;
+                if fault != "ok" {
+                    let (trigger, body) = if fault == "ignore" {
+                        (
+                            "CREATE TRIGGER distort BEFORE UPDATE OF edit_properties ON tasks FOR EACH ROW",
+                            String::from(if pg {
+                                "RETURN NULL;"
+                            } else {
+                                "SELECT RAISE(IGNORE);"
+                            }),
+                        )
+                    } else {
+                        // After all revision triggers: distort exactly one final predicate.
+                        let body = if fault == "cycle" {
+                            format!("UPDATE task_retry_cycles SET blocked=1 WHERE task_id='{id}';")
+                        } else if fault == "half" {
+                            format!("DELETE FROM retry_cycle_decisions WHERE task_id='{id}';")
+                        } else if fault == "request" {
+                            format!(
+                                "UPDATE tasks SET request_revision=request_revision+1 WHERE id='{id}';"
+                            )
+                        } else {
+                            format!(
+                                "UPDATE tasks SET edit_properties='{{}}' WHERE id='{id}';
+                                UPDATE tasks SET request_revision={} WHERE id='{id}';",
+                                before.1 + 1
+                            )
+                        };
+                        (
+                            "CREATE TRIGGER distort AFTER INSERT ON removal_actions FOR EACH ROW",
+                            body,
+                        )
+                    };
+                    let ddl = if pg {
+                        format!("CREATE OR REPLACE FUNCTION restart_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN {body} RETURN NEW; END; $$; {trigger} EXECUTE FUNCTION restart_fault();")
+                    } else {
+                        format!("{trigger} BEGIN {body} END;")
+                    };
+                    // Only fixed fixture modes, generated test IDs and integer revisions.
+                    sqlx::raw_sql(AssertSqlSafe(ddl)).execute(db.pool()).await?;
+                }
+                let result = db.reset_missing_task_for_restart(&id, true).await;
+                let after: (i64, i64, String, i32, i32, i64) =
+                    sqlx::query_as(read).bind(&id).fetch_one(db.pool()).await?;
+                if fault == "ok" {
+                    assert!(result?);
+                    assert_eq!(
+                        after,
+                        (
+                            before.0 + 1,
+                            before.1 + 1,
+                            raw.replace("false", "true"),
+                            0,
+                            4,
+                            before.5 + 1
+                        )
+                    );
+                    assert!(db.task_speed_history(&id).await?.is_none());
+                    let op = db.pending_restart(&id).unwrap();
+                    assert!(db.resolve_missing_restart(&op).await?);
+                    assert!(db.restart_current(&id, &op.next).await?);
+                    assert!(db.release_restart(&op));
+                    let next = db.retry_budget(&id).await?;
+                    assert_ne!(next.cycle, old.cycle);
+                    assert_eq!(next.revision, old.revision + 1);
+                    assert_eq!(
+                        (
+                            next.auto,
+                            next.intercept,
+                            next.routes,
+                            next.recording,
+                            next.blocked
+                        ),
+                        (0, 0, 0, false, false)
+                    );
+                } else {
+                    assert_eq!(db.retry_budget(&id).await?, old);
+                    if fault == "ignore" {
+                        assert!(!result?);
+                    } else {
+                        let Err(DbError::Sqlx(sqlx::Error::RowNotFound)) = result else {
+                            return Err(
+                                std::io::Error::other("expected failed restart readback").into()
+                            );
+                        };
+                    }
+                    assert_eq!(after, before);
+                    let restored: (i64, String, i64, i64, i64, i64, i64) = sqlx::query_as(history)
+                        .bind(&id)
+                        .fetch_one(db.pool())
+                        .await?;
+                    assert_eq!(restored, persisted);
+                    assert!(db.task_speed_history(&id).await?.is_some());
+                    sqlx::query(if !pg {
+                        "DROP TRIGGER distort"
+                    } else if fault == "ignore" {
+                        "DROP TRIGGER distort ON tasks"
+                    } else {
+                        "DROP TRIGGER distort ON removal_actions"
+                    })
+                    .execute(db.pool())
+                    .await?;
+                }
+            }
+        }
+        sqlx::query(match db.backend {
+            Backend::Sqlite => "DROP TRIGGER unexpected_seal",
+            Backend::Postgres => "DROP TRIGGER unexpected_seal ON retry_cycle_decisions",
+        })
+        .execute(db.pool())
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_restart_intent_sqlite() -> anyhow::Result<()> {
+        let db = Db::connect("sqlite::memory:").await?;
+        missing_restart_intent_matrix(&db).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated empty PG_TEST_URL"]
+    async fn missing_restart_intent_postgres() -> anyhow::Result<()> {
+        let db = Db::postgres_fixture(&std::env::var("PG_TEST_URL")?).await?;
+        missing_restart_intent_matrix(&db).await?;
+        let id = "restart-drain";
+        insert_task(&db, id).await;
+        db.update_task_status(id, 3, "").await?;
+        let old = db.retry_budget(id).await?;
+        let mut write = db.restart_write().await?;
+        let mut tx = write.begin().await?;
+        let (op, _) = db
+            .prepare_missing_restart(&mut tx, id, true, "drain", &old)
+            .await?
+            .unwrap();
+        db.retry_operations.pin_restart(&op)?;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                db.resolve_missing_restart(&op)
+            )
+            .await
+            .is_err()
+        );
+        drop(tx);
+        drop(write);
+        assert!(!db.resolve_missing_restart(&op).await?);
+        assert!(db.release_restart(&op));
+        assert_eq!(db.retry_budget(id).await?, old);
+        db.close().await;
+        let db = Db::postgres_fixture(&std::env::var("PG_TEST_URL")?).await?;
+        assert_eq!(db.retry_budget(id).await?, old);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_restart_decision_seals_rejection_and_reads_commit() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let id = "restart-decision";
+        insert_task(&db, id).await;
+        db.update_task_status(id, 3, "").await?;
+        let expected = db.retry_budget(id).await?;
+        let mut tx = db.begin_write().await?;
+        let (rejected, _) = db
+            .prepare_missing_restart(&mut tx, id, true, "rejected", &expected)
+            .await?
+            .unwrap();
+        db.retry_operations.pin_restart(&rejected)?;
+        tx.rollback().await?;
+        assert!(db.retry_budget(id).await.is_err());
+        assert!(!db.resolve_missing_restart(&rejected).await?);
+        assert!(db.release_restart(&rejected));
+        assert_eq!(db.retry_budget(id).await?, expected);
+        let mut tx = db.begin_write().await?;
+        assert!(
+            db.prepare_missing_restart(&mut tx, id, true, "rejected", &expected)
+                .await
+                .is_err()
+        );
+        tx.rollback().await?;
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().status, 3);
+        let mut tx = db.begin_write().await?;
+        let (accepted, _) = db
+            .prepare_missing_restart(&mut tx, id, true, "accepted", &expected)
+            .await?
+            .unwrap();
+        db.retry_operations.pin_restart(&accepted)?;
+        tx.commit().await?;
+        assert!(!db.release_restart(&rejected));
+        assert!(db.resolve_missing_restart(&accepted).await?);
+        assert!(db.restart_current(id, &accepted.next).await?);
+        sqlx::query("UPDATE removal_actions SET intent='other' WHERE action_id='accepted'")
+            .execute(db.pool())
+            .await?;
+        assert!(db.resolve_missing_restart(&accepted).await.is_err());
+        assert!(db.retry_budget(id).await.is_err());
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().status, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_restart_rolls_back_if_history_cannot_be_retired() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let id = "history-restart";
+        insert_task(&db, id).await;
+        db.update_task_status(id, 3, "").await?;
+        let now = std::time::Instant::now();
+        crate::speed_history::observe(&db, id, true, 123, now).await;
+        crate::speed_history::observe(&db, id, true, 456, now + std::time::Duration::from_secs(2))
+            .await;
+        db.flush_speed_history().await?;
+        sqlx::query(
+            "CREATE TRIGGER reject_history_reset BEFORE DELETE ON task_speed_history
+                     BEGIN SELECT RAISE(ABORT, 'history busy'); END",
+        )
+        .execute(db.pool())
+        .await?;
+        assert!(db.reset_missing_task_for_restart(id, true).await.is_err());
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().status, 3);
+        assert!(db.task_speed_history(id).await?.is_some());
+        sqlx::query("DROP TRIGGER reject_history_reset")
+            .execute(db.pool())
+            .await?;
+        assert!(db.reset_missing_task_for_restart(id, true).await?);
+        db.flush_speed_history().await?;
+        assert!(db.task_speed_history(id).await?.is_none());
+        Ok(())
+    }
+
     /// 对 completed(status=3) 任务落库 file_missing=true 必须成功（返回
     /// true）且能读回。
     #[tokio::test]
@@ -12293,51 +17674,109 @@ mod tests {
         close_test_db(&db, dir).await;
     }
 
-    /// 段行布局属主令牌守卫：持有旧 epoch 的迟到写入必须 0 行生效（含
-    /// start_byte 恒为 0 的段 0——单靠边界匹配无法拦截的那一类），持有
-    /// 当前 epoch 的写入正常生效且被钳制到段长。
     #[tokio::test]
-    async fn stale_epoch_segment_write_is_dropped() {
+    async fn stale_epoch_segment_write_is_dropped() -> anyhow::Result<()> {
         let (db, dir) = open_test_db().await;
         insert_task(&db, "epoch1").await;
-        db.insert_segments("epoch1", &[(0, 0, 999), (1, 1000, 1999)])
-            .await
-            .expect("insert segments");
-
-        // 新 spawn 夺权（epoch=2）。
-        db.set_segments_epoch("epoch1", 2).await.expect("set epoch");
-
-        // 旧 spawn（epoch=1）迟到写段 0：必须被丢弃。
-        db.update_segment_progress_bounded("epoch1", 0, 5000, 0, 1)
-            .await
-            .expect("stale write");
-        let segs = db.load_segments("epoch1").await.expect("load");
-        assert_eq!(
-            segs[0].downloaded_bytes, 0,
-            "stale-epoch write on segment 0 must affect zero rows"
+        db.insert_segments("epoch1", &[(0, 0, 999)]).await?;
+        db.set_segments_epoch("epoch1", 2).await?;
+        assert!(
+            db.segment_writer("epoch1", 1)
+                .checkpoint(0, 500, 0, 999)
+                .await
+                .is_err()
         );
-
-        // 当前 spawn（epoch=2）写入：生效且钳制到段长（1000）。
-        db.update_segment_progress_bounded("epoch1", 0, 5000, 0, 2)
-            .await
-            .expect("current write");
-        let segs = db.load_segments("epoch1").await.expect("load");
+        let writer = db.segment_writer("epoch1", 2);
+        assert!(writer.checkpoint(0, 1001, 0, 999).await.is_err());
+        assert_eq!(db.load_segments("epoch1").await?[0].downloaded_bytes, 0);
+        writer.checkpoint(0, 200, 0, 999).await?;
+        writer.persist_split(1, 500, 999, 0, 0).await?;
+        assert!(writer.checkpoint(0, 400, 0, 999).await.is_err());
+        assert!(writer.checkpoint(1, 100, 499, 999).await.is_err());
+        assert!(writer.persist_split(2, 600, 999, 0, 0).await.is_err());
+        writer.checkpoint(1, 100, 500, 999).await?;
+        assert!(writer.persist_merge(0, 0, 499, &[(1, 999)]).await.is_err());
+        let segs = db.load_segments("epoch1").await?;
+        assert_eq!(segs.len(), 2);
         assert_eq!(
-            segs[0].downloaded_bytes, 1000,
-            "current-epoch write must land, clamped to the segment span"
+            (segs[0].downloaded_bytes, segs[1].downloaded_bytes),
+            (200, 100)
         );
-
-        // 边界不匹配（start_byte 错位）在同 epoch 下仍被拒。
-        db.update_segment_progress_bounded("epoch1", 1, 500, 999, 2)
-            .await
-            .expect("mismatched-start write");
-        let segs = db.load_segments("epoch1").await.expect("load");
-        assert_eq!(
-            segs[1].downloaded_bytes, 0,
-            "start_byte-mismatched write must affect zero rows"
-        );
-
         close_test_db(&db, dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_segments_rejects_stale_or_partial_layout_atomically() -> Result<(), DbError> {
+        let (db, dir) = open_test_db().await;
+        insert_task(&db, "finish").await;
+        db.insert_segments("finish", &[(0, 0, 99), (1, 100, 199)])
+            .await?;
+        db.set_segments_epoch("finish", 2).await?;
+        let rows = [(0, 0, 99, 100), (1, 100, 199, 100)];
+        let layout = db.segment_writer("finish", 2);
+        assert!(
+            layout
+                .rebuild(&[(0, 0, 9), (0, 10, 19)], Some(20))
+                .await
+                .is_err()
+        );
+        assert!(
+            db.segment_writer("finish", 1)
+                .rebuild(&[(0, 0, 19)], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.segment_writer("finish", 1)
+                .finish_segments(rows.into_iter())
+                .await
+                .is_err()
+        );
+        assert!(
+            db.segment_writer("finish", 2)
+                .finish_segments(rows.into_iter().take(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            db.segment_writer("finish", 2)
+                .finish_segments([rows[0]; 2].into_iter())
+                .await
+                .is_err()
+        );
+        for invalid in [-1, 101] {
+            assert!(
+                layout
+                    .finish_segments([rows[0], (1, 100, 199, invalid)].into_iter())
+                    .await
+                    .is_err()
+            );
+        }
+        let wrong = [rows[0], (1, 100, 200, 100)];
+        assert!(
+            db.segment_writer("finish", 2)
+                .finish_segments(wrong.into_iter())
+                .await
+                .is_err()
+        );
+        assert!(
+            db.load_segments("finish")
+                .await?
+                .iter()
+                .all(|s| s.downloaded_bytes == 0)
+        );
+        db.segment_writer("finish", 2)
+            .finish_segments(rows.into_iter())
+            .await?;
+        assert!(
+            db.load_segments("finish")
+                .await?
+                .iter()
+                .all(|s| s.downloaded_bytes == 100)
+        );
+        close_test_db(&db, dir).await;
+        Ok(())
     }
 
     /// 批量段进度：多行一次事务写回；epoch 不匹配 0 生效；空批 no-op。
@@ -12351,49 +17790,47 @@ mod tests {
         db.set_segments_epoch("batch1", 3).await.expect("set epoch");
 
         // 空批：no-op，不报错。
-        db.update_segments_progress_batch("batch1", 3, &[])
+        db.segment_writer("batch1", 3)
+            .checkpoint_batch(&[])
             .await
             .expect("empty batch");
 
-        // 当前 epoch 批量写：生效且段长钳制。
-        db.update_segments_progress_batch(
-            "batch1",
-            3,
-            &[(0, 500, 0), (1, 5000, 1000), (2, 100, 2000)],
-        )
-        .await
-        .expect("batch write");
+        let writer = db.segment_writer("batch1", 3);
+        writer
+            .checkpoint_batch(&[
+                (0, 500, 0, 999),
+                (1, 1000, 1000, 1999),
+                (2, 100, 2000, 2999),
+            ])
+            .await
+            .expect("batch write");
+        assert!(
+            db.segment_writer("batch1", 1)
+                .checkpoint_batch(&[(0, 900, 0, 999)])
+                .await
+                .is_err()
+        );
+        for invalid in [
+            (1, 200, 999, 1999),
+            (2, 101, 2000, 3000),
+            (2, 1100, 2000, 2999),
+        ] {
+            assert!(
+                writer
+                    .checkpoint_batch(&[(0, 900, 0, 999), invalid])
+                    .await
+                    .is_err()
+            );
+        }
+        writer
+            .checkpoint_batch(&[(0, 100, 0, 999)])
+            .await
+            .expect("delayed flush");
         let segs = db.load_segments("batch1").await.expect("load");
-        assert_eq!(segs[0].downloaded_bytes, 500);
         assert_eq!(
-            segs[1].downloaded_bytes, 1000,
-            "must clamp to segment span (1000)"
+            segs.iter().map(|s| s.downloaded_bytes).collect::<Vec<_>>(),
+            [500, 1000, 100]
         );
-        assert_eq!(segs[2].downloaded_bytes, 100);
-
-        // 旧 epoch：0 行生效，水位保持。
-        db.update_segments_progress_batch("batch1", 1, &[(0, 900, 0)])
-            .await
-            .expect("stale epoch batch");
-        let segs = db.load_segments("batch1").await.expect("load after stale");
-        assert_eq!(
-            segs[0].downloaded_bytes, 500,
-            "stale-epoch batch must affect zero rows"
-        );
-
-        // start_byte 错位：0 行生效。
-        db.update_segments_progress_batch("batch1", 3, &[(1, 200, 999)])
-            .await
-            .expect("mismatched start batch");
-        let segs = db
-            .load_segments("batch1")
-            .await
-            .expect("load after mismatch");
-        assert_eq!(
-            segs[1].downloaded_bytes, 1000,
-            "start_byte-mismatched batch row must affect zero rows"
-        );
-
         close_test_db(&db, dir).await;
     }
 
@@ -12420,13 +17857,12 @@ mod tests {
             proxy: 0,
             nic: 7,
         };
-        db.add_task_source_bytes("src1", 5, first)
-            .await
-            .expect("first delta");
-        db.add_task_source_bytes("src1", 5, second)
-            .await
-            .expect("second delta");
         let expected = first.saturating_add(second);
+        for watermark in [first, expected, expected, first] {
+            db.checkpoint_source_bytes("src1", 5, watermark)
+                .await
+                .expect("replay and reorder checkpoints");
+        }
         assert_eq!(
             db.load_task_source_bytes("src1").await.expect("load"),
             expected
@@ -12439,9 +17875,11 @@ mod tests {
         assert_eq!(info.source_bytes, expected, "TaskInfo must round-trip");
 
         // 被新 spawn 夺权后，旧 coordinator 迟到写入 0 行生效。
-        db.add_task_source_bytes("src1", 4, first)
-            .await
-            .expect("stale delta");
+        assert!(
+            db.checkpoint_source_bytes("src1", 4, expected.saturating_add(first))
+                .await
+                .is_err()
+        );
         assert_eq!(
             db.load_task_source_bytes("src1").await.expect("load"),
             expected,
@@ -12464,7 +17902,7 @@ mod tests {
             SourceBytes::default(),
             "update_task_progress(_, 0) must clear counters"
         );
-        db.add_task_source_bytes("src1", 5, first)
+        db.checkpoint_source_bytes("src1", 5, first)
             .await
             .expect("delta");
         db.reset_segments_progress("src1")
@@ -12475,7 +17913,7 @@ mod tests {
             SourceBytes::default(),
             "reset_segments_progress must clear counters"
         );
-        db.add_task_source_bytes("src1", 5, first)
+        db.checkpoint_source_bytes("src1", 5, first)
             .await
             .expect("delta");
         db.delete_segments("src1").await.expect("delete segs");
@@ -12618,7 +18056,13 @@ mod tests {
             .await
             .expect("cfg");
         db.delete_queue("custom").await.expect("delete queue");
-        assert_eq!(db.repair_default_queue().await.expect("repair"), Some(1));
+        assert_eq!(
+            db.get_config("daemon_config_revision")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
         assert_eq!(default_queue().await, MAIN_QUEUE_ID);
         assert_eq!(db.repair_default_queue().await.expect("repair twice"), None);
 
@@ -12691,17 +18135,24 @@ mod tests {
     #[tokio::test]
     async fn queue_startable_ids_follow_explicit_order() {
         let (db, dir) = open_test_db().await;
+        db.insert_queue("q", "q", 0, 0, 1, "", 2, 0, "")
+            .await
+            .unwrap();
         for id in ["a", "b", "c"] {
-            db.insert_task(id, "http://e/f", "f", "/tmp", 1, 0, "", "q", "", 2)
+            db.insert_task(id, "http://e/f", "f", "/tmp", 1, 0, "", "q", "", 0)
                 .await
                 .expect("insert");
         }
         let c = db.load_task_by_id("c").await.expect("load").expect("row");
         assert_eq!(c.queue_order, 3, "inserts append to the queue tail");
 
-        db.reorder_queue_tasks("q", &["c".into(), "a".into(), "b".into()])
-            .await
-            .expect("reorder");
+        db.reorder_queue_tasks(
+            "q",
+            &["c".into(), "a".into(), "b".into()],
+            super::QueueOrderScope::AllPending,
+        )
+        .await
+        .expect("reorder");
         let ids = db.queue_startable_task_ids("q").await.expect("startable");
         assert_eq!(ids, vec!["c", "a", "b"]);
 
@@ -12711,7 +18162,7 @@ mod tests {
         close_test_db(&db, dir).await;
     }
 
-    /// 全局恢复候选排除停止队列内的任务；孤儿 queue_id 视作运行中。
+    /// 全局恢复候选排除停止队列和失效队列内的任务。
     #[tokio::test]
     async fn eligible_resume_skips_stopped_queues() {
         let (db, dir) = open_test_db().await;
@@ -12729,8 +18180,8 @@ mod tests {
         ids.sort();
         assert_eq!(
             ids,
-            vec!["m", "o"],
-            "tasks inside the stopped later queue must be excluded"
+            vec!["m"],
+            "stopped and unbound queues cannot grant automatic admission"
         );
         close_test_db(&db, dir).await;
     }
@@ -12747,15 +18198,27 @@ mod tests {
             .await
             .expect("insert y");
 
+        assert!(db.move_task_to_queue("x", "q3").await.is_err());
+        db.insert_queue("q3", "Q3", 0, 0, 0, "", 10, 0, "")
+            .await
+            .unwrap();
         db.move_task_to_queue("x", "q3").await.expect("move");
         let x = db.load_task_by_id("x").await.expect("load").expect("row");
         assert_eq!(x.queue_id, "q3");
         assert_eq!(x.queue_order, 1, "first task in the target queue");
+        db.move_task_to_queue("x", "q3").await.unwrap();
+        assert_eq!(
+            db.load_task_by_id("x").await.unwrap().unwrap().queue_order,
+            1
+        );
 
         db.insert_queue("q2", "Q2", 0, 0, 0, "", 9, 0, "")
             .await
             .expect("queue row");
-        assert_eq!(db.delete_queue("q2").await.expect("delete"), vec!["y"]);
+        assert_eq!(
+            db.delete_queue("q2").await.expect("delete").members,
+            vec!["y"]
+        );
         let y = db.load_task_by_id("y").await.expect("load").expect("row");
         assert_eq!(y.queue_id, MAIN_QUEUE_ID);
         assert_eq!(y.queue_order, 0, "explicit order resets on reassignment");
@@ -12837,6 +18300,146 @@ mod tests {
         }
     }
 
+    async fn probe_upgrade(db: Db, schema: &str) -> Result<(), DbError> {
+        let legacy = schema.replace(
+            "    probe_restricted INTEGER NOT NULL DEFAULT 0,
+    initial_http_hint BIGINT NOT NULL DEFAULT 0,\n",
+            "",
+        );
+        sqlx::raw_sql(AssertSqlSafe(legacy))
+            .execute(db.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO tasks (id, url, file_name, save_dir, status, created_at)
+             VALUES ('legacy-get', 'https://example.test/plain', 'a', '/tmp', 2, '1')",
+        )
+        .execute(db.pool())
+        .await?;
+        db.init_schema().await?;
+        assert!(!db.load_task_for_probe("legacy-get").await?.unwrap().1);
+        let row = NewTaskRow {
+            probe_restricted: true,
+            initial_http_hint: -1,
+            ..new_row("one-shot", "q")
+        };
+        let sized = NewTaskRow {
+            probe_restricted: true,
+            initial_http_hint: 5_000_000_000,
+            ..new_row("sized", "q")
+        };
+        db.insert_new_tasks(&[row, sized], None).await?;
+        for (id, size) in [
+            ("one-shot", -1),
+            ("sized", 5_000_000_000),
+            ("legacy-get", 0),
+        ] {
+            let (pending, _, _, hint) = db.load_task_for_resume(id).await?.unwrap();
+            assert_eq!(
+                (pending.total_bytes, pending.downloaded_bytes, hint),
+                (0, 0, size)
+            );
+        }
+        db.set_task_range_verified("one-shot", false).await?;
+        assert_eq!(db.load_task_for_resume("one-shot").await?.unwrap().3, 0);
+        assert!(db.load_task_for_probe("one-shot").await?.unwrap().1);
+        db.set_task_range_verified("one-shot", true).await?;
+        let (task, restricted) = db.load_task_for_probe("one-shot").await?.unwrap();
+        assert!(restricted);
+        db.replace_task_sources(&task, None, &task.url, None, false)
+            .await?;
+        assert!(db.load_task_for_probe("one-shot").await?.unwrap().1);
+        db.replace_task_sources(&task, None, "https://example.test/new", None, false)
+            .await?;
+        assert!(!db.load_task_for_probe("one-shot").await?.unwrap().1);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_restriction_upgrade_sqlite() -> Result<(), DbError> {
+        probe_upgrade(
+            Db::connect_uninitialized("sqlite::memory:").await?,
+            SQLITE_SCHEMA,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated empty PG_TEST_URL"]
+    async fn clear_receipt_postgres() -> anyhow::Result<()> {
+        use super::ClearTransition;
+        let url = std::env::var("PG_TEST_URL")?;
+        let db = Db::postgres_fixture(&url).await?;
+        let id = "clear-revision";
+        db.insert_task(
+            id,
+            "https://example.org/x",
+            "x",
+            "/out",
+            1,
+            10,
+            "",
+            "",
+            "",
+            3,
+        )
+        .await?;
+        db.update_task_status(id, 3, "").await?;
+        let attempt = || {
+            serde_json::json!({
+                "operation": uuid::Uuid::new_v4().into_bytes(),
+                "child": null,
+            })
+            .to_string()
+        };
+        let first = attempt();
+        let second = attempt();
+        let stale = db.clear_layout(id, false).await?.unwrap();
+        db.add_task_artifact(id, "companion").await?;
+        assert!(
+            db.transition_clear(&stale, ClearTransition::Begin(&first))
+                .await
+                .is_err()
+        );
+        let live = db.clear_layout(id, false).await?.unwrap();
+        db.transition_clear(&live, ClearTransition::Begin(&first))
+            .await?;
+        db.close().await;
+        let db = Db::postgres_fixture(&url).await?;
+        let pending = db.clear_layout(id, true).await?.unwrap();
+        assert_eq!(pending.revision, live.revision + 1);
+        assert_eq!(pending.receipt, first);
+        assert!(db.add_task_artifact(id, "late").await.is_err());
+        db.transition_clear(&pending, ClearTransition::Finish { removed: false })
+            .await?;
+        let retry = db.clear_layout(id, false).await?.unwrap();
+        db.transition_clear(&retry, ClearTransition::Begin(&second))
+            .await?;
+        assert!(
+            db.transition_clear(&pending, ClearTransition::Finish { removed: true })
+                .await
+                .is_err()
+        );
+        assert_eq!(db.clear_layout(id, true).await?.unwrap().receipt, second);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PG_TEST_URL"]
+    async fn probe_restriction_upgrade_postgres() -> anyhow::Result<()> {
+        let url = std::env::var("PG_TEST_URL")?;
+        anyhow::ensure!(Backend::from_url(&url)? == Backend::Postgres);
+        let db = Db::connect_uninitialized(&url).await?;
+        let empty: i32 =
+            sqlx::query_scalar("SELECT CASE WHEN to_regclass('tasks') IS NULL THEN 1 ELSE 0 END")
+                .fetch_one(db.pool())
+                .await?;
+        anyhow::ensure!(empty == 1, "requires an empty database");
+        probe_upgrade(db, POSTGRES_SCHEMA).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn insert_new_tasks_appends_order_per_queue_and_keeps_input_order() {
         let (db, dir) = open_test_db().await;
@@ -12853,6 +18456,260 @@ mod tests {
             .expect("append");
         assert_eq!(more[0].queue_order, 3, "a later call continues the tail");
         close_test_db(&db, dir).await;
+    }
+
+    #[tokio::test]
+    async fn torrent_attachment_claim_rolls_back_and_survives_reopen() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        attachment_boundary(|| Db::open(root.path())).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated empty PG_TEST_URL"]
+    async fn torrent_attachment_postgres() -> anyhow::Result<()> {
+        let url = std::env::var("PG_TEST_URL")?;
+        attachment_boundary(|| Db::postgres_fixture(&url)).await
+    }
+
+    async fn attachment_boundary(
+        open: impl AsyncFn() -> Result<Db, DbError>,
+    ) -> anyhow::Result<()> {
+        let db = open().await?;
+        let row = |id| NewTaskRow {
+            id,
+            url: "torrent-file://local",
+            torrent_file_bytes: b"same bytes",
+            ..new_row(id, "main")
+        };
+        let claim = || Some(CreationEffect::Attachment("torrent:private"));
+        db.insert_new_tasks(&[new_row("occupied", "main")], None)
+            .await?;
+        assert!(
+            db.commit_creation(&[row("occupied")], None, claim())
+                .await
+                .is_err()
+        );
+        let (a, b) = ([row("first")], [row("second")]);
+        let (left, right) = tokio::join!(
+            db.commit_creation(&a, None, claim()),
+            db.commit_creation(&b, None, claim()),
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        let (winner, loser) = if left.is_ok() {
+            ("first", "second")
+        } else {
+            ("second", "first")
+        };
+        assert!(db.load_task_by_id(loser).await?.is_none());
+        assert_eq!(
+            db.load_torrent_file_bytes(winner).await?.unwrap(),
+            b"same bytes"
+        );
+        db.close().await;
+        drop(db);
+        let db = open().await?;
+        assert!(
+            db.commit_creation(&[row(loser)], None, claim())
+                .await
+                .is_err()
+        );
+        assert!(db.load_task_by_id(loser).await?.is_none());
+        db.commit_creation(
+            &[row(loser)],
+            None,
+            Some(CreationEffect::Attachment("torrent:another")),
+        )
+        .await?;
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn torrent_import_normalizes_only_the_child_queue() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await?;
+        std::fs::write(root.path().join("file.torrent"), b"payload")?;
+        db.insert_task(
+            "original",
+            "https://example.test/file",
+            "file.torrent",
+            dir,
+            1,
+            7,
+            "",
+            "",
+            "",
+            3,
+        )
+        .await?;
+        let source = TorrentSourceFence::acquire(&db, "original", dir, "file.torrent", "").await?;
+        let child = |queue| NewTaskRow {
+            id: "child",
+            url: "torrent-file://file.torrent",
+            save_dir: dir,
+            queue_id: queue,
+            torrent_file_bytes: b"payload",
+            ..Default::default()
+        };
+        assert!(
+            db.commit_creation(
+                &[child("other")],
+                None,
+                Some(CreationEffect::Torrent(&source))
+            )
+            .await
+            .is_err()
+        );
+        assert!(db.load_task_by_id("child").await?.is_none());
+        db.commit_creation(
+            &[child(MAIN_QUEUE_ID)],
+            None,
+            Some(CreationEffect::Torrent(&source)),
+        )
+        .await?;
+        assert_eq!(
+            db.load_task_by_id("child").await?.unwrap().queue_id,
+            MAIN_QUEUE_ID
+        );
+        assert!(
+            db.load_task_by_id("original")
+                .await?
+                .unwrap()
+                .queue_id
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosted_creation_original_operation_survives_reopen_not_id_reuse() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path()).await?;
+        db.commit_creation(
+            &[new_row("host", "q")],
+            None,
+            Some(CreationEffect::Browser(17)),
+        )
+        .await?;
+        let operation: String = sqlx::query_scalar(
+            "SELECT creation_operation FROM task_creation_roots WHERE task_id='host'",
+        )
+        .fetch_one(db.pool())
+        .await?;
+        db.close().await;
+        drop(db);
+        for _ in 0..2 {
+            let db = Db::open(dir.path()).await?;
+            assert!(db.creation_committed("host", &operation).await?);
+            assert!(!db.creation_committed("host", "unrelated").await?);
+            assert_eq!(db.load_task_by_id("host").await?.unwrap().total_bytes, 17);
+            db.close().await;
+        }
+        let db = Db::open(dir.path()).await?;
+        db.delete_task("host").await?;
+        db.commit_creation(
+            &[new_row("host", "q")],
+            None,
+            Some(CreationEffect::Browser(17)),
+        )
+        .await?;
+        assert!(!db.creation_committed("host", &operation).await?);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rss_creation_recovery_never_transfers_a_superseded_decision() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path()).await?;
+        sqlx::query("INSERT INTO rss_sources (id,url) VALUES ('s','https://example.test')")
+            .execute(db.pool())
+            .await?;
+        sqlx::query("INSERT INTO rss_items (source_id,guid) VALUES ('s','g')")
+            .execute(db.pool())
+            .await?;
+        let original = db
+            .claim_rss_download("s", "g", "initial", true, "op")
+            .await?
+            .unwrap();
+        assert_eq!(db.rss_creation_decision("s", "g", &original).await?, None);
+        db.commit_creation(
+            &[new_row("first", "q")],
+            None,
+            Some(CreationEffect::Rss {
+                source: "s",
+                guid: "g",
+                task: "first",
+                claim: &original,
+            }),
+        )
+        .await?;
+        db.close().await;
+        drop(db);
+        let db = Db::open(dir.path()).await?;
+        assert_eq!(
+            db.rss_creation_decision("s", "g", &original).await?,
+            Some(("first".into(), true))
+        );
+        let next = db
+            .claim_rss_download("s", "g", "second", true, "op")
+            .await?
+            .unwrap();
+        assert!(db.rss_creation_decision("s", "g", &original).await.is_err());
+        assert_eq!(db.rss_creation_decision("s", "g", &next).await?, None);
+        assert_eq!(db.load_all_tasks().await?.len(), 1);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_creation_returns_only_the_winning_receipt() -> anyhow::Result<()> {
+        let (db, dir) = open_test_db().await;
+        let submit = async |id: &'static str| {
+            db.insert_new_tasks(
+                &[new_row(id, "q")],
+                Some(CreateBatchRecord {
+                    batch_id: "race",
+                    results: id,
+                }),
+            )
+            .await
+        };
+        let (left, right) = tokio::join!(submit("left"), submit("right"));
+        let (winner, replay) = match (left, right) {
+            (Ok(tasks), Err(DbError::BatchReplay(stored)))
+            | (Err(DbError::BatchReplay(stored)), Ok(tasks)) => (tasks, stored),
+            _ => anyhow::bail!("expected exactly one commit and one replay"),
+        };
+        assert_eq!(winner[0].task_id, replay);
+        let loser = if replay == "left" { "right" } else { "left" };
+        assert!(db.load_task_by_id(loser).await?.is_none());
+        close_test_db(&db, dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosted_creation_rolls_back_on_total_failure() -> anyhow::Result<()> {
+        let (db, dir) = open_test_db().await;
+        sqlx::query(
+            "CREATE TRIGGER reject_total BEFORE UPDATE OF total_bytes ON tasks
+            BEGIN SELECT RAISE(ABORT, 'total refused'); END",
+        )
+        .execute(db.pool())
+        .await?;
+        let result = db
+            .commit_creation(
+                &[new_row("hosted", "q")],
+                None,
+                Some(CreationEffect::Browser(42)),
+            )
+            .await;
+        assert!(matches!(result, Err(DbError::Sqlx(_))));
+        assert!(db.load_task_by_id("hosted").await?.is_none());
+        close_test_db(&db, dir).await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -13057,6 +18914,7 @@ mod tests {
         #[cfg(not(feature = "ed2k"))]
         assert!(!config.contains_key("ed2k_listen_port"));
         db.pool.close().await;
+        drop(db);
         let reopened = Db::open(&dir).await.expect("reopen");
         reopened.init_default_config("/tmp").await.expect("restart");
         let after = reopened.get_all_config().await.expect("config");
@@ -13265,12 +19123,24 @@ mod tests {
             .list_expired_completed_task_ids_after(5000, 1, None)
             .await
             .expect("page");
-        assert_eq!(page, vec![("old".to_string(), "1000".to_string())]);
+        assert!(matches!(page.as_slice(), [(id, time, _)] if id == "old" && time == "1000"));
         let next = db
             .list_expired_completed_task_ids_after(5000, 10, Some(("1000", "old")))
             .await
             .expect("next page");
-        assert_eq!(next, vec![("seedstop".to_string(), "2000".to_string())]);
+        assert!(matches!(next.as_slice(), [(id, time, _)] if id == "seedstop" && time == "2000"));
+        db.update_task_status("old", 1, "").await.expect("restart");
+        assert!(
+            db.retire_expired_results(&page)
+                .await
+                .expect("stale")
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            db.retire_expired_results(&next).await.expect("current").0,
+            ["seedstop"]
+        );
         close_test_db(&db, dir).await;
     }
 

@@ -1,5 +1,8 @@
 //! Reuse is based on the current bytes, never a name, length or cached digest.
 
+pub(crate) mod protection;
+use protection::{Moves, References};
+
 use std::collections::HashSet;
 use std::fs::{self, ReadDir};
 use std::path::{Path, PathBuf};
@@ -14,12 +17,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
 use crate::downloader::{DownloadError, TEMP_EXT};
-use crate::file_exists::ExistsDecision;
 use crate::file_hash::{FileHashError, HashAlgorithm, VerifiedFile, hash_verified_file};
-use crate::task_edit::storage::{JOURNAL_PREFIX, MovePlan};
 
 use super::{
-    DownloadManager, TaskDone, TaskDonePhase, is_safe_file_name, send_task_done, task_target_path,
+    DownloadManager, TaskDone, TaskDonePhase, is_safe_file_name, protected_reference,
+    send_task_done, task_target_path,
 };
 
 const BT_STAGING_PREFIX: &str = ".bt_stage_";
@@ -112,16 +114,17 @@ pub(crate) async fn overlaps_protected_paths(paths: Vec<Arc<Path>>, path: &Path)
         return true;
     }
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let Ok(path) = canonicalize_lenient(&path) else {
-            return false;
-        };
-        paths
-            .iter()
-            .any(|root| canonicalize_lenient(root).is_ok_and(|root| overlap(&root, &path)))
+    let result = tokio::task::spawn_blocking(move || {
+        let scope = protection::Scope::read(&path)?;
+        for root in paths {
+            if scope.overlaps(&protection::Scope::read(&root)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     })
-    .await
-    .unwrap_or(true)
+    .await;
+    protection::conservative(result.map_err(std::io::Error::other).and_then(|r| r))
 }
 
 /// Resolve the nearest existing ancestor when the leaf does not exist yet.
@@ -152,15 +155,23 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> std::io::Result<PathBuf> {
 /// publication, destructive operation, or its rollback is committed.
 pub(crate) struct ReusePublication<'a> {
     db: &'a Db,
-    _guard: tokio::sync::MutexGuard<'a, ()>,
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    moves: tokio::sync::OnceCell<Arc<Moves>>,
 }
 
 impl<'a> ReusePublication<'a> {
     pub(crate) async fn lock(db: &'a Db) -> Self {
         Self {
             db,
-            _guard: db.lock_reuse_publication().await,
+            guard: Arc::new(db.own_publication().await),
+            moves: tokio::sync::OnceCell::new(),
         }
+    }
+
+    // A queued disk job is revoked with its caller. Once picked up, it owns
+    // the same publication gate through the last filesystem operation.
+    pub(crate) fn queued_job(&self) -> Weak<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::downgrade(&self.guard)
     }
 
     /// Register the actual name before releasing the publication lock. Keeping
@@ -183,27 +194,72 @@ impl<'a> ReusePublication<'a> {
     }
 
     pub(crate) async fn is_moving(&self, path: &Path) -> bool {
-        self.db.is_bt_move_path(path).await
+        protection::conservative(self.moving(path).await)
+    }
+
+    async fn moving(&self, path: &Path) -> std::io::Result<bool> {
+        if self.db.is_bt_move_path(path).await {
+            return Ok(true);
+        }
+        let moves = self
+            .moves
+            .get_or_try_init(|| Moves::load(self.db))
+            .await
+            .map_err(std::io::Error::other)?;
+        moves.overlaps(path).await
     }
 
     pub(crate) async fn ensure_not_moving(&self, path: &Path) -> std::io::Result<()> {
-        if self.is_moving(path).await {
+        if self.moving(path).await? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                format!("a BT storage move is in progress at {}", path.display()),
+                format!("a file relocation is in progress at {}", path.display()),
             ));
         }
         Ok(())
     }
 
-    pub(crate) async fn remove_unlinked_file(&self, path: &Path) -> std::io::Result<()> {
+    pub(crate) async fn replace_unlinked(
+        &self,
+        source: &Path,
+        path: &Path,
+        policy: &crate::file_exists::OverwritePolicy,
+        verified: Option<&crate::file_hash::VerifiedFile>,
+    ) -> std::io::Result<()> {
+        let target = policy.bind(path).await?;
         if self.is_protected(path).await {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "file is used by another download",
             ));
         }
-        tokio::fs::remove_file(path).await
+        let owner = self.db.replacement_guard().await?;
+        let gate = self.queued_job();
+        let (source, path) = (source.to_owned(), path.to_owned());
+        // Keep the original verified handle with the caller even if the job cannot
+        // be joined. A fallback must never retry an unverified source.
+        let expected = verified
+            .map(|file| {
+                file.persistent_version()
+                    .ok_or(std::io::ErrorKind::Unsupported)
+            })
+            .transpose()?;
+        tokio::task::spawn_blocking(move || {
+            // A cancelled waiter cannot authorize a queued job. After pickup the
+            // job itself keeps both the publication gate and product fences.
+            let _gate = gate.upgrade().ok_or(std::io::ErrorKind::Interrupted)?;
+            owner.check_replacement(&source, &path)?;
+            let file =
+                crate::file_hash::VerifiedFile::capture(&source).map_err(std::io::Error::other)?;
+            fluxdown_storage_guard::single_identity(file.handle())?;
+            if expected.is_some() && expected != file.persistent_version() {
+                return Err(std::io::Error::other("replacement source changed"));
+            }
+            target.recheck(&path)?;
+            file.recheck_stage(&source)?;
+            fs::rename(&source, &path)
+        })
+        .await?
     }
 }
 
@@ -244,7 +300,7 @@ pub(crate) struct ReuseSession {
     pub(super) gate: Arc<Semaphore>,
     pub(super) done_tx: mpsc::Sender<TaskDone>,
     pub(super) generation: u64,
-    pub(super) reservation: Option<PathBuf>,
+    pub(super) reservation: Option<Arc<Path>>,
     pub(super) checked_header: AtomicBool,
     pub(super) probe_checksum: Option<String>,
     pub(crate) record_sha256: bool,
@@ -333,11 +389,11 @@ impl ReuseSession {
     }
 }
 
-pub(super) async fn adopt_verified_existing(
+pub(super) async fn adopt_existing(
     params: &crate::downloader::DownloadParams,
     version: VerifiedFile,
     checksum: String,
-    decision: ExistsDecision,
+    binding: crate::db::AdoptionBinding,
     completion: (&mpsc::Sender<TaskDone>, u64),
 ) -> ReuseReply {
     let Ok(size) = i64::try_from(version.len()) else {
@@ -349,12 +405,9 @@ pub(super) async fn adopt_verified_existing(
         file_name: params.file_name.clone(),
         digest: String::new(),
         verified_checksum: Some(checksum),
-        expected_decision: decision,
+        binding,
         size,
-        observed: Arc::new(ObservedFile {
-            file: version,
-            claimed: AtomicBool::new(false),
-        }),
+        observed: Arc::new(ObservedFile::new(version)),
         reservation: None,
         cancel: params.cancel_token.clone(),
         reply: Mutex::new(Some(reply)),
@@ -401,7 +454,13 @@ async fn publish_candidate(
         Ok(result) => result,
         Err(error) => {
             tracing::debug!(%error, "content reuse responder closed");
-            Ok(None)
+            // A lost reply is not a rejection. Only a candidate that was
+            // never claimed can be withdrawn without a decision.
+            if observed.claim() {
+                Ok(None)
+            } else {
+                observed.take_decision()
+            }
         }
     }
 }
@@ -549,10 +608,10 @@ pub struct ReuseCandidate {
     file_name: String,
     digest: String,
     verified_checksum: Option<String>,
-    expected_decision: ExistsDecision,
+    binding: crate::db::AdoptionBinding,
     size: i64,
     observed: Arc<ObservedFile>,
-    reservation: Option<PathBuf>,
+    reservation: Option<Arc<Path>>,
     cancel: CancellationToken,
     reply: Mutex<Option<oneshot::Sender<ReuseReply>>>,
 }
@@ -560,12 +619,9 @@ pub struct ReuseCandidate {
 impl ReuseCandidate {
     pub(super) fn respond(&self, result: Result<Option<i64>, crate::db::DbError>) {
         if let Some(reply) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let result = result.map(|size| {
-                size.map(|size| ReusedOutput {
-                    size,
-                    save_dir: self.save_dir.clone(),
-                    file_name: self.file_name.clone(),
-                })
+            let result = result.and_then(|size| match size {
+                Some(_) => self.observed.take_decision(),
+                None => Ok(None),
             });
             if reply.send(result).is_err() {
                 tracing::debug!("content reuse receiver closed");
@@ -575,16 +631,43 @@ impl ReuseCandidate {
 }
 
 #[derive(Debug)]
+enum Adoption {
+    Pending,
+    Claimed,
+    Decided(Option<ReusedOutput>),
+}
+
+#[derive(Debug)]
 struct ObservedFile {
     file: VerifiedFile,
-    // Exactly one side claims the handoff: the actor to publish, or the
-    // cancelling worker to withdraw an in-flight candidate.
-    claimed: AtomicBool,
+    handoff: Mutex<Adoption>,
 }
 
 impl ObservedFile {
+    fn new(file: VerifiedFile) -> Self {
+        Self {
+            file,
+            handoff: Mutex::new(Adoption::Pending),
+        }
+    }
+
+    // Exactly one side claims the handoff: the actor to publish, or the
+    // cancelling worker to withdraw an in-flight candidate.
     fn claim(&self) -> bool {
-        !self.claimed.swap(true, Ordering::Relaxed)
+        let mut state = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*state, Adoption::Pending) {
+            return false;
+        }
+        *state = Adoption::Claimed;
+        true
+    }
+
+    fn take_decision(&self) -> ReuseReply {
+        let mut state = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *state, Adoption::Claimed) {
+            Adoption::Decided(output) => Ok(output),
+            _ => Err(std::io::Error::other("file adoption outcome unknown").into()),
+        }
     }
 
     fn matches_path(&self, path: &Path) -> bool {
@@ -595,6 +678,48 @@ impl ObservedFile {
 struct ReuseSearch {
     candidate: Option<ReuseCandidate>,
     stage: Option<(String, VerifiedFile)>,
+}
+
+async fn reuse_root_allowed(db: &Db, task_id: &str, directory: &str, name: Option<&str>) -> bool {
+    let history = name.is_some();
+    if let Err(error) = crate::category_route::validate_directory(directory) {
+        tracing::warn!(%error, history, "invalid directory for SHA-256 reuse");
+        return false;
+    }
+    match db.reuse_root_allowed(task_id, directory, name).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::debug!(history, "untrusted directory for SHA-256 reuse");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, history, "could not verify directory for SHA-256 reuse");
+            false
+        }
+    }
+}
+
+async fn filter_reuse_roots(
+    db: &Db,
+    task_id: &str,
+    history: &mut Vec<(String, String)>,
+    default_dir: &str,
+) -> String {
+    // A different completed file in the same directory cannot vouch for this one.
+    let mut accepted = 0;
+    for index in 0..history.len() {
+        let (dir, name) = &history[index];
+        if reuse_root_allowed(db, task_id, dir, Some(name)).await {
+            history.swap(accepted, index);
+            accepted += 1;
+        }
+    }
+    history.truncate(accepted);
+    if !default_dir.is_empty() && reuse_root_allowed(db, task_id, default_dir, None).await {
+        default_dir.to_owned()
+    } else {
+        String::new()
+    }
 }
 
 async fn find(
@@ -609,7 +734,19 @@ async fn find(
         ReuseQuery::Expected { digest, size } => (Some(digest.to_ascii_lowercase()), None, size),
         ReuseQuery::Staged { path, size } => (None, Some(path), Some(size)),
     };
-    let history = match db
+    if staged.is_some_and(|path| !path.is_absolute()) {
+        tracing::warn!("relative staged path for SHA-256 reuse");
+        return None;
+    }
+    let binding = match db.adoption_binding(task_id).await {
+        Ok(binding) if binding.decision().is_empty() => binding,
+        Ok(_) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "could not capture file adoption binding");
+            return None;
+        }
+    };
+    let mut history = match db
         .reuse_candidate_paths(task_id, expected.as_deref(), size)
         .await
     {
@@ -623,6 +760,19 @@ async fn find(
     if history.is_empty() && default_dir.is_empty() {
         return None;
     }
+    let permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return None,
+        permit = Arc::clone(gate).acquire_owned() => permit.ok()?,
+    };
+    let default_dir = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return None,
+        root = filter_reuse_roots(db, task_id, &mut history, default_dir) => root,
+    };
+    if history.is_empty() && default_dir.is_empty() {
+        return None;
+    }
     let unfinished = match db.unfinished_dash_paths().await {
         Ok(paths) => paths,
         Err(error) => {
@@ -630,19 +780,24 @@ async fn find(
             return None;
         }
     };
-    let permit = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return None,
-        permit = Arc::clone(gate).acquire_owned() => permit.ok()?,
-    };
-    let default_dir = default_dir.to_owned();
+    if cancel.is_cancelled() {
+        return None;
+    }
+    // Never drop a protection to make a candidate eligible, or resolve an
+    // unanchored DASH reference relative to the process working directory.
+    for (dir, _) in &unfinished {
+        if let Err(error) = crate::category_route::validate_directory(dir) {
+            tracing::warn!(%error, "invalid unfinished DASH directory for SHA-256 reuse");
+            return None;
+        }
+    }
     let staged = staged.map(Path::to_owned);
     let worker_cancel = cancel.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let protected: HashSet<_> = unfinished
             .into_iter()
-            .filter_map(|(dir, name)| task_target_path(&dir, &name))
+            .filter_map(|(dir, name)| protected_reference(&dir, &name))
             .map(|path| fs::canonicalize(&path).unwrap_or(path))
             .collect();
         let mut claimed_stage = None;
@@ -670,7 +825,7 @@ async fn find(
                 file_name,
                 digest,
                 verified_checksum: None,
-                expected_decision: ExistsDecision::None,
+                binding,
                 size,
                 observed: Arc::new(observed),
                 reservation: None,
@@ -708,12 +863,15 @@ fn search(
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        if !eligible_name(&name) {
+        let directory = Path::new(&dir);
+        if !directory.is_absolute() || !eligible_name(&name) {
             continue;
         }
-        let path = Path::new(&dir).join(&name);
+        let path = directory.join(&name);
+        if checked.contains(&path) {
+            continue;
+        }
         if outside_bt_staging(&path)
-            && !checked.contains(&path)
             && let Some(observed) = check(&path)?
         {
             return Ok(Some((dir, name, observed)));
@@ -721,7 +879,7 @@ fn search(
         checked.insert(path);
     }
     let root = Path::new(default_dir);
-    let Some(entries) = (!default_dir.is_empty() && outside_bt_staging(root))
+    let Some(entries) = (!cancel.is_cancelled() && root.is_absolute() && outside_bt_staging(root))
         .then(|| read_dir(root))
         .flatten()
     else {
@@ -843,10 +1001,7 @@ fn check_file(
     let digest = expected.or_else(|| claimed_stage.as_ref().map(|(digest, _)| digest.as_str()));
     Ok(
         match hash_verified_file(path, HashAlgorithm::Sha256, || cancel.is_cancelled()) {
-            Ok((actual, file)) if digest == Some(actual.as_str()) => Some(ObservedFile {
-                file,
-                claimed: AtomicBool::new(false),
-            }),
+            Ok((actual, file)) if digest == Some(actual.as_str()) => Some(ObservedFile::new(file)),
             Ok(_)
             | Err(FileHashError::Cancelled | FileHashError::NotEligible | FileHashError::Stale) => {
                 None
@@ -866,13 +1021,7 @@ impl DownloadManager {
         generation: u64,
         candidate: &ReuseCandidate,
     ) -> Result<Option<i64>, crate::db::DbError> {
-        let Some(active) = self.active_tasks.get(task_id) else {
-            return Ok(None);
-        };
-        if active.generation != generation
-            || active.token.is_cancelled()
-            || candidate.cancel.is_cancelled()
-        {
+        if !self.runs.can_publish(task_id, generation) || candidate.cancel.is_cancelled() {
             return Ok(None);
         }
         let Some(path) = task_target_path(&candidate.save_dir, &candidate.file_name) else {
@@ -884,33 +1033,38 @@ impl DownloadManager {
         };
         if self.db.is_bt_move_path(&path).await
             || self.db.intermediate_outputs.contains(&path).await
+            || self.db.has_finalize_receipt(task_id).await?
         {
             return Ok(None);
+        }
+        // A dropped worker also drops its in-memory lease. Its installed
+        // output can still be changed by recovery or an unresolved hook.
+        for owner in self
+            .db
+            .list_task_ids_by_file(&candidate.save_dir, &candidate.file_name)
+            .await?
+        {
+            if owner != task_id && self.db.has_finalize_receipt(&owner).await? {
+                return Ok(None);
+            }
         }
         // Search only uses a snapshot. A DASH worker may have published its
         // completed track (and already paused) before this candidate arrived.
         for (dir, name) in self.db.unfinished_dash_paths().await? {
-            if let Some(track) = task_target_path(&dir, &name)
+            if let Some(track) = protected_reference(&dir, &name)
                 && paths_overlap(&track, &path).await
             {
                 return Ok(None);
             }
         }
-        let reserved = super::reserved_snapshot(&self.reserved_temp_paths);
-        for temp in reserved {
-            if candidate.reservation.as_ref() == Some(&temp) {
-                continue;
-            }
-            let Some(name) = temp
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(TEMP_EXT))
-            else {
-                continue;
-            };
-            if paths_overlap(&temp.with_file_name(name), &path).await {
-                return Ok(None);
-            }
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(TEMP_EXT);
+        if self
+            .reserved_temp_paths
+            .conflicts_except(Path::new(&partial), candidate.reservation.as_ref())
+            .await
+        {
+            return Ok(None);
         }
         // Do not attach to a source an in-flight edit has already planned to move.
         let edited = self.edit_jobs.running_ids();
@@ -921,13 +1075,13 @@ impl DownloadManager {
             ids
         };
         for task in self.db.load_tasks_by_ids(&edited).await? {
-            if let Some(other) = task_target_path(&task.save_dir, &task.file_name)
+            if let Some(other) = protected_reference(&task.save_dir, &task.file_name)
                 && paths_overlap(&other, &path).await
             {
                 return Ok(None);
             }
             for name in self.db.load_task_artifacts(&task.task_id).await? {
-                if let Some(other) = task_target_path(&task.save_dir, &name)
+                if let Some(other) = protected_reference(&task.save_dir, &name)
                     && paths_overlap(&other, &path).await
                 {
                     return Ok(None);
@@ -937,32 +1091,8 @@ impl DownloadManager {
         // The move journals are written before any target becomes visible and
         // retained until cleanup ends. A matching target can still be rolled
         // back, and its source can still be removed after the edit commits.
-        for (_, raw) in self.db.list_config_with_prefix(JOURNAL_PREFIX).await? {
-            let plan: MovePlan = serde_json::from_str(&raw).map_err(|_| {
-                crate::db::DbError::InvalidConfig("invalid task relocation journal".into())
-            })?;
-            for (source, target) in plan.pairs {
-                if paths_overlap(&source, &path).await || paths_overlap(&target, &path).await {
-                    return Ok(None);
-                }
-            }
-        }
-        #[cfg(feature = "bt")]
-        for (_, raw) in self
-            .db
-            .list_config_with_prefix(crate::bt_move::JOURNAL_PREFIX)
-            .await?
-        {
-            let journal = crate::bt_move::MoveJournal::parse(&raw).ok_or_else(|| {
-                crate::db::DbError::InvalidConfig("invalid BT move journal".into())
-            })?;
-            for name in journal.names {
-                if paths_overlap(&Path::new(&journal.from).join(&name), &path).await
-                    || paths_overlap(&Path::new(&journal.to).join(&name), &path).await
-                {
-                    return Ok(None);
-                }
-            }
+        if protection::conservative(Moves::load(&self.db).await?.overlaps(&path).await) {
+            return Ok(None);
         }
         #[cfg(feature = "plugins")]
         if self.db.completion_hook_outputs.contains(&path).await
@@ -973,7 +1103,7 @@ impl DownloadManager {
         let observed = Arc::clone(&candidate.observed);
         if !tokio::task::spawn_blocking(move || observed.matches_path(&path))
             .await
-            .unwrap_or(false)
+            .map_err(std::io::Error::other)?
         {
             return Ok(None);
         }
@@ -990,16 +1120,37 @@ impl DownloadManager {
             std::borrow::Cow::Borrowed,
         );
         let linked = self
-            .db
-            .complete_reused_file(
+            .runs
+            .control_db(&self.db, task_id)
+            .adopt_file(
                 task_id,
-                (&candidate.save_dir, &candidate.file_name),
-                candidate.size,
-                &file_hash,
-                candidate.expected_decision,
+                crate::db::Adoption {
+                    binding: &candidate.binding,
+                    destination: (&candidate.save_dir, &candidate.file_name),
+                    size: candidate.size,
+                    hash: &file_hash,
+                    version: &candidate
+                        .observed
+                        .file
+                        .persistent_version()
+                        .ok_or(std::io::ErrorKind::Unsupported)
+                        .map_err(std::io::Error::from)?,
+                },
                 &candidate.cancel,
             )
             .await?;
+        // Keep the confirmed result with this exact observation until the
+        // worker receives it, even if the actor drops its reply channel.
+        let output = linked.then(|| ReusedOutput {
+            size: candidate.size,
+            save_dir: candidate.save_dir.clone(),
+            file_name: candidate.file_name.clone(),
+        });
+        *candidate
+            .observed
+            .handoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Adoption::Decided(output);
         Ok(linked.then_some(candidate.size))
     }
 
@@ -1015,7 +1166,7 @@ impl DownloadManager {
         if !plugins.has_completion_writers().await {
             return Ok(false);
         }
-        let active_ids: Vec<_> = self.active_tasks.keys().cloned().collect();
+        let active_ids: Vec<_> = self.runs.active_ids().cloned().collect();
         for task in self.db.load_tasks_by_ids(&active_ids).await? {
             if task.html_only || !plugins.completion_writer_matches(&task.url).await {
                 continue;
@@ -1039,44 +1190,28 @@ impl DownloadManager {
 
 /// `root` can be the containing directory of a reused file (e.g. a BT artifact).
 pub(crate) async fn paths_overlap(root: &Path, file: &Path) -> bool {
-    if root == file || file.starts_with(root) {
+    if file.starts_with(root) {
         return true;
     }
-    let Ok(root) = tokio::fs::canonicalize(root).await else {
-        return false;
-    };
-    tokio::fs::canonicalize(file)
-        .await
-        .is_ok_and(|file| file.starts_with(root))
+    let root = root.to_owned();
+    let file = file.to_owned();
+    let check = tokio::task::spawn_blocking(move || {
+        Ok(protection::Scope::read(&root)?.contains(&protection::Scope::read(&file)?))
+    });
+    protection::conservative(check.await.map_err(std::io::Error::other).and_then(|r| r))
 }
 
 /// Fail closed for destructive operations. Compare on the actual file system
 /// so a linked path cannot be removed through another spelling or its parent.
 pub(crate) async fn is_linked_path(db: &Db, path: &Path, exclude: &[String]) -> bool {
-    let links = match db.reused_file_paths().await {
+    let links = match References::load(db).await {
         Ok(links) => links,
         Err(error) => {
             tracing::warn!(%error, "could not check for references to an existing download");
             return true;
         }
     };
-    linked_path_in(&links, path, exclude).await
-}
-
-pub(crate) async fn linked_path_in(
-    links: &[(String, String, String)],
-    path: &Path,
-    exclude: &[String],
-) -> bool {
-    for (id, dir, name) in links {
-        if !exclude.contains(id)
-            && let Some(link) = task_target_path(dir, name)
-            && paths_overlap(path, &link).await
-        {
-            return true;
-        }
-    }
-    false
+    links.protects(path, exclude).await
 }
 
 pub(super) async fn task_has_linked_artifacts(db: &Db, task: &crate::model::TaskInfo) -> bool {
@@ -1088,7 +1223,7 @@ pub(super) async fn task_has_linked_artifacts(db: &Db, task: &crate::model::Task
         }
     };
     for name in names {
-        if let Some(path) = task_target_path(&task.save_dir, &name)
+        if let Some(path) = protected_reference(&task.save_dir, &name)
             && is_linked_path(db, &path, &[]).await
         {
             return true;
@@ -1129,7 +1264,7 @@ mod tests {
 
     fn activate(mgr: &mut DownloadManager, id: &str) -> CancellationToken {
         let token = CancellationToken::new();
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             id.into(),
             ActiveTaskEntry {
                 hls_discard: None,
@@ -1145,7 +1280,7 @@ mod tests {
         token
     }
 
-    fn candidate_at(path: &Path) -> ReuseCandidate {
+    async fn candidate_at(db: &Db, id: &str, path: &Path) -> ReuseCandidate {
         let (digest, file) =
             hash_verified_file(path, HashAlgorithm::Sha256, || false).expect("hash candidate");
         ReuseCandidate {
@@ -1153,12 +1288,9 @@ mod tests {
             file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
             digest,
             verified_checksum: None,
-            expected_decision: ExistsDecision::None,
+            binding: db.adoption_binding(id).await.unwrap(),
             size: i64::try_from(file.len()).unwrap(),
-            observed: Arc::new(ObservedFile {
-                file,
-                claimed: AtomicBool::new(false),
-            }),
+            observed: Arc::new(ObservedFile::new(file)),
             reservation: None,
             cancel: CancellationToken::new(),
             reply: Mutex::new(None),
@@ -1184,6 +1316,68 @@ mod tests {
         let mut mgr = test_manager(db.clone(), root);
         let token = activate(&mut mgr, "reuse");
         (db, mgr, token)
+    }
+
+    #[tokio::test]
+    async fn adoption_rejects_a_stale_binding_and_rolls_back_a_rewritten_receipt()
+    -> anyhow::Result<()> {
+        let (root, db, dir) = Db::isolated_output().await;
+        let path = dir.join("existing.bin");
+        fs::write(&path, b"data")?;
+        db.insert_task(
+            "reuse",
+            "https://example.com/file",
+            "old.bin",
+            dir.to_str().unwrap(),
+            1,
+            4,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let writer = db.claim_run("reuse", 1).await?;
+        let stale = writer.adoption_binding("reuse").await?;
+        writer.release_run().await?;
+        let writer = db.claim_run("reuse", 2).await?;
+        let file = VerifiedFile::capture(&path)?.persistent_version().unwrap();
+        let cancel = CancellationToken::new();
+        let adopt = async |binding: &crate::db::AdoptionBinding| {
+            writer
+                .adopt_file(
+                    "reuse",
+                    crate::db::Adoption {
+                        binding,
+                        destination: (dir.to_str().unwrap(), "existing.bin"),
+                        size: 4,
+                        hash: "",
+                        version: &file,
+                    },
+                    &cancel,
+                )
+                .await
+        };
+        assert!(!adopt(&stale).await?);
+        let current = writer.adoption_binding("reuse").await?;
+        sqlx::query("UPDATE tasks SET file_name='edited.bin' WHERE id='reuse'")
+            .execute(db.pool())
+            .await?;
+        assert!(!adopt(&current).await?);
+        let edited = writer.adoption_binding("reuse").await?;
+        sqlx::query(
+            "CREATE TRIGGER corrupt_adoption AFTER UPDATE OF adoption_receipt ON tasks
+            BEGIN UPDATE tasks SET adoption_receipt='' WHERE id=NEW.id; END",
+        )
+        .execute(db.pool())
+        .await?;
+        assert!(adopt(&edited).await.is_err());
+        let task = db.load_task_by_id("reuse").await?.unwrap();
+        assert_eq!(task.file_name, "edited.bin");
+        assert_ne!(task.status, 3);
+        assert_eq!(fs::read(path)?, b"data");
+        drop(root);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1266,9 +1460,7 @@ mod tests {
 
     #[tokio::test]
     async fn busy_file_mover_does_not_block_reuse_publication() {
-        let db = Db::connect("sqlite::memory:").await.expect("db");
-        let mut mgr = test_manager(db.clone(), &std::env::temp_dir());
-        let cancel = activate(&mut mgr, "reuse");
+        let (db, mut mgr, cancel) = reuse_fixture(&std::env::temp_dir()).await;
         let executable = std::env::current_exe().expect("test binary");
         let executable = VerifiedFile::capture(&executable).expect("open test binary");
         let (reply, response) = tokio::sync::oneshot::channel();
@@ -1281,12 +1473,9 @@ mod tests {
                     file_name: "candidate.bin".into(),
                     digest: "0".repeat(64),
                     verified_checksum: None,
-                    expected_decision: ExistsDecision::None,
+                    binding: db.adoption_binding("reuse").await.unwrap(),
                     size: i64::try_from(executable.len()).expect("size"),
-                    observed: Arc::new(ObservedFile {
-                        file: executable,
-                        claimed: AtomicBool::new(false),
-                    }),
+                    observed: Arc::new(ObservedFile::new(executable)),
                     reservation: None,
                     cancel,
                     reply: std::sync::Mutex::new(Some(reply)),
@@ -1295,7 +1484,7 @@ mod tests {
         };
         let guard = db.lock_reuse_publication().await;
         assert!(
-            mgr.handle_task_done(&done).now_or_never().is_some(),
+            mgr.handle_task_done(&done, None).now_or_never().is_some(),
             "actor waited for a disk worker"
         );
         assert_eq!(response.await.expect("reply").expect("reuse result"), None);
@@ -1308,8 +1497,8 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let path = root.join("existing.bin");
         fs::write(&path, b"data").unwrap();
-        let digest = candidate_at(&path).digest;
         let (db, mgr, active) = reuse_fixture(&root).await;
+        let digest = candidate_at(&db, "reuse", &path).await.digest;
         let (done_tx, mut done_rx) = mpsc::channel(1);
         let session = ReuseSession {
             default_dir: root.to_string_lossy().into_owned(),
@@ -1365,13 +1554,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_reuse_reply_never_restarts_a_claimed_download() {
+        for committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("final.bin");
+            fs::write(&path, b"data").unwrap();
+            let (db, mgr, _) = reuse_fixture(root.path()).await;
+            let (tx, mut rx) = mpsc::channel(1);
+            let (reply, result) = oneshot::channel();
+            let mut candidate = candidate_at(&db, "reuse", &path).await;
+            candidate.reply = Mutex::new(Some(reply));
+            let mut worker = std::pin::pin!(publish_candidate(&tx, 1, "reuse", candidate, result));
+            let done = tokio::select! {
+                done = rx.recv() => done.unwrap(),
+                result = &mut worker => panic!("no adoption request: {result:?}"),
+            };
+            let TaskDonePhase::ReuseCandidate(candidate) = done.phase else {
+                panic!("expected a candidate");
+            };
+            if committed {
+                assert_eq!(
+                    mgr.commit_content_reuse("reuse", 1, &candidate)
+                        .await
+                        .unwrap(),
+                    Some(4)
+                );
+            } else {
+                assert!(candidate.observed.claim());
+            }
+            drop(candidate);
+            let result = worker.await;
+            let task = db.load_task_by_id("reuse").await.unwrap().unwrap();
+            if committed {
+                assert_eq!(result.unwrap().unwrap().file_name, "final.bin");
+                assert_eq!((task.status, task.file_name.as_str()), (3, "final.bin"));
+            } else {
+                assert!(result.is_err());
+                assert_eq!((task.status, task.file_name.as_str()), (1, "incoming.bin"));
+            }
+            assert_eq!(fs::read(path).unwrap(), b"data");
+        }
+    }
+
+    #[tokio::test]
+    async fn unresolved_finalize_excludes_the_candidate_after_writer_handoff() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let base = root.path().to_str().unwrap();
+        let path = root.path().join("final.bin");
+        fs::write(&path, b"data")?;
+        let (db, mgr, _) = reuse_fixture(root.path()).await;
+        db.insert_task(
+            "producer",
+            "https://example.org",
+            "final.bin",
+            base,
+            1,
+            4,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let writer = db.claim_run("producer", 1).await?;
+        let candidate = candidate_at(&db, "reuse", &path).await;
+        writer
+            .transition_finalize("producer", base, "final.bin", "", "calling")
+            .await?;
+        writer.release_run().await?;
+        assert_eq!(
+            mgr.commit_content_reuse("reuse", 1, &candidate).await?,
+            None
+        );
+        let task = db.load_task_by_id("reuse").await?.unwrap();
+        assert_eq!((task.status, task.file_name.as_str()), (1, "incoming.bin"));
+        assert_eq!(fs::read(path)?, b"data");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replaced_reuse_candidate_is_rejected_even_with_matching_size() {
         let root = std::env::temp_dir().join(format!("reuse-identity-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("existing.bin");
         fs::write(&path, b"data").unwrap();
         let (db, mgr, _) = reuse_fixture(&root).await;
-        let candidate = candidate_at(&path);
+        let candidate = candidate_at(&db, "reuse", &path).await;
         fs::rename(&path, root.join("previous.bin")).unwrap();
         fs::write(&path, b"fake").unwrap();
         assert_eq!(
@@ -1385,7 +1654,7 @@ mod tests {
             1
         );
         assert_eq!(
-            mgr.commit_content_reuse("reuse", 1, &candidate_at(&path))
+            mgr.commit_content_reuse("reuse", 1, &candidate_at(&db, "reuse", &path).await)
                 .await
                 .unwrap(),
             Some(4)
@@ -1524,7 +1793,7 @@ mod tests {
         pm.set_enabled("test@reuse-hook", true).await.unwrap();
         mgr.plugin_manager = Some(pm);
 
-        let candidate = candidate_at(&path);
+        let candidate = candidate_at(&db, "reuse", &path).await;
         assert_eq!(
             mgr.commit_content_reuse("reuse", 1, &candidate)
                 .await
@@ -1532,7 +1801,7 @@ mod tests {
             None,
             "completion is persisted but its hook has not been dispatched"
         );
-        mgr.handle_task_done(&TaskDone::finished("producer".into(), 1))
+        mgr.on_task_done(&TaskDone::finished("producer".into(), 1))
             .await;
         tokio::time::timeout(Duration::from_secs(2), hook.started.notified())
             .await
@@ -1553,7 +1822,7 @@ mod tests {
             1
         );
         assert_eq!(
-            mgr.commit_content_reuse("reuse", 1, &candidate_at(&path))
+            mgr.commit_content_reuse("reuse", 1, &candidate_at(&db, "reuse", &path).await)
                 .await
                 .unwrap(),
             Some(4),
@@ -1576,7 +1845,7 @@ mod tests {
         .unwrap();
         activate(&mut mgr, "consumer");
         assert_eq!(
-            mgr.commit_content_reuse("consumer", 1, &candidate_at(&path))
+            mgr.commit_content_reuse("consumer", 1, &candidate_at(&db, "consumer", &path).await)
                 .await
                 .unwrap(),
             None,
@@ -1636,7 +1905,7 @@ mod tests {
             std::sync::Arc::new(crate::NoopSelection),
         )
         .expect("manager");
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "reuse".into(),
             ActiveTaskEntry {
                 hls_discard: None,
@@ -1663,7 +1932,7 @@ mod tests {
         };
         let outcome = publish.await;
         let target = target_dir.join(file_name);
-        let candidate = candidate_at(&target);
+        let candidate = candidate_at(&db, "reuse", &target).await;
         assert_eq!(
             mgr.commit_content_reuse("reuse", 1, &candidate)
                 .await
@@ -1743,7 +2012,7 @@ mod tests {
             std::sync::Arc::new(crate::NoopSelection),
         )
         .expect("manager");
-        mgr.active_tasks.insert(
+        mgr.runs.fixture_active().insert(
             "reuse".into(),
             ActiveTaskEntry {
                 hls_discard: None,
@@ -1758,7 +2027,7 @@ mod tests {
         );
         for dir in [&from, &to] {
             let dir = dir.join("torrent");
-            let candidate = candidate_at(&dir.join(name));
+            let candidate = candidate_at(&db, "reuse", &dir.join(name)).await;
             assert_eq!(
                 mgr.commit_content_reuse("reuse", 1, &candidate)
                     .await
@@ -1776,13 +2045,13 @@ mod tests {
                 (&destination.to_string_lossy(), name),
                 6,
                 &crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest),
-                ExistsDecision::None,
+                crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )
             .await
             .expect("record old reuse")
         );
-        mgr.recover_bt_moves().await;
+        mgr.recover_bt_moves().await.unwrap();
         assert!(db.get_config(&key).await.expect("load journal").is_some());
         assert_eq!(
             std::fs::read(destination.join(name)).expect("read destination"),
@@ -1808,6 +2077,90 @@ mod tests {
         std::fs::remove_dir_all(root).expect("clean test directory");
     }
 
+    #[test]
+    fn reuse_search_never_resolves_relative_roots_against_the_working_directory()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let relative = root.path().file_name().unwrap().to_str().unwrap();
+        let absolute = root.path().to_str().unwrap();
+        let name = "existing.bin";
+        fs::write(root.path().join(name), b"data")?;
+        let cancel = CancellationToken::new();
+        let history = vec![(relative.to_owned(), name.to_owned())];
+        let result = search(history, relative, &cancel, |_| {
+            panic!("probed a relative root")
+        })?;
+        assert!(result.is_none());
+
+        let history = vec![(absolute.to_owned(), name.to_owned())];
+        for (history, default_dir) in [(history, ""), (Vec::new(), absolute)] {
+            let (dir, file, _) = search(history, default_dir, &cancel, |path| {
+                let (_, file) = hash_verified_file(path, HashAlgorithm::Sha256, || false)?;
+                Ok(Some(ObservedFile::new(file)))
+            })?
+            .expect("absolute candidate");
+            assert_eq!((dir.as_str(), file.as_str()), (absolute, name));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reuse_only_scans_the_original_default_and_rejects_replaced_history()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("original");
+        let today = root.path().join("today");
+        let name = "existing.bin";
+        for dir in [&original, &today] {
+            fs::create_dir(dir)?;
+            fs::write(dir.join(name), b"data")?;
+        }
+        let (db, _mgr, cancel) = reuse_fixture(&original).await;
+        let digest = candidate_at(&db, "reuse", &original.join(name))
+            .await
+            .digest;
+        let gate = Arc::new(Semaphore::new(1));
+        let scan = async |dir: &str| {
+            let (reply, _) = oneshot::channel();
+            find(
+                &db,
+                (dir, &gate),
+                "reuse",
+                ReuseQuery::Expected {
+                    digest: &digest,
+                    size: Some(4),
+                },
+                &cancel,
+                reply,
+            )
+            .await
+            .transpose()
+            .expect("reuse search")
+            .and_then(|search| search.candidate)
+        };
+        let dir = original.to_str().unwrap();
+        assert!(scan(today.to_str().unwrap()).await.is_none());
+        assert_eq!(scan(dir).await.unwrap().file_name, name);
+        db.insert_task(
+            "history",
+            "https://example.com/existing.bin",
+            name,
+            dir,
+            1,
+            4,
+            "",
+            "",
+            "",
+            3,
+        )
+        .await?;
+        assert_eq!(scan("").await.unwrap().file_name, name);
+        fs::rename(&original, root.path().join("previous"))?;
+        fs::rename(&today, &original)?;
+        assert!(scan(dir).await.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn reuse_excludes_bt_staging_ancestors_from_history_and_scan_roots() {
         let root = std::env::temp_dir().join(format!("reuse-bt-staging-{}", uuid::Uuid::new_v4()));
@@ -1817,7 +2170,7 @@ mod tests {
         fs::write(&path, b"staged data").unwrap();
         let size = 11;
         let (db, mgr, cancel) = reuse_fixture(&root).await;
-        let candidate = candidate_at(&path);
+        let candidate = candidate_at(&db, "reuse", &path).await;
         let gate = Arc::new(Semaphore::new(1));
         let scan = async |dir: &str| {
             let (reply, _) = oneshot::channel();
@@ -1833,9 +2186,20 @@ mod tests {
                 reply,
             )
             .await
+            .transpose()
+            .expect("reuse search")
+            .and_then(|search| search.candidate)
+        };
+        let check_staging_root = |dir: &str| {
+            assert!(
+                search(Vec::new(), dir, &cancel, |_| panic!("probed BT staging"))
+                    .unwrap()
+                    .is_none()
+            );
         };
         let dir = stage.to_str().unwrap();
-        assert!(scan(dir).await.unwrap().unwrap().candidate.is_none());
+        check_staging_root(dir);
+        assert!(scan(dir).await.is_none());
         db.insert_task(
             "history",
             "https://example.com/existing.bin",
@@ -1851,26 +2215,15 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            scan(root.to_str().unwrap())
-                .await
-                .unwrap()
-                .unwrap()
-                .candidate
-                .is_none(),
+            scan(root.to_str().unwrap()).await.is_none(),
             "history must not reintroduce a file excluded from the directory scan"
         );
         #[cfg(unix)]
         {
             let alias = root.join("alias");
             std::os::unix::fs::symlink(&stage, &alias).unwrap();
-            assert!(
-                scan(alias.to_str().unwrap())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .candidate
-                    .is_none()
-            );
+            check_staging_root(alias.to_str().unwrap());
+            assert!(scan(alias.to_str().unwrap()).await.is_none());
         }
         assert_eq!(
             mgr.commit_content_reuse("reuse", 1, &candidate)

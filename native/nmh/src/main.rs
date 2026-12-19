@@ -25,7 +25,7 @@
 //!     then are answered locally (never forwarded to the App). The extension
 //!     sends one at download-flow entry so App cold-start overlaps with its
 //!     cookie collection instead of running after it.
-//!   - Diagnostic log is written to `%TEMP%/fluxdown_nmh.log`.
+//!   - Diagnostics use stderr only; stdout is reserved for browser frames.
 //!   - Message size limit: 1 MB (Chrome NMH hard limit).
 
 #![forbid(unsafe_code)]
@@ -43,6 +43,9 @@ use std::time::{Duration, Instant};
     reason = "the browser relay gates cold starts but is not drained as an app process"
 )]
 mod portable_process;
+#[cfg(all(test, windows))]
+#[path = "../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
 
 /// Product version: the release pipeline injects the tag version through `FLUXDOWN_APP_VERSION`;
 /// local builds fall back to this crate's version. Same rule as `fluxdown_protocol::APP_VERSION`
@@ -236,102 +239,16 @@ fn respond_status(success: bool, message: &str, msg_id: u64) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Diagnostic logging (writes to %TEMP%/fluxdown_nmh.log)
-// ---------------------------------------------------------------------------
-
-/// Resolve the NMH log file path.
-fn log_path() -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var("TEMP")
-            .or_else(|_| std::env::var("TMP"))
-            .ok()
-            .map(|tmp| Path::new(&tmp).join("fluxdown_nmh.log"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // On macOS, Chrome launches NMH via launchd which may not set $HOME.
-        // Use home_dir() which falls back to getpwuid when $HOME is absent.
-        if let Some(home) = home_dir() {
-            let dir = home
-                .join("Library")
-                .join("Application Support")
-                .join("fluxdown");
-            if let Err(error) = std::fs::create_dir_all(&dir) {
-                eprintln!("fluxdown_nmh: cannot create log directory: {error}");
-                return None;
-            }
-            return Some(dir.join("fluxdown_nmh.log"));
-        }
-        Some(Path::new("/tmp").join("fluxdown_nmh.log"))
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        // Linux: use ~/.local/share/fluxdown/fluxdown_nmh.log
-        // Consistent with socket_path() — avoids $XDG_RUNTIME_DIR which gets
-        // remapped inside Flatpak/Snap sandboxes and may differ between the app
-        // process (host) and the NMH process (launched by sandboxed browser).
-        if let Some(home) = home_dir() {
-            let dir = home.join(".local").join("share").join("fluxdown");
-            if let Err(error) = std::fs::create_dir_all(&dir) {
-                eprintln!("fluxdown_nmh: cannot create log directory: {error}");
-                return None;
-            }
-            return Some(dir.join("fluxdown_nmh.log"));
-        }
-        Some(Path::new("/tmp").join("fluxdown_nmh.log"))
-    }
-}
-
-/// Append a timestamped line to the NMH log file.
-/// Failures go to stderr, never back into this logger or the stdout wire.
+// The relay has no private storage role. Never create or truncate a log in a
+// user-selected directory, and never send diagnostics down the browser wire.
 fn log(msg: &str) {
-    let Some(path) = log_path() else {
-        return;
-    };
-    let mut f = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if !CLOSED.load(Ordering::Relaxed)
+        && writeln!(io::stderr().lock(), "fluxdown_nmh: {msg}").is_err()
     {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!("fluxdown_nmh: cannot open log file: {error}");
-            return;
-        }
-    };
-    match f.metadata() {
-        Ok(meta) if meta.len() > 256 * 1024 => {
-            if let Err(error) = f.set_len(0) {
-                eprintln!("fluxdown_nmh: cannot truncate log file: {error}");
-                return;
-            }
-        }
-        Ok(_) => {}
-        Err(error) => {
-            eprintln!("fluxdown_nmh: cannot inspect log file: {error}");
-            return;
-        }
+        CLOSED.store(true, Ordering::Relaxed);
     }
-    let now = chrono_free_timestamp();
-    if let Err(error) = writeln!(f, "[{now}] {msg}") {
-        eprintln!("fluxdown_nmh: cannot write log file: {error}");
-    }
-}
-
-/// Simple timestamp without pulling in chrono — "YYYY-MM-DD HH:MM:SS".
-fn chrono_free_timestamp() -> String {
-    // Use std::time for elapsed since NMH start; not wall-clock but cheap.
-    // For wall-clock we'd need `chrono` or Win32 GetLocalTime. Keep it simple.
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = d.as_secs();
-    // UTC is fine for diagnostics; avoids timezone complexity.
-    let s = secs % 60;
-    let m = (secs / 60) % 60;
-    let h = (secs / 3600) % 24;
-    format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
 // ---------------------------------------------------------------------------

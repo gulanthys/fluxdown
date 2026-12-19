@@ -13,6 +13,7 @@ use fluxdown_protocol::{
     RpcResponse, ServiceRole, method, validate_first_request,
 };
 use tokio::task::{AbortHandle, Id as TaskId, JoinSet};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::service::DaemonService;
@@ -56,7 +57,18 @@ impl SessionReply {
 /// 被接受」并不降低安全性——漏洞在客户端向未验证的对端发送 token。
 pub struct DaemonAuth {
     token: Arc<str>,
-    http_credentials: Mutex<HashMap<String, String>>,
+    http_credentials: Mutex<HashMap<String, HttpSession>>,
+}
+
+struct HttpSession {
+    credential: String,
+    revoked: CancellationToken,
+}
+
+impl Drop for HttpSession {
+    fn drop(&mut self) {
+        self.revoked.cancel();
+    }
 }
 
 impl DaemonAuth {
@@ -78,15 +90,36 @@ impl DaemonAuth {
     /// 静态 token。
     #[must_use]
     pub fn authorizes_http(&self, presented: &str) -> bool {
+        self.http_scope(presented, |_, _| ()).is_some()
+    }
+
+    pub(crate) fn http_owner(&self, presented: &str) -> Option<String> {
+        self.http_scope(presented, |owner, _| owner.to_owned())
+    }
+
+    pub(crate) fn delivery_revocation(&self, presented: &str) -> Option<CancellationToken> {
+        self.http_scope(presented, |_, session| {
+            session.map(|s| s.revoked.clone()).unwrap_or_default()
+        })
+    }
+
+    fn http_scope<T>(
+        &self,
+        presented: &str,
+        resolve: impl FnOnce(&str, Option<&HttpSession>) -> T,
+    ) -> Option<T> {
         let credentials = self
             .http_credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // 不短路：耗时与命中哪一条无关。
-        let session = credentials.values().fold(false, |matched, credential| {
-            credentials_match(credential, presented) | matched
-        });
-        session | self.accepts_token(presented)
+        let mut owner = self.accepts_token(presented).then_some(("legacy:", None));
+        for (connection, session) in credentials.iter() {
+            if credentials_match(&session.credential, presented) {
+                owner = Some((connection.as_str(), Some(session)));
+            }
+        }
+        owner.map(|(id, session)| resolve(id, session))
     }
 
     /// 握手通过后登记本会话的 HTTP 凭据。
@@ -94,7 +127,13 @@ impl DaemonAuth {
         self.http_credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(connection_id.to_owned(), credential);
+            .insert(
+                connection_id.to_owned(),
+                HttpSession {
+                    credential,
+                    revoked: CancellationToken::new(),
+                },
+            );
     }
 
     fn revoke_http(&self, connection_id: &str) {
@@ -364,7 +403,12 @@ impl RpcSession {
         auth: Arc<DaemonAuth>,
         bearer_authenticated: bool,
     ) -> Self {
-        let connection_id = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4();
+        let connection_id = if bearer_authenticated {
+            format!("legacy:{id}")
+        } else {
+            id.to_string()
+        };
         let gate = if bearer_authenticated {
             AuthGate::authenticated(auth, connection_id.clone())
         } else {
@@ -843,9 +887,17 @@ mod tests {
             .expect("credential");
 
         assert_ne!(first_credential, second_credential);
+        assert_ne!(
+            auth.http_owner(&first_credential),
+            auth.http_owner(&second_credential)
+        );
         assert!(auth.authorizes_http(&first_credential));
         assert!(auth.authorizes_http(&second_credential));
+        let first_read = auth.delivery_revocation(&first_credential).unwrap();
+        let second_read = auth.delivery_revocation(&second_credential).unwrap();
         drop(first);
+        assert!(first_read.is_cancelled());
+        assert!(!second_read.is_cancelled());
         assert!(!auth.authorizes_http(&first_credential));
         assert!(auth.authorizes_http(&second_credential));
         drop(second);

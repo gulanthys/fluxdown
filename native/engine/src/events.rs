@@ -346,8 +346,12 @@ pub enum EngineEvent {
     /// `webhook::MAX_DELIVERY_LOG` 条，整仓一份实测 0.94MB，每 500ms 推一次
     /// 撑不住。宿主按 `deliveryId` 合并进自己那份列表，完整历史走「打开面板
     /// 时拉一次」。dispatcher 侧已按 500ms 节流 + 尾随补发。
+    /// 尾随补发可能为空；空增量不代表清空。
     /// daemon（`event_hub.rs`）→ `DaemonEvent`/`WsServerMsg::WebhookDeliveriesChanged`。
     WebhookDeliveriesChanged(Vec<crate::webhook::WebhookDelivery>),
+
+    /// 投递历史已确认清空。宿主应丢弃此前的记录，再合并后续增量。
+    WebhookDeliveriesCleared,
 
     /// 「等待自动重试」的任务数变化——自动重试 / 备用链路切换 / 插件 `requestRetry`
     /// 已排程、尚未回流重新派发的任务集合大小。这些任务在数据库里仍是 `status=4`，

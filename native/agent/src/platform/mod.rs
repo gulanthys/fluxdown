@@ -147,18 +147,109 @@ fn successor_handler(candidates: Vec<String>, mine: &str) -> Option<String> {
 /// 此处镜像同一字面量。
 pub(crate) const DOWNLOADING_SUFFIX: &str = ".fdownloading";
 
-/// 用系统默认程序打开任务产物；最终文件尚不存在（下载中 / 暂停 / 已被移走）时报错，
-/// 不交给系统命令静默失败。
+/// 用系统默认程序打开已完成任务的产物；下载中的 BT 任务也可能已有同名目录。
 pub fn open_task(task: &fluxdown_protocol::TaskDto) -> Result<(), PlatformError> {
-    open_task_file(Path::new(&task.save_dir), &task.file_name)
+    launch_path(&completed_task_target(task)?, false)
 }
 
-fn open_task_file(save_dir: &Path, file_name: &str) -> Result<(), PlatformError> {
+/// Keep the object alive across the daemon's version check and the OS handoff.
+pub(crate) struct PinnedTarget {
+    file: std::fs::File,
+    path: PathBuf,
+    directory: bool,
+    pub(crate) identity: (u64, u64),
+}
+
+impl PinnedTarget {
+    pub(crate) fn open(task: &fluxdown_protocol::TaskDto) -> Result<Self, PlatformError> {
+        let path = completed_task_target(task)?;
+        let directory = task.is_directory;
+        let file = if directory {
+            fluxdown_storage_guard::open_directory(&path)?
+        } else {
+            fluxdown_storage_guard::open_regular(&path)?
+        };
+        let identity = fluxdown_storage_guard::identity(&file)?;
+        Ok(Self {
+            file,
+            path,
+            directory,
+            identity,
+        })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), PlatformError> {
+        let current = if self.directory {
+            fluxdown_storage_guard::open_directory(&self.path)?
+        } else {
+            fluxdown_storage_guard::open_regular(&self.path)?
+        };
+        if fluxdown_storage_guard::identity(&current)? != self.identity
+            || fluxdown_storage_guard::identity(&self.file)? != self.identity
+        {
+            return Err(PlatformError::Declined);
+        }
+        Ok(())
+    }
+}
+
+fn completed_task_target(task: &fluxdown_protocol::TaskDto) -> Result<PathBuf, PlatformError> {
+    if task.status != TASK_STATUS_COMPLETED {
+        return Err(PlatformError::NotFound(PathBuf::from(&task.save_dir)));
+    }
+    task_file_target(Path::new(&task.save_dir), &task.file_name)
+}
+
+fn valid_task_dir(dir: &Path) -> bool {
+    dir.is_absolute()
+        && !dir
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+}
+
+// 在 join 之前拒绝路径、盘符和数据流；不能把末尾的分隔符或 `/.` 归一化掉。
+fn valid_task_leaf(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !(cfg!(windows) && name.ends_with([' ', '.']))
+}
+
+/// 不跟随叶符号链接；多文件 BT 产物可以是目录。
+fn is_task_product(path: &Path) -> Result<bool, PlatformError> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // 目录联接等重解析点未必被识别为符号链接。
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(metadata.is_file() || metadata.is_dir())
+}
+
+fn task_file_target(save_dir: &Path, file_name: &str) -> Result<PathBuf, PlatformError> {
+    if !valid_task_dir(save_dir) || !valid_task_leaf(file_name) {
+        return Err(PlatformError::NotFound(save_dir.to_path_buf()));
+    }
     let path = save_dir.join(file_name);
-    if file_name.is_empty() || !path.exists() {
+    if !is_task_product(&path)? {
         return Err(PlatformError::NotFound(path));
     }
-    launch_path(&path, false)
+    Ok(path)
 }
 
 /// 在文件管理器中定位任务；目标见 [`reveal_target`]。
@@ -202,10 +293,7 @@ pub fn copy_task_files(tasks: &[fluxdown_protocol::TaskDto]) -> Result<(), Platf
 fn clipboard_targets(tasks: &[fluxdown_protocol::TaskDto]) -> Result<Vec<PathBuf>, PlatformError> {
     let mut paths: Vec<PathBuf> = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let path = Path::new(&task.save_dir).join(&task.file_name);
-        if task.status != TASK_STATUS_COMPLETED || task.file_name.is_empty() || !path.exists() {
-            return Err(PlatformError::NotFound(path));
-        }
+        let path = completed_task_target(task)?;
         if !paths.contains(&path) {
             paths.push(path);
         }
@@ -246,7 +334,8 @@ pub fn run_shell_open(args: &[String]) -> Option<i32> {
 
     let (flag, rest) = args.split_first()?;
     let outcome = match (flag.as_str(), rest) {
-        (OPEN_TASK_ARG, [save_dir, file_name]) => open_task_file(Path::new(save_dir), file_name),
+        (OPEN_TASK_ARG, [save_dir, file_name]) => task_file_target(Path::new(save_dir), file_name)
+            .and_then(|path| launch_path(&path, false)),
         (REVEAL_TASK_ARG, [save_dir, file_name]) => {
             reveal_task_file(Path::new(save_dir), file_name)
         }
@@ -283,15 +372,18 @@ pub fn run_shell_open(args: &[String]) -> Option<i32> {
 /// （`false` = 打开目录而非选中条目）。未完成任务的最终文件不存在，直接 `open -R` /
 /// `explorer /select` 会静默失败或跳到无关目录。保存目录也不存在时报错。
 fn reveal_target(save_dir: &Path, file_name: &str) -> Result<(PathBuf, bool), PlatformError> {
-    if !file_name.is_empty() {
+    if !valid_task_dir(save_dir) {
+        return Err(PlatformError::NotFound(save_dir.to_path_buf()));
+    }
+    if valid_task_leaf(file_name) {
         let final_path = save_dir.join(file_name);
-        if final_path.exists() {
+        if is_task_product(&final_path)? {
             return Ok((final_path, true));
         }
         let mut temp = final_path.into_os_string();
         temp.push(DOWNLOADING_SUFFIX);
         let temp = PathBuf::from(temp);
-        if temp.exists() {
+        if is_task_product(&temp)? {
             return Ok((temp, true));
         }
     }
@@ -1014,10 +1106,15 @@ mod tests {
         std::fs::create_dir(dir.join("album")).expect("create multi-file product");
         let ok = clip_task(&dir, "1", "a.zip", TASK_STATUS_COMPLETED);
 
-        // 多文件 BT 产物是目录，同样可复制；指向同一产物的任务只写一次。
+        // 多文件 BT 产物是目录，同样可打开和复制；指向同一产物的任务只写一次。
+        let album = clip_task(&dir, "2", "album", TASK_STATUS_COMPLETED);
+        assert_eq!(
+            completed_task_target(&album).expect("album"),
+            dir.join("album")
+        );
         let paths = clipboard_targets(&[
             ok.clone(),
-            clip_task(&dir, "2", "album", TASK_STATUS_COMPLETED),
+            album,
             clip_task(&dir, "3", "a.zip", TASK_STATUS_COMPLETED),
         ])
         .expect("targets");
@@ -1028,13 +1125,117 @@ mod tests {
             clip_task(&dir, "4", "a.zip", 1),
             clip_task(&dir, "5", "gone.zip", TASK_STATUS_COMPLETED),
             clip_task(&dir, "6", "", TASK_STATUS_COMPLETED),
+            clip_task(&dir, "7", "album", 2),
         ] {
+            assert!(matches!(
+                completed_task_target(&bad),
+                Err(PlatformError::NotFound(_))
+            ));
             assert!(matches!(
                 clipboard_targets(&[ok.clone(), bad]),
                 Err(PlatformError::NotFound(_))
             ));
         }
         std::fs::remove_dir_all(&dir).expect("remove save dir");
+    }
+
+    #[test]
+    fn task_targets_pin_the_object_not_just_its_name() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("result");
+        std::fs::write(&path, b"first").unwrap();
+        let mut task = clip_task(&dir, "1", "result", TASK_STATUS_COMPLETED);
+        let pin = PinnedTarget::open(&task).unwrap();
+        pin.verify().unwrap();
+        std::fs::rename(&path, dir.join("saved")).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        assert!(pin.verify().is_err());
+        drop(pin);
+        task.is_directory = true;
+        assert!(PinnedTarget::open(&task).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        PinnedTarget::open(&task).unwrap().verify().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn task_targets_reject_escaped_names_and_relative_directories() {
+        let root = std::env::temp_dir().join(format!("fluxdown-target-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("save");
+        std::fs::create_dir_all(dir.join("album")).expect("create album");
+        let outside = root.join("outside");
+        std::fs::write(&outside, b"outside").expect("write outside");
+        std::fs::write(dir.join("album/track"), b"track").expect("write track");
+        for name in [
+            outside.to_str().expect("absolute path"),
+            "../outside",
+            r"..\outside",
+            ".",
+            "..",
+            "album/track",
+            "album/",
+            "album/.",
+            "./album",
+        ] {
+            let task = clip_task(&dir, "bad", name, TASK_STATUS_COMPLETED);
+            assert!(
+                matches!(
+                    completed_task_target(&task),
+                    Err(PlatformError::NotFound(_))
+                ),
+                "{name}"
+            );
+            assert!(
+                matches!(clipboard_targets(&[task]), Err(PlatformError::NotFound(_))),
+                "{name}"
+            );
+            assert_eq!(
+                reveal_target(&dir, name).expect("save dir"),
+                (dir.clone(), false),
+                "{name}"
+            );
+        }
+        for invalid_dir in [Path::new("."), dir.join("album/..").as_path()] {
+            let task = clip_task(invalid_dir, "bad", "album", TASK_STATUS_COMPLETED);
+            assert!(matches!(
+                completed_task_target(&task),
+                Err(PlatformError::NotFound(_))
+            ));
+            assert!(matches!(
+                reveal_target(invalid_dir, "album"),
+                Err(PlatformError::NotFound(_))
+            ));
+        }
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_targets_never_follow_final_or_temporary_leaf_symlinks() {
+        let root = std::env::temp_dir().join(format!("fluxdown-link-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("save");
+        std::fs::create_dir_all(&dir).expect("create save dir");
+        let outside = root.join("outside");
+        std::fs::write(&outside, b"outside").expect("write outside");
+        for name in ["album", "album.fdownloading"] {
+            std::os::unix::fs::symlink(&outside, dir.join(name)).expect("symlink");
+        }
+        let task = clip_task(&dir, "bad", "album", TASK_STATUS_COMPLETED);
+        assert!(matches!(
+            completed_task_target(&task),
+            Err(PlatformError::NotFound(_))
+        ));
+        assert!(matches!(
+            clipboard_targets(&[task]),
+            Err(PlatformError::NotFound(_))
+        ));
+        assert_eq!(
+            reveal_target(&dir, "album").expect("save dir"),
+            (dir, false)
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[cfg(unix)]

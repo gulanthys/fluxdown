@@ -1,5 +1,5 @@
 import CryptoKit
-import FluxBridge
+@testable import FluxBridge
 import FluxDomain
 import Foundation
 import Network
@@ -7,21 +7,44 @@ import Testing
 
 /// 经真实 UniFFI 绑定在 iOS 上跑进程内 daemon + agent（同 Android `LocalHostSmokeTest`）：
 /// 首个信号为快照、下载一个回环 HTTP 文件落盘、配置冲突经 FFI 往返为 `.conflict`。
-/// 本机主机是进程级单例，两个场景串行执行。
+/// 本机主机是进程级单例，各场景串行执行。
 @Suite(.serialized)
 struct LocalHostSmokeTests {
     static let payload: Data = Data((0..<(2 * 1024 * 1024)).map { UInt8(truncatingIfNeeded: ($0 &* 31) ^ ($0 >> 8)) })
     static let step: Duration = .seconds(30)
 
+    @Test(arguments: ["Library", "Library/Application Support", "Library/Application Support/fluxdown"])
+    func localHostRejectsSymlinkBeforePreparingData(_ component: String) async throws {
+        let container = FluxBridge.TemporaryContainer()
+        let fm = FileManager.default
+        let target = container.root.appendingPathComponent("unrelated", isDirectory: true)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: container.root) }
+        let backup = try target.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let link = container.root.appendingPathComponent(component, isDirectory: false)
+        try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        do {
+            let host = try await container.open()
+            host.close()
+            await FluxBridge.shutdownLocal()
+            Issue.record("local data must not follow a symlink at \(component)")
+        } catch {
+            #expect(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+            let current = URL(fileURLWithPath: target.path, isDirectory: true)
+            #expect(try current.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == backup)
+        }
+    }
+
     @Test func localHostDownloadsAFileThroughTheGeneratedBindings() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fluxdown-smoke-\(UUID().uuidString)")
+        let container = FluxBridge.TemporaryContainer()
         let server = try await LoopbackServer.start(payload: Self.payload)
         defer {
             server.stop()
-            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: container.root)
         }
-        let saveDir = root.appendingPathComponent("downloads").path
-        let host = try await FluxBridge.openLocal(dataDir: root.appendingPathComponent("data").path, saveDir: saveDir, deviceName: nil)
+        let saveDir = container.saveDir
+        let host = try await container.open()
         var signals = host.signals.makeAsyncIterator()
         defer { host.close() }
 
@@ -92,13 +115,9 @@ struct LocalHostSmokeTests {
     }
 
     @Test func configConflictCrossesTheBindingsAsTypedError() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fluxdown-smoke-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = try await FluxBridge.openLocal(
-            dataDir: root.appendingPathComponent("data").path,
-            saveDir: root.appendingPathComponent("downloads").path,
-            deviceName: nil
-        )
+        let container = FluxBridge.TemporaryContainer()
+        defer { try? FileManager.default.removeItem(at: container.root) }
+        let host = try await container.open()
         var signals = host.signals.makeAsyncIterator()
         guard case let .snapshot(snapshot)? = await signals.next() else {
             Issue.record("first signal must be a snapshot")
@@ -126,13 +145,9 @@ struct LocalHostSmokeTests {
 
     /// 通用通道经真实 FFI：快照带全部分区键、`call` 读 / 写 / 类型化错误、写入后分区经事件到达 store。
     @Test @MainActor func genericChannelRoundTripsThroughTheGeneratedBindings() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fluxdown-smoke-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = try await FluxBridge.openLocal(
-            dataDir: root.appendingPathComponent("data").path,
-            saveDir: root.appendingPathComponent("downloads").path,
-            deviceName: nil
-        )
+        let container = FluxBridge.TemporaryContainer()
+        defer { try? FileManager.default.removeItem(at: container.root) }
+        let host = try await container.open()
         let store = HostStore(publishInterval: .milliseconds(10))
         store.attach(host)
         defer { store.detach() }

@@ -18,6 +18,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.first
@@ -47,7 +48,7 @@ class LocalHostSmokeTest {
 
     @Before
     fun setUp() {
-        root = Files.createTempDirectory("fluxdown_bridge_smoke_").toFile()
+        root = Files.createTempDirectory("fluxdown_bridge_smoke_").toRealPath().toFile()
         server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0).apply {
             createContext("/smoke.bin") { exchange -> serve(exchange) }
             executor = Executors.newCachedThreadPool()
@@ -93,13 +94,38 @@ class LocalHostSmokeTest {
 
     private fun url() = "http://127.0.0.1:${server.address.port}/smoke.bin"
 
-    private suspend fun openLocal(label: String): HostPort =
-        FluxBridge.openLocal(
-            dataDir = File(root, "data").absolutePath,
+    // 宿主 JVM 不提供 Android 的 Context / Os；用测试私有目录的真实设备号和 inode 走同一绑定。
+    private fun localConfig(label: String): LocalHostConfig {
+        val data = Files.createDirectories(root.toPath().resolve("data"))
+        val stat = Files.readAttributes(data, "unix:dev,ino", NOFOLLOW_LINKS)
+        return LocalHostConfig(
+            dataDir = data.toString(),
+            dataDevice = (stat.getValue("dev") as Number).toLong().toULong(),
+            dataObject = (stat.getValue("ino") as Number).toLong().toULong(),
+            externalLogDir = null,
+            externalLogDevice = null,
+            externalLogObject = null,
             saveDir = File(root, "downloads-$label").absolutePath,
             platform = "test",
             deviceName = null,
         )
+    }
+
+    private suspend fun openLocal(label: String): HostPort = FluxBridge.openLocal(localConfig(label))
+
+    @Test
+    fun rejectsReplacedDataDirectoryAcrossTheBindings() = runBlocking {
+        val config = localConfig("replaced")
+        val data = File(config.dataDir).toPath()
+        Files.move(data, root.toPath().resolve("original"))
+        Files.createDirectory(data)
+        try {
+            FluxBridge.openLocal(config).close()
+            fail("a replacement directory must not inherit the original directory's grant")
+        } catch (error: HostException) {
+            assertEquals(HostErrorCode.InvalidArgument, error.code)
+        }
+    }
 
     private fun isCompleted(signal: HostSignal, taskId: String): Boolean = when (signal) {
         is HostSignal.Snapshot ->

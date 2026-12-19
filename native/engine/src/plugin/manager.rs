@@ -1447,7 +1447,7 @@ impl PluginManager {
         req: &mut ResolveRequest,
     ) -> Result<PreparedResolve, PluginError> {
         // 二段解析任务（任务组成员 / 插件订阅条目）的原始链接是分享页，「忽略插件重试」
-        // 会被拒绝（见 `clear_task_resolver`），提示里不能再推荐它。
+        // 会被任务控制器拒绝，提示里不能再推荐它。
         let escape = if req.resolver_item.is_empty() {
             "，或选择「忽略插件重试」按原始链接下载"
         } else {
@@ -3447,31 +3447,6 @@ impl PluginManager {
             .find(|p| p.manifest.identity == identity)
             .map(|p| p.manifest.permissions.clone())
             .unwrap_or_default()
-    }
-
-    /// 逃生舱窄接口：清该任务 resolver_plugin_id（不改插件全局状态）。
-    ///
-    /// 二段解析任务（`resolver_item` 非空，任务组成员）的下载地址是分享页 / 清单页，
-    /// 忽略插件直接下载只会把网页存成文件，故拒绝（[`PluginError::InvalidSetting`]，
-    /// 宿主按参数错误展示）。
-    pub async fn clear_task_resolver(&self, task_id: &str) -> Result<(), PluginError> {
-        let item = self
-            .db
-            .get_task_resolver_item(task_id)
-            .await
-            .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        if !item.is_empty() {
-            return Err(PluginError::InvalidSetting {
-                key: "taskId".to_owned(),
-                message:
-                    "该任务（任务组成员或插件订阅条目）必须由解析插件取得真实下载地址，无法忽略插件重试"
-                        .to_owned(),
-            });
-        }
-        self.db
-            .set_task_resolver(task_id, "")
-            .await
-            .map_err(|e| PluginError::Runtime(e.to_string()))
     }
 
     /// 读取某插件的设置值（config `plugin.<id>.setting.*`）。

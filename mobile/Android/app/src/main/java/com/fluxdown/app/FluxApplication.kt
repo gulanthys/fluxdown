@@ -63,7 +63,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import java.io.File
 
 private val Context.prefs by preferencesDataStore(name = "fluxdown")
 
@@ -425,16 +424,12 @@ class AppContainer(context: Context) {
      * 与当前主机选择无关（当前是远端主机时也照常可用）。
      */
     suspend fun openLocalSession(): HostSession {
-        val (dataDir, saveDir) = withContext(Dispatchers.IO) {
-            val data = File(appContext.filesDir, "fluxdown").also { it.mkdirs() }
+        val saveDir = withContext(Dispatchers.IO) {
             val save = com.fluxdown.app.ui.defaultLocalSaveDir(appContext)
             save.mkdirs()
-            data.path to save.path
+            save.path
         }
-        return FluxBridge.openLocal(
-            dataDir = dataDir, saveDir = saveDir, platform = PLATFORM, deviceName = systemDeviceName(),
-            externalLogDir = AppDiagnostics.externalLogRoot?.path,
-        )
+        return FluxBridge.openLocal(appContext, saveDir, systemDeviceName())
     }
 
     /** 开一个本机独立会话跑 [block]，结束（含失败 / 取消）即关闭。 */
@@ -467,7 +462,6 @@ class AppContainer(context: Context) {
 
     private companion object {
         const val TAG = "FluxDown"
-        const val PLATFORM = "android"
         const val RESCAN_COOLDOWN_MS = 10_000L
         const val CONNECT_TIMEOUT_MS = 15_000L
     }

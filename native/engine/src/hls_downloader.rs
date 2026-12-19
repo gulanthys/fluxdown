@@ -41,16 +41,15 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::Client;
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::dash_downloader::{build_audio_path, effective_ffmpeg, ffmpeg_usable};
 use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::{
     ActiveRequestIdentity, DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, DownloadSpec,
-    ProgressUpdate, RequestSpec, TEMP_EXT, claim_output_name_locked,
+    ProgressUpdate, RequestSpec, TEMP_EXT,
 };
 use crate::events::EventSink;
 use crate::intercept::ctx::{
@@ -62,13 +61,23 @@ use crate::intercept::{
     ActivityNotes, InterceptStage, ProtocolKind, Refresher, TaskInterceptor, cap_connections, wants,
 };
 use crate::logger::{log_info, log_warn};
+use crate::media::force_ts_extension;
+use crate::media::{
+    SEGMENT_HEADER_TIMEOUT, SEGMENT_IDLE_TIMEOUT, SMALL_REQUEST_TIMEOUT, build_audio_path,
+    effective_ffmpeg, ffmpeg_usable,
+};
 use crate::media_output::sibling_avoid;
 use crate::model::HlsQualityOption;
 use crate::naming::{extract_from_url, sanitize_filename};
 use crate::output;
 use crate::selection::SelectionOutcome;
+use crate::source_kind::is_hls_url;
+use crate::temp_file_guard::TempFileGuard;
+use crate::temp_file_guard::media::{MediaFile, MediaWriter};
 use crate::transfer_activity::{TaskRuntime, TransferTracker};
 
+#[cfg(test)]
+mod live_poll_tests;
 mod resume;
 mod root;
 mod size_estimate;
@@ -105,32 +114,70 @@ fn hls_runtime(
 /// 窗口先以全速灌满,网络实际速率超出设定值。
 #[derive(Clone)]
 struct SegmentMeter {
+    wait: Option<TrackWait>,
     tracker: TransferTracker,
-    received: Arc<AtomicI64>,
+    received: InputCounter,
     limiter: crate::speed_limiter::SpeedLimiter,
 }
 
+#[derive(Clone)]
+enum InputCounter {
+    Standalone(Arc<AtomicI64>),
+    Ordered(crate::download_manager::Received),
+}
+
 impl SegmentMeter {
+    #[cfg(test)]
     fn new(limiter: crate::speed_limiter::SpeedLimiter) -> Self {
+        Self::with_counter(limiter, None)
+    }
+
+    fn with_counter(
+        limiter: crate::speed_limiter::SpeedLimiter,
+        counter: Option<&crate::download_manager::Received>,
+    ) -> Self {
         Self {
+            wait: None,
             tracker: TransferTracker::new(),
-            received: Arc::new(AtomicI64::new(0)),
+            received: match counter {
+                Some(counter) => InputCounter::Ordered(counter.clone()),
+                None => InputCounter::Standalone(Arc::new(AtomicI64::new(0))),
+            },
             limiter,
         }
     }
 
     fn received(&self) -> i64 {
-        self.received.load(Ordering::Relaxed)
+        match &self.received {
+            InputCounter::Standalone(counter) => counter.load(Ordering::Relaxed),
+            InputCounter::Ordered(counter) => counter.total(),
+        }
     }
 
-    /// 记下刚读到的一块 body,再按全局限速放行;取消时立即返回。
+    fn record(&self, bytes: usize) {
+        match &self.received {
+            InputCounter::Standalone(counter) => {
+                let n = i64::try_from(bytes).unwrap_or(i64::MAX);
+                counter.update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    old.saturating_add(n)
+                });
+            }
+            InputCounter::Ordered(counter) => counter.record(bytes),
+        }
+    }
+
+    /// Input has already been recorded before decoding. Cancellation discards only the output.
     async fn admit_body(
         &self,
         bytes: usize,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(), DownloadError> {
-        self.received
-            .fetch_add(i64::try_from(bytes).unwrap_or(i64::MAX), Ordering::Relaxed);
+        let local = self
+            .wait
+            .as_ref()
+            .map(TrackWait::local_begin)
+            .transpose()
+            .map_err(std::io::Error::other)?;
         let mut left = bytes as u64;
         while left > 0 {
             let granted = tokio::select! {
@@ -141,6 +188,9 @@ impl SegmentMeter {
                 tokio::task::yield_now().await;
             }
             left -= granted;
+        }
+        if let Some(local) = local {
+            local.finish().map_err(std::io::Error::other)?;
         }
         Ok(())
     }
@@ -160,6 +210,10 @@ fn hls_progress(
         task_id: task_id.to_owned(),
         downloaded_bytes: written,
         transfer_bytes: Some(meter.received()),
+        receipt: match &meter.received {
+            InputCounter::Ordered(counter) => Some(counter.sample()),
+            InputCounter::Standalone(_) => None,
+        },
         total_bytes: total,
         status: 1,
         runtime: Some(hls_runtime(task_id, &meter.tracker, limit, fragments)),
@@ -220,14 +274,6 @@ async fn finish_checkpoint(
     true
 }
 
-/// 小请求(playlist / 密钥 / MPD)的整体超时:响应体只有几 KB~几 MB,30s 足够;
-/// 段 body 不能用整体超时(单段可达 256MB),见 `SEGMENT_IDLE_TIMEOUT`。
-pub(crate) const SMALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// 段请求等待响应头的上限。
-pub(crate) const SEGMENT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-/// 段 body 逐 chunk 空闲上限:比 HTTP 路径的 5/10s 宽松,HLS 常见限速 CDN。
-pub(crate) const SEGMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
 struct SmallResponse {
     final_url: String,
     headers: reqwest::header::HeaderMap,
@@ -267,6 +313,15 @@ fn append_small_chunk(body: &mut bytes::BytesMut, chunk: &[u8]) -> Result<(), Do
 }
 
 async fn read_small(mut resp: reqwest::Response) -> Result<SmallResponse, DownloadError> {
+    // A fragment can parse as a playlist, look like a plain file, or even fit an AES key.
+    // Reject it before any of those interpretations, including the root HTTP fallback.
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err(DownloadError::Other(
+            "unexpected partial response for HLS playlist or key".into(),
+        ));
+    }
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_SMALL_RESPONSE as u64)
@@ -285,18 +340,22 @@ async fn fetch_small<T, F>(
     req: crate::http_request::HttpRequest<'_>,
     cancel: &tokio_util::sync::CancellationToken,
     read: fn(reqwest::Response) -> F,
+    timeout: Duration,
 ) -> Result<T, DownloadError>
 where
     F: Future<Output = Result<T, DownloadError>>,
 {
+    // The header deadline spans every redirect. The outer deadline also covers the body.
+    let req = req.timeout(timeout);
     let work = async { read(req.send().await?.error_for_status()?).await };
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => Err(DownloadError::Cancelled),
-        r = tokio::time::timeout(SMALL_REQUEST_TIMEOUT, work) => match r {
+        r = tokio::time::timeout(timeout, work) => match r {
             Ok(r) => r,
-            Err(_) => Err(DownloadError::Other(format!(
-                "request timed out after {}s",
-                SMALL_REQUEST_TIMEOUT.as_secs()
+            Err(_) => Err(DownloadError::Other(crate::net_failure::append_tag(
+                format!("request timed out after {}s", timeout.as_secs()),
+                Some(crate::net_failure::NetFailure::Timeout),
             ))),
         },
     }
@@ -414,13 +473,28 @@ impl HlsRequestCtx<'_> {
     where
         F: Future<Output = Result<T, DownloadError>>,
     {
+        self.fetch_with_timeout(client, url, cancel, read, SMALL_REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn fetch_with_timeout<T, F>(
+        &self,
+        client: &Client,
+        url: &str,
+        cancel: &CancellationToken,
+        read: fn(reqwest::Response) -> F,
+        timeout: Duration,
+    ) -> Result<T, RequestFailure>
+    where
+        F: Future<Output = Result<T, DownloadError>>,
+    {
         let used = self.spec.current();
-        let first = fetch_small(self.get(client, url, &used), cancel, read).await;
+        let first = fetch_small(self.get(client, url, &used), cancel, read, timeout).await;
         match refreshed_identity(self.spec, &used, &first).await? {
             Some(fresh) => Ok(confirm_resend(
                 self.spec,
                 &fresh,
-                fetch_small(self.get(client, url, &fresh), cancel, read).await,
+                fetch_small(self.get(client, url, &fresh), cancel, read, timeout).await,
             )?),
             None => Ok(first?),
         }
@@ -487,27 +561,6 @@ fn hls_concurrency(segment_count: i32, remaining_segments: usize) -> usize {
     requested
         .clamp(1, MAX_HLS_CONCURRENCY)
         .min(remaining_segments.max(1))
-}
-
-pub(crate) fn force_ts_extension(name: &str) -> String {
-    if let Some(dot_pos) = name.rfind('.') {
-        format!("{}.ts", &name[..dot_pos])
-    } else {
-        format!("{}.ts", name)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HLS URL detection
-// ---------------------------------------------------------------------------
-
-/// Check if a URL points to an HLS manifest (`.m3u8` or `.m3u` extension).
-/// Case-insensitive, ignores query parameters and fragments.
-pub fn is_hls_url(url: &str) -> bool {
-    let path = url.split('?').next().unwrap_or(url);
-    let path = path.split('#').next().unwrap_or(path);
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".m3u8") || lower.ends_with(".m3u")
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,6 +1369,11 @@ pub(crate) async fn run_hls_download_with_root(
 ) -> Option<DownloadParams> {
     let task_id_log = params.task_id.clone();
     let result = run_hls_download_inner(&mut params, discard, root).await;
+    if let Err(error) = params.db.drain_received().await {
+        // Publication may already be durable. Never turn a reporting failure
+        // into a transfer failure; retirement must still reconcile this run.
+        crate::logger::report_error("hls-download", "drain received bytes", &error);
+    }
     let result = match result {
         // 完成前先跑插件后处理(未声明 finalize 阶段时零调用)与分类目录复核;成功后才写
         // 状态 3。转封装已在 inner 内完成,复核看到的是最终的 `.mp4` / `.ts`。
@@ -1324,9 +1382,12 @@ pub(crate) async fn run_hls_download_with_root(
             {
                 Ok(replaced) => params
                     .db
-                    .update_task_status(&params.task_id, 3, "")
+                    .complete_transfer(
+                        &params.task_id,
+                        replaced.as_ref().map_or(total, |(_, size)| *size),
+                    )
                     .await
-                    .map(|()| (total, replaced))
+                    .map(|bytes| (bytes, replaced))
                     .map_err(DownloadError::Db),
                 Err(error) => Err(error),
             }
@@ -1336,11 +1397,8 @@ pub(crate) async fn run_hls_download_with_root(
 
     match result {
         Ok((total, replaced)) => {
-            // 插件把产物替换为另一文件时,完成帧带上新文件名与新大小。
-            let (total, final_name) = match replaced {
-                Some((name, size)) => (size, name),
-                None => (total, String::new()),
-            };
+            // 插件仅替换主件；完成帧采用交付事务核定的全部成员大小。
+            let final_name = replaced.map_or_else(String::new, |(name, _)| name);
             log_info!(
                 "[hls-download] task {} completed, total={} bytes",
                 task_id_log,
@@ -1613,7 +1671,7 @@ async fn run_hls_download_inner(
     }
 
     // 独立音轨需要 ffmpeg 合并；TS→MP4 也优先用它流复制。
-    let candidate = effective_ffmpeg(p);
+    let candidate = effective_ffmpeg(p.ffmpeg_path.as_deref());
     let ffmpeg = ffmpeg_usable(candidate)
         .await
         .then(|| candidate.to_path_buf());
@@ -1630,11 +1688,24 @@ async fn run_hls_download_with_ffmpeg(
     // 续传前后是同一画质;(2) 已有检查点说明此 URL 早已确认是 HLS,之后解析
     // 失败必须按真实错误上报,不能退回普通 HTTP 下载把清单文本当文件存下。
     let resume_seg_key = format!("hls_resume_{}", p.task_id);
-    let saved_checkpoint: Option<String> = if p.is_resume {
-        p.db.get_config(&resume_seg_key).await?
-    } else {
-        None
-    };
+    let checkpoint = p.db.get_config(&resume_seg_key).await?;
+    let volume = checkpoint
+        .as_deref()
+        .map(decode_live)
+        .transpose()?
+        .flatten();
+    if let Some(state) = &volume
+        && !matches!(
+            state.state,
+            volume::Recorded::Allocated | volume::Recorded::Capturing(_)
+        )
+    {
+        return finish_local_volume(p, ffmpeg, discard).await;
+    }
+    let saved_checkpoint = volume
+        .as_ref()
+        .map(|v| v.video.clone())
+        .or_else(|| p.is_resume.then_some(checkpoint).flatten());
     let saved_idx = saved_checkpoint
         .as_deref()
         .map_or(0, |checkpoint| parse_resume_checkpoint(checkpoint).0);
@@ -2036,7 +2107,7 @@ async fn run_hls_download_with_ffmpeg(
 
     // 文件名沿用 DownloadManager 预订的 `.ts`(dedup / 兄弟任务协调都按它做),
     // fMP4/CMAF 播放列表(存在 EXT-X-MAP)也不例外——其输出是分片 MP4 而非
-    // MPEG-TS,但改扩展名统一放到完成后的 finalize(见 `convert_single`:源嗅探为 MP4
+    // MPEG-TS,但改扩展名统一放到完成后的 finalize(源嗅探为 MP4
     // 时跳过转封装,走同一套占名协议按输出方案改名)。#682
     let auto_name = if p.file_name.is_empty() {
         let url_name = extract_from_url(&p.url).unwrap_or_else(|| "download.ts".to_string());
@@ -2052,7 +2123,13 @@ async fn run_hls_download_with_ffmpeg(
     let actual_name = auto_name.clone();
 
     let dest_path = save_dir.join(&actual_name);
-    let temp_path = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
+    let temp_path = p.db.stage_path(
+        &p.task_id,
+        PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT)),
+    )?;
+    let work_dir = temp_path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
 
     // 独立音轨的临时文件紧邻视频:`<stem>.audio.m4a.fdownloading`(与 DASH 音轨
     // sidecar 同名约定,任务删除时按同一规则清理)。
@@ -2067,18 +2144,20 @@ async fn run_hls_download_with_ffmpeg(
         filter_key: format!("hls_audio_filter_{}", p.task_id),
         temp_path: PathBuf::from(format!(
             "{}{}",
-            build_audio_path(&dest_path).display(),
+            build_audio_path(&work_dir.join(&actual_name)).display(),
             TEMP_EXT
         )),
         resume_key: audio_resume_key(&p.task_id),
     });
-    let audio_temp_path = audio_track.as_ref().map(|t| t.temp_path.clone());
-
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    output::ensure_parent(&temp_path).await?;
-    let _audio_lease = if let Some(track) = &audio_track {
+    output::ensure_parent(&dest_path).await?;
+    if volume.is_some() && (live.is_none() || abandon_resume || replacing) {
+        return Err(live_error("cannot replace an active recording volume").into());
+    }
+    let video_lease = TempFileGuard::acquire(&temp_path, &p.task_id).await?;
+    let audio_lease = if let Some(track) = &audio_track {
         let legacy_checkpoint = p.is_resume && p.db.get_config(&track.resume_key).await?.is_some();
         Some(
             output::reserve_audio_partial(&p.db, &p.task_id, &track.temp_path, legacy_checkpoint)
@@ -2088,6 +2167,7 @@ async fn run_hls_download_with_ffmpeg(
         None
     };
 
+    let audio_track = audio_track.zip(audio_lease.as_ref());
     // 直播:没有总长度可言,从当前播放列表起持续录制,停止后按点播同一套收尾定稿。
     if let Some(target_duration) = live {
         return run_live_recording(
@@ -2100,9 +2180,9 @@ async fn run_hls_download_with_ffmpeg(
                 is_fmp4,
                 playlist_raw: media_raw,
                 variant_tag: chosen_variant.as_ref().map(VariantId::encode),
-                abandon_resume,
                 replacing,
                 audio: audio_track,
+                video_lease: &video_lease,
                 ffmpeg,
                 temp_path,
                 dest_path,
@@ -2127,7 +2207,7 @@ async fn run_hls_download_with_ffmpeg(
         filter_key: &video_filter_key,
         filter: &video_filter,
     };
-    let meter = SegmentMeter::new(p.speed_limiter.clone());
+    let meter = SegmentMeter::with_counter(p.speed_limiter.clone(), p.db.received_meter());
     let key_cache: KeyCache = Arc::new(Mutex::new(HashMap::new()));
     let video_progress = Arc::new(TrackProgress::new(&segments));
     let shared = Arc::new(SegmentShared {
@@ -2153,35 +2233,36 @@ async fn run_hls_download_with_ffmpeg(
     .await?;
     let audio_progress = audio_track
         .as_ref()
-        .map(|track| Arc::new(TrackProgress::new(&track.segments)));
-    let prepared_audio = if let Some((track, written)) = audio_track.zip(audio_progress.clone()) {
-        let run = AudioRun {
-            shared: Arc::new(SegmentShared {
-                client: p.client.clone(),
-                spec: Arc::clone(&spec),
-                playlist_url: track.playlist_url.clone(),
-                header_origin_url: p.url.clone(),
-                cancel: p.cancel_token.child_token(),
-                task_id: p.task_id.clone(),
-                db: p.db.clone(),
-                sink: p.sink.clone(),
-                key_cache,
-                meter: meter.clone(),
-                progress: Some(Arc::clone(&written)),
-            }),
-            track,
-            written,
-            segment_limit: p.segment_count,
-            connection_cap: p.connection_cap,
+        .map(|(track, _)| Arc::new(TrackProgress::new(&track.segments)));
+    let prepared_audio =
+        if let Some(((track, lease), written)) = audio_track.zip(audio_progress.clone()) {
+            let run = AudioRun {
+                shared: Arc::new(SegmentShared {
+                    client: p.client.clone(),
+                    spec: Arc::clone(&spec),
+                    playlist_url: track.playlist_url.clone(),
+                    header_origin_url: p.url.clone(),
+                    cancel: p.cancel_token.child_token(),
+                    task_id: p.task_id.clone(),
+                    db: p.db.clone(),
+                    sink: p.sink.clone(),
+                    key_cache,
+                    meter: meter.clone(),
+                    progress: Some(Arc::clone(&written)),
+                }),
+                track,
+                written,
+                segment_limit: p.segment_count,
+                connection_cap: p.connection_cap,
+            };
+            let mut resume = prepare_audio_track(&run, p.is_resume, replacing).await?;
+            if replacing {
+                prefetch_init_segments(&run.shared, &run.track.segments, &mut resume.maps).await?;
+            }
+            Some((run, resume, lease))
+        } else {
+            None
         };
-        let mut resume = prepare_audio_track(&run, p.is_resume, replacing).await?;
-        if replacing {
-            prefetch_init_segments(&run.shared, &run.track.segments, &mut resume.maps).await?;
-        }
-        Some((run, resume))
-    } else {
-        None
-    };
 
     if replacing {
         prefetch_init_segments(&shared, &segments, &mut video_resume.maps).await?;
@@ -2191,9 +2272,21 @@ async fn run_hls_download_with_ffmpeg(
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    let mut file = video_resume.open(&p.db, &video_track).await?;
-    let prepared_audio = if let Some((run, mut resume)) = prepared_audio {
-        let file = resume.open(&p.db, &run.track.resume_spec()).await?;
+    let video_file = MediaFile::open(&video_lease, &temp_path).await?;
+    let prepared_audio = if let Some((run, resume, lease)) = prepared_audio {
+        let file = MediaFile::open(lease, &run.track.temp_path).await?;
+        Some((run, resume, file))
+    } else {
+        None
+    };
+    let mut file = video_resume
+        .start(&p.db, &video_track, video_file)
+        .await?
+        .file;
+    let prepared_audio = if let Some((run, mut resume, partial)) = prepared_audio {
+        let file = resume
+            .start(&p.db, &run.track.resume_spec(), partial)
+            .await?;
         run.written.resume(resume.bytes, resume.first_idx);
         Some((run, resume, file))
     } else {
@@ -2598,9 +2691,13 @@ async fn run_hls_download_with_ffmpeg(
             }
         }
     }
+    let mut audio = None;
     let mut audio_bytes = 0i64;
     match audio_result {
-        Some(Ok(n)) => audio_bytes = n,
+        Some(Ok((bytes, track))) => {
+            audio_bytes = bytes;
+            audio = Some(track);
+        }
         Some(Err(DownloadError::Cancelled)) => {
             if fatal_error.is_none() {
                 fatal_error = Some(DownloadError::Cancelled);
@@ -2701,16 +2798,17 @@ async fn run_hls_download_with_ffmpeg(
         tracing::debug!("download progress receiver closed");
     }
 
+    MediaFile::verify(&video_lease, &temp_path).await?;
     finalize_recording(
         p,
         FinalizeInput {
+            journal: None,
             temp_path,
             dest_path,
             save_dir,
-            audio_temp_path,
+            audio,
             ffmpeg,
             actual_name,
-            resume_key: resume_seg_key,
             is_fmp4,
             downloaded_bytes,
             audio_bytes,
@@ -2754,14 +2852,13 @@ async fn begin_hls_transfer(
 
 /// [`finalize_recording`] 的输入:录制阶段结束后落盘产物的全部事实。
 struct FinalizeInput {
+    journal: Option<Box<LiveJournal>>,
     temp_path: PathBuf,
     dest_path: PathBuf,
     save_dir: PathBuf,
-    audio_temp_path: Option<PathBuf>,
+    audio: Option<output::AudioTrack>,
     ffmpeg: Option<PathBuf>,
     actual_name: String,
-    /// 视频轨续传检查点的 config 键,收尾成功后清理。
-    resume_key: String,
     is_fmp4: bool,
     downloaded_bytes: i64,
     audio_bytes: i64,
@@ -2769,7 +2866,7 @@ struct FinalizeInput {
 
 /// 点播下载与直播录制共用的收尾:音轨 mux → 占名改名 → TS→MP4 remux,返回大小与受保护的成品路径。
 ///
-/// 调用方必须已 flush 并关闭视频 temp 文件。`cancel` 只约束 ffmpeg mux / remux:
+/// 调用方必须已 flush 并关闭视频 temp 文件。`cancel` 约束转换和发布前的准入:
 /// 点播沿用任务令牌(暂停/取消时保留 temp 供续传);直播被用户停止时任务令牌已
 /// 取消,调用方传入独立令牌,使已录内容仍能定稿。
 async fn finalize_recording(
@@ -2797,64 +2894,119 @@ async fn finalize_recording_inner(
     input: FinalizeInput,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(i64, Arc<Path>), DownloadError> {
-    use crate::media_output::{OutputPlan, SourceFormat, StageInput, StageOutcome};
+    use crate::media_output::{OutputPlan, StageInput, StageOutcome};
 
     let FinalizeInput {
+        mut journal,
         temp_path,
         dest_path,
         save_dir,
-        audio_temp_path,
-        ffmpeg,
+        audio,
+        mut ffmpeg,
         actual_name,
-        resume_key: resume_seg_key,
         is_fmp4,
         downloaded_bytes,
         audio_bytes,
     } = input;
 
+    let check_admission = || {
+        if cancel.is_cancelled() {
+            Err(DownloadError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_admission()?;
     let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
 
     // Save final progress
     let total_written = downloaded_bytes + audio_bytes;
     p.db.update_task_progress(&p.task_id, total_written).await?;
 
-    // fMP4/CMAF(#682):`.ts` 临时文件里装的已是分片 MP4;经典 HLS 认不出时按 TS 处理
-    // (如 packed audio,转封装失败会原样保留 `.ts`)。
-    let source = if is_fmp4 {
-        SourceFormat::Mp4
-    } else {
-        match SourceFormat::sniff(&temp_path).await {
-            SourceFormat::Unknown => SourceFormat::Ts,
-            sniffed => sniffed,
+    let (source, global, frozen) = if let Some(row) = &journal {
+        let resume = row.resume()?;
+        if !resume.ffmpeg {
+            ffmpeg = None;
         }
+        (resume.source, resume.global, Some(resume.stage))
+    } else {
+        (
+            recording_source(is_fmp4, &temp_path).await,
+            OutputPlan::load(&p.db).await,
+            None,
+        )
     };
-    let global = OutputPlan::load(&p.db).await;
-    let avoid = sibling_avoid(p).await;
+    let avoid = sibling_avoid(p).await?;
 
     // 插件 remux 阶段:暂停/取消时 temp 与续传检查点原样保留。
-    let (plan, workspace) = match crate::media_output::plugin_stage(
-        p,
-        StageInput {
-            protocol: crate::intercept::ProtocolKind::Hls,
-            save_dir: &save_dir,
-            video: &temp_path,
-            audio: audio_temp_path.as_deref(),
-            source,
-            file_name: &actual_name,
-            total_bytes: total_written,
-            ffmpeg_available: ffmpeg.is_some(),
-        },
-        &global,
-        cancel,
-    )
-    .await?
-    {
+    if let Some(track) = &audio {
+        track.verify().await?;
+    }
+    let separate_frozen = matches!(&frozen, Some(Stage::Produce { separate: true, .. }));
+    let stage = if let Some(Stage::Produce { plan, .. }) = frozen {
+        let workspace = if plan.format.is_some() {
+            Some(
+                crate::media_output::RemuxWorkspace::new(
+                    &p.db,
+                    &p.task_id,
+                    &save_dir,
+                    &temp_path,
+                    audio.as_ref().map(output::AudioTrack::path),
+                    cancel,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        StageOutcome::Plan { plan, workspace }
+    } else {
+        if let Some(row) = &mut journal {
+            check_admission()?;
+            row.transition(&p.db, Decision::dispatch_plugin).await?;
+        }
+        let result = crate::media_output::plugin_stage(
+            p,
+            StageInput {
+                protocol: crate::intercept::ProtocolKind::Hls,
+                save_dir: &save_dir,
+                video: &temp_path,
+                audio: audio.as_ref().map(output::AudioTrack::path),
+                source,
+                file_name: &actual_name,
+                total_bytes: total_written,
+                ffmpeg_available: ffmpeg.is_some(),
+            },
+            &global,
+            cancel,
+        )
+        .await?;
+        if let (Some(row), StageOutcome::Plan { plan, .. }) = (&mut journal, &result) {
+            row.transition(&p.db, |decision| decision.declared(plan.clone()))
+                .await?;
+        }
+        result
+    };
+    if let Some(track) = &audio {
+        track.verify().await?;
+    }
+    let (plan, workspace) = match stage {
         StageOutcome::Plan { plan, workspace } => (plan, workspace),
         StageOutcome::Product(product) => {
-            let (path, size) =
-                crate::media_output::adopt_product(p, &save_dir, product, None, &avoid).await?;
-            discard_recording_temps(p, &temp_path, audio_temp_path.as_deref(), &resume_seg_key)
-                .await;
+            let gate = ReusePublication::lock(&p.db).await;
+            let source = product.verified_source(&gate).await?;
+            check_admission()?;
+            let (path, size) = output::publication::publish_merged(
+                p,
+                &gate,
+                &temp_path,
+                source,
+                &product.file_name,
+                audio.as_ref(),
+                &avoid,
+            )
+            .await?;
+            drop(gate);
             send_output_frame(p, &path, size).await;
             return Ok((size, path));
         }
@@ -2862,29 +3014,48 @@ async fn finalize_recording_inner(
 
     // 独立音轨:两份 temp 按输出方案直接 ffmpeg 封装,产物取代 .ts 输出。封装过程中
     // 暂停/取消时 temp 与两个续传检查点原样保留,恢复后只需重做封装。
-    let mut separate_audio = None;
-    if let Some(audio_temp) = audio_temp_path.as_deref()
-        && let Some(ffmpeg_bin) = ffmpeg.as_deref()
-    {
-        let steps = crate::media_output::plan_steps(&plan, &global, source, true, true);
-        match mux_video_audio(
-            p,
-            MuxPair {
-                video_temp: &temp_path,
-                audio_temp,
-                actual_name: &actual_name,
-                expected_bytes: total_written,
-                ffmpeg: ffmpeg_bin,
-                steps: &steps,
-                workspace: workspace.as_ref(),
-                video_resume_key: &resume_seg_key,
-                avoid: &avoid,
-            },
-            cancel,
-        )
-        .await
-        {
-            Ok((muxed_path, muxed_size)) => {
+    let separate = if let Some(audio) = audio {
+        let result = if separate_frozen {
+            Err(DownloadError::Other(
+                "resuming separate recording tracks".into(),
+            ))
+        } else if let Some(ffmpeg_bin) = ffmpeg.as_deref() {
+            let steps = crate::media_output::plan_steps(&plan, &global, source, true, true);
+            mux_video_audio(
+                p,
+                MuxPair {
+                    video_temp: &temp_path,
+                    audio: &audio,
+                    actual_name: &actual_name,
+                    expected_bytes: total_written,
+                    ffmpeg: ffmpeg_bin,
+                    steps: &steps,
+                    workspace: workspace.as_ref(),
+                },
+                cancel,
+            )
+            .await
+        } else {
+            Err(DownloadError::Other("ffmpeg unavailable".into()))
+        };
+        match result {
+            Ok((file, desired)) => {
+                // Only tool failure may choose separate tracks. A publication error
+                // must not start a second delivery after an uncertain decision.
+                let gate = ReusePublication::lock(&p.db).await;
+                let source = file.verified_path().await?;
+                check_admission()?;
+                let (muxed_path, muxed_size) = output::publication::publish_merged(
+                    p,
+                    &gate,
+                    &temp_path,
+                    source,
+                    &desired,
+                    Some(&audio),
+                    &avoid,
+                )
+                .await?;
+                drop(gate);
                 log_info!(
                     "[hls-download] task {} video+audio muxed into {}",
                     p.task_id,
@@ -2894,165 +3065,89 @@ async fn finalize_recording_inner(
                 return Ok((muxed_size, muxed_path));
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-            Err(error) => separate_audio = Some((audio_temp, error)),
-        }
-    }
-
-    // 完成期占名:与 HTTP/ED2K 相同的 create_new 不覆盖语义。原名被占用时
-    // dedup 换名(overwrite 策略只对原名删除旧文件),并把最终文件名写回 DB。
-    let (chosen, dest_path) = {
-        let publication = ReusePublication::lock(&p.db).await;
-        let chosen = claim_output_name_locked(
-            &publication,
-            &temp_path,
-            &save_dir,
-            &actual_name,
-            &p.overwrite,
-            &avoid,
-            separate_audio.is_some(),
-        )
-        .await
-        .map_err(|e| {
-            DownloadError::Other(format!(
-                "failed to rename {} -> {}: {}",
-                temp_path.display(),
-                dest_path.display(),
-                e
-            ))
-        })?;
-        let path = if chosen == actual_name {
-            dest_path
-        } else {
-            save_dir.join(&chosen)
-        };
-        if chosen != actual_name
-            && let Err(error) = p.db.set_task_file_name(&p.task_id, &chosen).await
-        {
-            if let Err(rollback) = crate::downloader::claim_rename(&path, &temp_path).await {
-                crate::logger::report_error(
-                    "hls-download",
-                    "roll back output publication",
-                    &rollback,
-                );
+            Err(error) => {
+                audio.verify().await?;
+                if !separate_frozen && let Some(row) = &mut journal {
+                    check_admission()?;
+                    row.transition(&p.db, |decision| decision.mux_exhausted(cancel))
+                        .await?;
+                }
+                Some((audio, error))
             }
-            return Err(error.into());
         }
-        // The actual TS name may differ from the startup reservation, and
-        // resumed recordings need not have one at all. Protect only this
-        // path while remux is in progress, not unrelated reuse candidates.
-        (chosen, publication.protect_intermediate(path))
+    } else {
+        None
     };
-    if let Err(error) = p.db.delete_config(&resume_seg_key).await {
-        crate::logger::report_warning("hls-download", "remove_checkpoint", &error);
-    }
-    if chosen != actual_name {
-        log_info!(
-            "[hls-download] task {} destination '{}' is taken; finalized as '{}'",
-            p.task_id,
-            actual_name,
-            chosen
-        );
-        if p.progress_tx
-            .send(ProgressUpdate {
-                task_id: p.task_id.clone(),
-                downloaded_bytes,
-                // 录制已结束,改名帧上的字节就是待定稿产物的实际大小,不能退回「未知」。
-                total_bytes: downloaded_bytes,
-                status: 1,
-                error_message: String::new(),
-                file_name: chosen.clone(),
-                segment_details: None,
-                ..Default::default()
-            })
-            .await
-            .is_err()
-        {
-            tracing::debug!("download progress receiver closed");
-        }
-    }
 
-    log_info!(
-        "[hls-download] task {} renamed {} -> {}",
-        p.task_id,
-        temp_path.display(),
-        dest_path.display()
-    );
-
-    // 单轨按输出方案转封装(默认 TS→MP4:ffmpeg 流复制,否则流式重封装;fMP4 只改名)。
-    // 失败或取消都保留 `.ts` 并按原名完成。
+    // Keep the recording private until the complete layout is known. Never publish a
+    // temporary TS binding that would need to be rolled back on a later DB error.
     let steps = crate::media_output::plan_steps(&plan, &global, source, false, ffmpeg.is_some());
-    if let Some(converted) = convert_single(
-        p,
-        &dest_path,
+    let conversion = crate::media_output::produce(
+        &crate::media_output::MuxInputs {
+            db: &p.db,
+            task_id: &p.task_id,
+            video: &temp_path,
+            audio: None,
+            work_dir: temp_path
+                .parent()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+            ffmpeg: ffmpeg.as_deref(),
+            expected_bytes: downloaded_bytes.try_into().unwrap_or(0),
+            cancel,
+            workspace: workspace.as_ref(),
+        },
         &steps,
-        (workspace.as_ref(), ffmpeg.as_deref()),
-        cancel,
-        separate_audio.is_some(),
-        &avoid,
     )
-    .await
-    {
-        let out_name = converted
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let out_size = tokio::fs::metadata(&converted.path)
-            .await
-            .ok()
-            .and_then(|m| i64::try_from(m.len()).ok())
-            .unwrap_or(downloaded_bytes);
-
-        match p
-            .db
-            .update_task_file_info(&p.task_id, &out_name, out_size)
-            .await
-        {
-            Ok(_) => {
-                if !converted.moved_source
-                    && let Err(error) = tokio::fs::remove_file(&dest_path).await
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-                // 这里只更新最终文件名；外层持久化完成状态后才发终帧。
-                send_output_frame(p, &converted.path, out_size).await;
-                if let Some((audio_temp, error)) = separate_audio {
-                    retain_separate_audio(p, audio_temp, &converted.path, &avoid, error).await?;
-                }
-                return Ok((out_size, converted.path));
+    .await;
+    let produced = match conversion {
+        Ok((produced, warning)) => {
+            if let Some(message) = warning {
+                crate::media_output::record_warning(p, message).await;
             }
-            Err(e) => {
-                log_info!(
-                    "[hls] task {} DB update failed after remux: {}, reverting {}",
-                    p.task_id,
-                    e,
-                    converted.path.display()
-                );
-                // 任务记录仍指向 .ts:delete_task 按 DB 文件名清理,转封装产物会成为孤儿。
-                // 原样改名的产物改回原名,新产物直接移除。
-                if converted.moved_source {
-                    if let Err(error) = tokio::fs::rename(&converted.path, &dest_path).await {
-                        crate::logger::report_warning(
-                            "hls-download",
-                            "restore_output_name",
-                            &error,
-                        );
-                    }
-                } else if let Err(error) = tokio::fs::remove_file(&converted.path).await
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-            }
+            Some(produced)
         }
+        Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+        Err(failure) => {
+            crate::logger::report_warning(
+                "hls-download",
+                "video conversion; keeping original",
+                &failure,
+            );
+            None
+        }
+    };
+    let gate = ReusePublication::lock(&p.db).await;
+    let (from, desired) = match produced
+        .as_ref()
+        .and_then(|product| product.conversion_ext("ts").map(|ext| (product, ext)))
+    {
+        Some((product, ext)) => (
+            product.verified_source(&temp_path).await?,
+            dest_path.with_extension(ext),
+        ),
+        None => (temp_path.as_path(), dest_path),
+    };
+    let name = output::file_name(&desired)?;
+    check_admission()?;
+    let (video, size) = if let Some((audio, error)) = separate {
+        let (video, sidecar, size) = output::publication::publish_recording(
+            p, &gate, &temp_path, from, name, &audio, &avoid,
+        )
+        .await?;
+        drop(gate);
+        report_separate_audio(p, &sidecar, error).await;
+        (video, size)
+    } else {
+        let landing =
+            output::publication::publish_merged(p, &gate, &temp_path, from, name, None, &avoid)
+                .await?;
+        drop(gate);
+        landing
+    };
+    if output::file_name(&video)? != actual_name {
+        send_output_frame(p, &video, size).await;
     }
-
-    if let Some((audio_temp, error)) = separate_audio {
-        retain_separate_audio(p, audio_temp, &dest_path, &avoid, error).await?;
-    }
-    Ok((downloaded_bytes, dest_path))
+    Ok((size, video))
 }
 
 /// 收尾改名后的文件名帧(状态仍为下载中;外层持久化完成状态后才发终帧)。
@@ -3080,56 +3175,7 @@ async fn send_output_frame(p: &DownloadParams, path: &Path, size: i64) {
     }
 }
 
-/// 成品已定稿:删除视频 / 音轨 temp 与两个续传检查点。
-async fn discard_recording_temps(
-    p: &DownloadParams,
-    video_temp: &Path,
-    audio_temp: Option<&Path>,
-    video_resume_key: &str,
-) {
-    if let Err(error) = tokio::fs::remove_file(video_temp).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-    }
-    if let Some(audio_temp) = audio_temp
-        && let Err(error) = output::remove_muxed_audio(&p.db, &p.task_id, audio_temp, true).await
-    {
-        crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-    }
-    if let Err(error) = p.db.delete_config(video_resume_key).await {
-        crate::logger::report_warning("hls-download", "remove_mux_checkpoint", &error);
-    }
-    if audio_temp.is_some()
-        && let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await
-    {
-        crate::logger::report_warning("hls-download", "remove_audio_checkpoint", &error);
-    }
-}
-
-async fn retain_separate_audio(
-    p: &DownloadParams,
-    audio_temp: &Path,
-    video: &Path,
-    avoid: &std::collections::HashSet<String>,
-    mux_error: DownloadError,
-) -> Result<(), DownloadError> {
-    let desired = build_audio_path(video);
-    let (Some(dir), Some(name)) = (
-        desired.parent(),
-        desired.file_name().and_then(|n| n.to_str()),
-    ) else {
-        return Err(DownloadError::Other(format!(
-            "invalid audio output: {}",
-            desired.display()
-        )));
-    };
-    let audio =
-        output::publish_numbered_audio(&p.db, &p.task_id, audio_temp, dir, name, avoid).await?;
-    crate::dash_downloader::record_audio_output(p, &audio).await?;
-    if let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await {
-        crate::logger::report_warning("hls-download", "remove_audio_checkpoint", &error);
-    }
+async fn report_separate_audio(p: &DownloadParams, audio: &Path, mux_error: DownloadError) {
     let message = format!(
         "音频轨与视频合并失败（{mux_error}），输出仅含视频；音频轨已保存为 {}",
         audio.display()
@@ -3140,120 +3186,6 @@ async fn retain_separate_audio(
             .await
     {
         crate::logger::report_warning("task-activity", "persist audio mux warning", &error);
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// 单轨转封装(best-effort)
-// ---------------------------------------------------------------------------
-
-/// [`convert_single`] 的产物。
-struct Converted {
-    /// 最终文件，落库或回滚前不得复用。
-    path: Arc<Path>,
-    /// 产物就是原文件改名(原样定稿换扩展名,如 fMP4 的 `.ts` → `.mp4`)。
-    moved_source: bool,
-}
-
-/// 把已定稿的单轨 `src` 按 `steps` 转封装 / 改扩展名,按占名协议落到 `<stem>.<ext>`。
-/// 无需改动、取消或失败时返回 `None`(保留 `src` 按原名完成)。转封装产物不删除 `src`,
-/// 由调用方在落库后清理。
-async fn convert_single(
-    p: &DownloadParams,
-    src: &Path,
-    steps: &[crate::media_output::Step],
-    (workspace, ffmpeg): (
-        Option<&Arc<crate::media_output::RemuxWorkspace>>,
-        Option<&Path>,
-    ),
-    cancel: &tokio_util::sync::CancellationToken,
-    companion_audio: bool,
-    avoid: &std::collections::HashSet<String>,
-) -> Option<Converted> {
-    let parent = src.parent()?;
-    let stem = src.file_stem().and_then(|s| s.to_str())?;
-    let current_ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let expected_bytes = tokio::fs::metadata(src).await.ok()?.len();
-    let produced = crate::media_output::produce(
-        &crate::media_output::MuxInputs {
-            task_id: &p.task_id,
-            video: src,
-            audio: None,
-            work_dir: parent,
-            stem,
-            ffmpeg,
-            expected_bytes,
-            cancel,
-            workspace,
-        },
-        steps,
-    )
-    .await;
-    let (from, ext) = match produced {
-        Ok((produced, fallback)) => {
-            if let Some(message) = fallback {
-                crate::media_output::record_warning(p, message).await;
-            }
-            match produced {
-                crate::media_output::Produced::Keep { ext: Some(ext) }
-                    if !ext.eq_ignore_ascii_case(current_ext) =>
-                {
-                    (src.to_path_buf(), ext.to_string())
-                }
-                crate::media_output::Produced::Keep { .. } => return None,
-                crate::media_output::Produced::File { path, ext } => (path, ext),
-            }
-        }
-        Err(DownloadError::Cancelled) => {
-            tracing::debug!(task_id = %p.task_id, "HLS remux cancelled; keeping original output");
-            return None;
-        }
-        Err(error) => {
-            log_info!(
-                "[hls] task {} output conversion failed: {}, keeping original output",
-                p.task_id,
-                error
-            );
-            return None;
-        }
-    };
-    let moved_source = from == src;
-    let desired = format!("{stem}.{ext}");
-    let publication = ReusePublication::lock(&p.db).await;
-    match claim_output_name_locked(
-        &publication,
-        &from,
-        parent,
-        &desired,
-        &p.overwrite,
-        avoid,
-        companion_audio,
-    )
-    .await
-    {
-        Ok(chosen) => {
-            log_info!("[hls] task {} output finalized as '{}'", p.task_id, chosen);
-            Some(Converted {
-                path: publication.protect_intermediate(parent.join(chosen)),
-                moved_source,
-            })
-        }
-        Err(error) => {
-            log_info!(
-                "[hls] task {} failed to claim '{}': {}, keeping original output",
-                p.task_id,
-                desired,
-                error
-            );
-            if !moved_source
-                && let Err(error) = tokio::fs::remove_file(&from).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-            }
-            None
-        }
     }
 }
 
@@ -3568,15 +3500,16 @@ async fn prepare_audio_track(
     .await
 }
 
-/// 下载并落盘一条独立音轨,返回音轨总字节数。
+/// 下载并落盘一条独立音轨,在等待视频轨前固定已写版本。
 ///
 /// 与视频共用段下载 / 解密 / 重试 / 限速 / 乱序窗口路径;单一有序 writer 保证落盘顺序,
 /// 检查点按已完整落盘的连续前缀推进,因此暂停 / 重启后可从同一字节边界续传。
 async fn run_audio_track(
     run: AudioRun,
     mut resume: VodResume,
-    mut file: File,
-) -> Result<i64, DownloadError> {
+    writer: MediaWriter,
+) -> Result<(i64, output::AudioTrack), DownloadError> {
+    let MediaWriter { mut file, lease } = writer;
     let AudioRun {
         track,
         shared,
@@ -3598,7 +3531,8 @@ async fn run_audio_track(
     let remaining = segment_count.saturating_sub(first_idx);
     if remaining == 0 {
         file.flush().await?;
-        return Ok(written_bytes);
+        let audio = output::AudioTrack::written(&lease, &track.temp_path, written_bytes).await?;
+        return Ok((written_bytes, audio));
     }
     let concurrency = cap_connections(
         hls_concurrency(segment_limit, remaining).min(AUDIO_TRACK_MAX_CONCURRENCY),
@@ -3811,35 +3745,30 @@ async fn run_audio_track(
     {
         written.mark_checkpoint(next_to_write);
     }
-    match fatal {
-        Some(error) => Err(error),
-        None => Ok(written_bytes),
+    if let Some(error) = fatal {
+        return Err(error);
     }
+    let audio = output::AudioTrack::written(&lease, &track.temp_path, written_bytes).await?;
+    Ok((written_bytes, audio))
 }
 
 /// [`mux_video_audio`] 的输入。
 struct MuxPair<'a> {
     video_temp: &'a Path,
-    audio_temp: &'a Path,
+    audio: &'a output::AudioTrack,
     actual_name: &'a str,
     expected_bytes: i64,
     ffmpeg: &'a Path,
     steps: &'a [crate::media_output::Step],
     workspace: Option<&'a Arc<crate::media_output::RemuxWorkspace>>,
-    video_resume_key: &'a str,
-    avoid: &'a std::collections::HashSet<String>,
 }
 
-/// 把视频与音轨的 temp 文件按输出方案用 ffmpeg 封装,占名落盘后清理两份 temp 与
-/// 续传检查点,返回 `(受保护的产物路径, 产物字节数)`。
-///
-/// 产物先写临时名,再以不覆盖语义占名为 `<stem>.<ext>`。
-/// 失败或取消时两份 temp 原样保留,由调用方回退(仅视频)或续传。
+/// 仅生成候选件，交付失败不能降级为另一套输出。
 async fn mux_video_audio(
     p: &DownloadParams,
     pair: MuxPair<'_>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(Arc<Path>, i64), DownloadError> {
+) -> Result<(crate::media_output::MuxFile, String), DownloadError> {
     let save_dir = Path::new(&p.save_dir);
     let stem = Path::new(pair.actual_name)
         .file_stem()
@@ -3847,11 +3776,11 @@ async fn mux_video_audio(
         .unwrap_or("output");
     let (produced, fallback) = crate::media_output::produce(
         &crate::media_output::MuxInputs {
+            db: &p.db,
             task_id: &p.task_id,
             video: pair.video_temp,
-            audio: Some(pair.audio_temp),
+            audio: Some(pair.audio.path()),
             work_dir: save_dir,
-            stem,
             ffmpeg: Some(pair.ffmpeg),
             expected_bytes: u64::try_from(pair.expected_bytes).unwrap_or(0),
             cancel,
@@ -3860,7 +3789,7 @@ async fn mux_video_audio(
         pair.steps,
     )
     .await?;
-    let crate::media_output::Produced::File { path: mux_tmp, ext } = produced else {
+    let crate::media_output::Produced::File { file, ext } = produced else {
         return Err(DownloadError::Other(
             "audio+video output produced no merged file".to_string(),
         ));
@@ -3868,57 +3797,7 @@ async fn mux_video_audio(
     if let Some(message) = fallback {
         crate::media_output::record_warning(p, message).await;
     }
-    let desired = format!("{stem}.{ext}");
-    let publication = ReusePublication::lock(&p.db).await;
-    let chosen = match claim_output_name_locked(
-        &publication,
-        &mux_tmp,
-        save_dir,
-        &desired,
-        &p.overwrite,
-        pair.avoid,
-        false,
-    )
-    .await
-    {
-        Ok(name) => name,
-        Err(e) => {
-            if let Err(error) = tokio::fs::remove_file(&mux_tmp).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-            }
-            return Err(e);
-        }
-    };
-    let muxed_path = save_dir.join(&chosen);
-    let muxed_size = tokio::fs::metadata(&muxed_path)
-        .await
-        .ok()
-        .and_then(|m| i64::try_from(m.len()).ok())
-        .unwrap_or(pair.expected_bytes);
-    if let Err(e) =
-        p.db.update_task_file_info(&p.task_id, &chosen, muxed_size)
-            .await
-    {
-        // 任务记录仍指向 .ts,删除任务时不会清理这份产物:立即移除,temp 保留供重试。
-        if let Err(error) = tokio::fs::remove_file(&muxed_path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-        }
-        return Err(DownloadError::Db(e));
-    }
-    let muxed_path = publication.protect_intermediate(muxed_path);
-    drop(publication);
-    discard_recording_temps(
-        p,
-        pair.video_temp,
-        Some(pair.audio_temp),
-        pair.video_resume_key,
-    )
-    .await;
-    Ok((muxed_path, muxed_size))
+    Ok((file, format!("{stem}.{ext}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -4045,9 +3924,429 @@ async fn record_task_warning(
     }
 }
 
-/// 已打开的直播录制 temp 文件及其续传位置。
+use crate::recording::model::{Disposition, End, Media, disposition};
+use crate::recording::network::{RecordingWait, Track, TrackWait, WaitLimits};
+use crate::recording::output::{Decision, Resume, Stage};
+use crate::recording::store::{self as volume, Command as LiveCommand};
+use crate::recording::track_ingress::TrackIngress;
+
+const LIVE_STATE: &str = "live-volume-v1:";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LiveState {
+    // Old checkpoints authenticated bytes but not the presence of media.
+    #[serde(default)]
+    validated_units: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision: Option<Decision>,
+    name: String,
+    fmp4: bool,
+    parent: u128,
+    plan: volume::Plan,
+    state: volume::Recorded,
+    video: String,
+    audio: Option<String>,
+}
+
+async fn recording_source(fmp4: bool, path: &Path) -> crate::media_output::SourceFormat {
+    use crate::media_output::SourceFormat;
+    if fmp4 {
+        return SourceFormat::Mp4;
+    }
+    match SourceFormat::sniff(path).await {
+        SourceFormat::Unknown => SourceFormat::Ts,
+        sniffed => sniffed,
+    }
+}
+
+struct SealPolicy {
+    source: crate::media_output::SourceFormat,
+    global: crate::media_output::OutputPlan,
+    ffmpeg: bool,
+    plugin: bool,
+}
+
+struct LiveJournal {
+    key: String,
+    saved: String,
+    state: LiveState,
+}
+
+impl LiveJournal {
+    fn resume(&self) -> std::io::Result<Resume> {
+        let volume::Recorded::Sealed(point) = self.state.state else {
+            return Err(live_error("unsealed recording output"));
+        };
+        self.state
+            .decision
+            .as_ref()
+            .ok_or_else(|| live_error("missing recording decision"))?
+            .resume(point)
+    }
+
+    async fn transition(
+        &mut self,
+        db: &crate::db::Db,
+        change: impl FnOnce(Decision) -> std::io::Result<Decision>,
+    ) -> Result<(), DownloadError> {
+        let decision = self
+            .state
+            .decision
+            .take()
+            .ok_or_else(|| live_error("missing recording decision"))?;
+        self.state.decision = Some(change(decision)?);
+        let mut next = String::from(LIVE_STATE);
+        next.push_str(&serde_json::to_string(&self.state).map_err(std::io::Error::other)?);
+        db.recording_checkpoint(&self.key, Some(&self.saved), &next)
+            .await?;
+        self.saved = next;
+        Ok(())
+    }
+}
+
+fn live_error(reason: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
+}
+
+fn decode_live(value: &str) -> std::io::Result<Option<LiveState>> {
+    value
+        .strip_prefix(LIVE_STATE)
+        .map(|raw| serde_json::from_str(raw).map_err(std::io::Error::other))
+        .transpose()
+}
+
+pub(crate) async fn local_recording(db: &crate::db::Db, task: &str) -> Result<bool, DownloadError> {
+    let saved = db.get_config(&format!("hls_resume_{task}")).await?;
+    Ok(saved
+        .as_deref()
+        .map(decode_live)
+        .transpose()?
+        .flatten()
+        .is_some_and(|s| {
+            !matches!(
+                s.state,
+                volume::Recorded::Allocated | volume::Recorded::Capturing(_)
+            )
+        }))
+}
+
+pub(crate) fn sealed_point(
+    task: &str,
+    value: Option<&str>,
+) -> std::io::Result<Option<volume::Checkpoint>> {
+    let Some(record) = value.map(decode_live).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    match record.state {
+        volume::Recorded::Sealed(point)
+            if record.validated_units
+                && point.plan == record.plan
+                && record.plan.task == live_id(&format!("hls_resume_{task}")) =>
+        {
+            Ok(Some(point))
+        }
+        _ => Err(live_error("recording has no matching durable seal")),
+    }
+}
+
+pub(crate) async fn recording_intent_for_cleanup(
+    db: &crate::db::Db,
+    task: &str,
+    video: &Path,
+) -> Result<Option<(PathBuf, crate::file_hash::PersistentFileVersion)>, DownloadError> {
+    let key = format!("hls_resume_{task}");
+    let Some(value) = db.get_config(&key).await? else {
+        return Ok(None);
+    };
+    let Some(state) = decode_live(&value)? else {
+        return Ok(None);
+    };
+    if state.plan.task != live_id(&key)
+        || output::file_name(video)? != format!("{}{TEMP_EXT}", state.name)
+    {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    let path = video.with_file_name(format!("{}.recording{TEMP_EXT}", state.name));
+    tokio::task::spawn_blocking(move || -> Result<_, DownloadError> {
+        let file = crate::file_hash::VerifiedFile::capture(&path).map_err(std::io::Error::other)?;
+        let member = volume::host::MemberFile::pin(path.clone(), file.handle().try_clone()?)?;
+        if member.id() != state.plan.intent || member.parent_id() != state.parent {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        state.plan.verify_intent(file.handle())?;
+        file.recheck(&path).map_err(std::io::Error::other)?;
+        Ok(Some((
+            path,
+            file.persistent_version()
+                .ok_or(DownloadError::UnverifiedSource)?,
+        )))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+struct LiveMember {
+    path: PathBuf,
+    lease: TempFileGuard,
+}
+
+impl LiveMember {
+    fn pin(&self, existing: bool) -> std::io::Result<volume::host::MemberFile> {
+        use crate::temp_file_guard::WriteMode;
+        let mode = if existing {
+            WriteMode::Existing
+        } else {
+            WriteMode::Create
+        };
+        let file = self.lease.open_blocking(&self.path, mode, true)?;
+        volume::host::MemberFile::pin(self.path.clone(), file)
+    }
+}
+
+struct LiveFiles {
+    intent: LiveMember,
+    video: LiveMember,
+    audio: Option<LiveMember>,
+}
+
+impl LiveFiles {
+    async fn reserve(
+        &self,
+        db: &crate::db::Db,
+        task: &str,
+        create: bool,
+    ) -> Result<Vec<Arc<Path>>, DownloadError> {
+        let gate = ReusePublication::lock(db).await;
+        let mut held = Vec::with_capacity(3);
+        let task = task.to_owned();
+        // A stopped task has no in-memory ticket, but can still own a raw,
+        // companion or artifact in this directory. Cleared rows own nothing.
+        let owners = db
+            .load_deletion_facts(std::slice::from_ref(&task))
+            .await?
+            .file_owners;
+        for member in [&self.video, &self.intent].into_iter().chain(&self.audio) {
+            if create && tokio::fs::try_exists(&member.path).await? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "recording allocation would adopt an existing file",
+                )
+                .into());
+            }
+            let name = output::file_name(&member.path)?;
+            let base = name
+                .strip_suffix(TEMP_EXT)
+                .ok_or_else(|| live_error("invalid recording partial"))?;
+            let claimed = owners.values().any(|names| {
+                [name, base].iter().any(|n| {
+                    names
+                        .get(*n)
+                        .is_some_and(|ids| ids.iter().any(|id| id != &task))
+                })
+            });
+            if claimed
+                || gate.is_protected(&member.path).await
+                || gate.is_moving(&member.path.with_file_name(base)).await
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "recording member is reserved",
+                )
+                .into());
+            }
+            held.push(gate.protect_intermediate(member.path.clone()));
+        }
+        Ok(held)
+    }
+}
+
+async fn live_intent(video: &Path, name: &str, task: &str) -> Result<LiveMember, DownloadError> {
+    let path = video.with_file_name(format!("{name}.recording{TEMP_EXT}"));
+    let lease = TempFileGuard::acquire(&path, task).await?;
+    Ok(LiveMember { path, lease })
+}
+
+async fn finish_local_volume(
+    p: &DownloadParams,
+    ffmpeg: Option<PathBuf>,
+    discard: &CancellationToken,
+) -> Result<(i64, Arc<Path>), DownloadError> {
+    use volume::{Pair, Recorded, Reopened, Run, host::Host};
+    let key = format!("hls_resume_{}", p.task_id);
+    let mut saved =
+        p.db.get_config(&key)
+            .await?
+            .ok_or_else(|| live_error("missing recording volume"))?;
+    let mut state = decode_live(&saved)?.ok_or_else(|| live_error("invalid recording volume"))?;
+    let point = match state.state {
+        Recorded::Sealing(point) | Recorded::Sealed(point) => point,
+        _ => return Err(live_error("recording is not ready to finalize").into()),
+    };
+    if !state.validated_units
+        || state.name != p.file_name
+        || state.plan.task != live_id(&key)
+        || sanitize_filename(&state.name) != state.name
+    {
+        return Err(live_error("recording destination changed").into());
+    }
+    let save_dir = PathBuf::from(&p.save_dir);
+    let dest_path = save_dir.join(&state.name);
+    let temp_path = p.db.stage_path(
+        &p.task_id,
+        save_dir.join(format!("{}{TEMP_EXT}", state.name)),
+    )?;
+    let video = LiveMember {
+        path: temp_path.clone(),
+        lease: TempFileGuard::acquire(&temp_path, &p.task_id).await?,
+    };
+    let intent = live_intent(&temp_path, &state.name, &p.task_id).await?;
+    let audio = if point.tracks.secondary.is_some() {
+        let mut leaf = build_audio_path(&temp_path.with_file_name(&state.name)).into_os_string();
+        leaf.push(TEMP_EXT);
+        let path = PathBuf::from(leaf);
+        if p.db.audio_partial_name(&p.task_id).await? != output::file_name(&path)? {
+            return Err(live_error("recording audio binding changed").into());
+        }
+        Some(LiveMember {
+            lease: TempFileGuard::acquire(&path, &p.task_id).await?,
+            path,
+        })
+    } else {
+        None
+    };
+    let files = LiveFiles {
+        video,
+        intent,
+        audio,
+    };
+    let _reserved = files.reserve(&p.db, &p.task_id, false).await?;
+    let run = Run {
+        plan: state.plan,
+        generation: u64::try_from(p.spawn_gen).map_err(std::io::Error::other)?,
+    };
+    let phase = state.state;
+    let parent = state.parent;
+    let stop = discard.clone();
+    let files = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let intent = files.intent.pin(true)?;
+        let video = files.video.pin(true)?;
+        let audio = files.audio.as_ref().map(|m| m.pin(true)).transpose()?;
+        if intent.parent_id() != parent
+            || video.parent_id() != parent
+            || audio.as_ref().is_some_and(|a| a.parent_id() != parent)
+        {
+            return Err(live_error("recording parent changed"));
+        }
+        let mut host = Host::new(
+            run,
+            phase,
+            intent,
+            Pair {
+                primary: video,
+                secondary: audio,
+            },
+            move |_, _| {
+                if stop.is_cancelled() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+        )?;
+        match volume::reopen(&mut host, run)? {
+            Reopened::ConfirmSeal(actual) if actual == point => {}
+            Reopened::Local(local) => local.require_exact_inputs()?,
+            Reopened::Propose(delivery) | Reopened::Committed(delivery) => {
+                return Err(std::io::Error::other(format!(
+                    "recording operation {} requires delivery recovery",
+                    delivery.checkpoint.plan.operation
+                )));
+            }
+            _ => return Err(live_error("unexpected local recording phase")),
+        }
+        if matches!(phase, Recorded::Sealing(_))
+            && (files.video.path.metadata()?.len() != point.tracks.primary.bytes
+                || files
+                    .audio
+                    .as_ref()
+                    .map(|m| m.path.metadata().map(|s| s.len()))
+                    .transpose()?
+                    != point.tracks.secondary.map(|p| p.bytes))
+        {
+            return Err(live_error("recording exceeds sealed bounds"));
+        }
+        Ok(files)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    if matches!(phase, Recorded::Sealing(_)) {
+        state.state = Recorded::Sealed(point);
+        let value = format!(
+            "{LIVE_STATE}{}",
+            serde_json::to_string(&state).map_err(std::io::Error::other)?
+        );
+        p.db.recording_checkpoint(&key, Some(&saved), &value)
+            .await?;
+        saved = value;
+    }
+    MediaFile::verify(&files.video.lease, &temp_path).await?;
+    let downloaded_bytes =
+        i64::try_from(point.tracks.primary.bytes).map_err(std::io::Error::other)?;
+    let audio_bytes = i64::try_from(point.tracks.secondary.map_or(0, |p| p.bytes))
+        .map_err(std::io::Error::other)?;
+    let audio = match &files.audio {
+        Some(track) => {
+            Some(output::AudioTrack::written(&track.lease, &track.path, audio_bytes).await?)
+        }
+        None => None,
+    };
+    finalize_recording(
+        p,
+        FinalizeInput {
+            temp_path,
+            dest_path,
+            save_dir,
+            audio,
+            ffmpeg,
+            actual_name: state.name.clone(),
+            is_fmp4: state.fmp4,
+            journal: Some(Box::new(LiveJournal { key, saved, state })),
+            downloaded_bytes,
+            audio_bytes,
+        },
+        discard,
+    )
+    .await
+}
+
+struct LiveSession {
+    tx: tokio::sync::mpsc::Sender<LiveCommand>,
+    policy: tokio::sync::oneshot::Sender<SealPolicy>,
+    worker: tokio::task::JoinHandle<std::io::Result<Option<Box<LiveJournal>>>>,
+}
+
+impl LiveSession {
+    async fn preserve(self) -> std::io::Result<()> {
+        drop(self.tx);
+        self.worker.await.map_err(std::io::Error::other)??;
+        Ok(())
+    }
+
+    async fn seal(self, policy: SealPolicy) -> std::io::Result<Box<LiveJournal>> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let policy = self.policy.send(policy);
+        let sent = self.tx.send(LiveCommand::Seal { reply }).await;
+        drop(self.tx);
+        let journal = self.worker.await.map_err(std::io::Error::other)??;
+        policy.map_err(|_| live_error("recording policy receiver stopped"))?;
+        sent.map_err(|_| live_error("recording writer stopped before seal"))?;
+        result.await.map_err(std::io::Error::other)??;
+        journal.ok_or_else(|| live_error("missing sealed recording"))
+    }
+}
+
 struct LiveTemp {
-    file: File,
+    tx: tokio::sync::mpsc::Sender<LiveCommand>,
+    audio: bool,
     /// 已完整落盘的字节数。
     bytes: i64,
     /// 已录分片数(检查点 idx 字段)。
@@ -4056,97 +4355,261 @@ struct LiveTemp {
     next_seq: Option<u64>,
 }
 
-struct LiveTempSpec<'a> {
-    is_resume: bool,
-    temp_path: &'a Path,
-    resume_key: &'a str,
-    /// 写入检查点的变体 / 音轨标识。
-    tag: Option<&'a str>,
-    /// `true`:续传要求检查点标识与 `tag` 一致(音轨);视频的变体匹配由调用方
-    /// 经 `abandon` 表达(清单签名轮换时标识可能不同但仍是同一画质)。
-    strict_tag: bool,
-    abandon: bool,
-    /// 从头录制时写入零进度检查点用的序号。
-    first_sequence: u64,
+impl LiveTemp {
+    fn from_cursor(
+        tx: &tokio::sync::mpsc::Sender<LiveCommand>,
+        audio: bool,
+        cursor: &str,
+        bytes: u64,
+    ) -> std::io::Result<Self> {
+        let (recorded, saved, next_seq) = parse_resume_checkpoint(cursor);
+        if u64::try_from(saved).ok() != Some(bytes)
+            || next_seq.is_none()
+            || (recorded == 0) != (bytes == 0)
+        {
+            return Err(live_error("recording cursor differs from durable prefix"));
+        }
+        Ok(Self {
+            tx: tx.clone(),
+            audio,
+            bytes: saved,
+            recorded,
+            next_seq,
+        })
+    }
+
+    async fn append(
+        &self,
+        offset: i64,
+        init: Option<Vec<u8>>,
+        data: Vec<u8>,
+        cursor: String,
+    ) -> std::io::Result<()> {
+        if !data.is_empty() {
+            crate::recording::session::validate_unit(&data)?;
+        }
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LiveCommand::Packet {
+                audio: self.audio,
+                offset: u64::try_from(offset).map_err(std::io::Error::other)?,
+                init,
+                data,
+                cursor,
+                reply,
+            })
+            .await
+            .map_err(|_| live_error("recording writer unavailable"))?;
+        result.await.map_err(std::io::Error::other)?
+    }
 }
 
-/// 打开直播录制的 temp 文件。
-///
-/// 直播检查点沿用点播格式 `idx:bytes:seq[:tag]`,其中 `idx` = 已录分片数,`seq` = 下一个
-/// 期望序号。续传时截断到最后一次完整落盘的字节边界并追加;期望序号仍在播放列表窗口内
-/// 则无缝接上,否则按序号跳跃记 warning 并从窗口首段继续(停机期间的内容无法补录)。
-async fn open_live_temp(
-    db: &crate::db::Db,
-    spec: LiveTempSpec<'_>,
-) -> Result<LiveTemp, DownloadError> {
-    output::ensure_parent(spec.temp_path).await?;
-    let saved = if spec.is_resume {
-        db.get_config(spec.resume_key).await?
-    } else {
-        db.delete_config(spec.resume_key).await?;
-        None
-    };
-    let (saved_idx, saved_bytes, saved_seq) = saved
-        .as_deref()
-        .map(parse_resume_checkpoint)
-        .unwrap_or((0, 0, None));
-    let tag_matches = !spec.strict_tag
-        || saved
-            .as_deref()
-            .and_then(parse_checkpoint_variant)
-            .is_some_and(|v| spec.tag == Some(v.encode().as_str()));
-    let file_size = tokio::fs::metadata(spec.temp_path)
-        .await
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
-    let resume_seq = if !spec.abandon
-        && !saved.as_deref().is_some_and(resume::has_vod_proof)
-        && tag_matches
-        && saved_idx > 0
-        && saved_bytes > 0
-        && file_size >= saved_bytes
-    {
-        saved_seq
-    } else {
-        None
-    };
+struct LiveStart {
+    generation: u64,
+    db: crate::db::Db,
+    key: String,
+    files: LiveFiles,
+    name: String,
+    fmp4: bool,
+    video: String,
+    audio: Option<String>,
+    discard: CancellationToken,
+}
 
-    match resume_seq {
-        Some(next_seq) => {
-            if saved_bytes < file_size {
-                let truncate_file = OpenOptions::new().write(true).open(spec.temp_path).await?;
-                truncate_file.set_len(saved_bytes as u64).await?;
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(spec.temp_path)
-                .await?;
-            Ok(LiveTemp {
-                file,
-                bytes: saved_bytes,
-                recorded: saved_idx,
-                next_seq: Some(next_seq),
-            })
+fn live_id(value: &str) -> u128 {
+    use sha2::{Digest, Sha256};
+    let mut id = [0; 16];
+    id.copy_from_slice(&Sha256::digest(value.as_bytes())[..16]);
+    u128::from_le_bytes(id)
+}
+
+impl LiveStart {
+    async fn start(self) -> Result<(LiveSession, LiveTemp, Option<LiveTemp>), DownloadError> {
+        let mut saved = self.db.get_config(&self.key).await?;
+        let previous = saved.as_deref().map(decode_live).transpose()?.flatten();
+        if saved.is_some() && previous.is_none() {
+            return Err(live_error("unverified legacy recording needs reconciliation").into());
         }
-        None => {
-            db.set_config(
-                spec.resume_key,
-                &format_resume_checkpoint(0, 0, spec.first_sequence, spec.tag),
-            )
+        // Claim the entire group before creating a single file or repairing a tail.
+        // Keep the short publication gate out of prefix hashing and subsequent IO.
+        let task = self
+            .key
+            .strip_prefix("hls_resume_")
+            .ok_or_else(|| live_error("invalid recording key"))?;
+        let protections = self
+            .files
+            .reserve(&self.db, task, previous.is_none())
             .await?;
-            Ok(LiveTemp {
-                file: File::create(spec.temp_path).await?,
-                bytes: 0,
-                recorded: 0,
-                next_seq: None,
-            })
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let (opened, tracks) = tokio::sync::oneshot::channel();
+        let sender = tx.clone();
+        let (policy, mut seal_policy) = tokio::sync::oneshot::channel::<SealPolicy>();
+        let worker = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            use volume::{Pair, Plan, Recorded, Run, Stream, host::Host};
+            let existing = previous.is_some();
+            let files = self.files;
+            let intent = files.intent.pin(existing)?;
+            let video = files.video.pin(existing)?;
+            let audio = files.audio.as_ref().map(|m| m.pin(existing)).transpose()?;
+            let parent = intent.parent_id();
+            if video.parent_id() != parent
+                || audio.as_ref().is_some_and(|m| m.parent_id() != parent)
+            {
+                return Err(live_error("recording parent changed"));
+            }
+            let mut state = previous.unwrap_or_else(|| LiveState {
+                validated_units: true,
+                decision: None,
+                name: self.name.clone(),
+                fmp4: self.fmp4,
+                parent,
+                plan: Plan {
+                    task: live_id(&self.key),
+                    session: uuid::Uuid::new_v4().as_u128(),
+                    revision: 1,
+                    volume: 1,
+                    operation: uuid::Uuid::new_v4().as_u128(),
+                    intent: intent.id(),
+                    tracks: Pair {
+                        primary: Stream {
+                            member: video.id(),
+                            epoch: 1,
+                        },
+                        secondary: audio.as_ref().map(|a| Stream {
+                            member: a.id(),
+                            epoch: 1,
+                        }),
+                    },
+                    targets: Pair {
+                        primary: live_id(&self.name),
+                        secondary: self
+                            .audio
+                            .as_ref()
+                            .map(|_| live_id(&format!("audio:{}", self.name))),
+                    },
+                },
+                state: Recorded::Allocated,
+                video: self.video,
+                audio: self.audio.clone(),
+            });
+            if !state.validated_units
+                || state.name != self.name
+                || state.plan.task != live_id(&self.key)
+                || state.parent != parent
+                || state.fmp4 != self.fmp4
+                || state.audio.as_deref().and_then(parse_checkpoint_variant)
+                    != self.audio.as_deref().and_then(parse_checkpoint_variant)
+            {
+                return Err(live_error("recording session identity changed"));
+            }
+            let run = Run {
+                plan: state.plan,
+                generation: self.generation,
+            };
+            let mut host = Host::new(
+                run,
+                state.state,
+                intent,
+                Pair {
+                    primary: video,
+                    secondary: audio,
+                },
+                move |_, _| {
+                    let _leases = (&files, &protections);
+                    if self.discard.is_cancelled() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    Ok(())
+                },
+            )?;
+            let (v, a) = match state.state {
+                Recorded::Allocated => (0, state.audio.as_ref().map(|_| 0)),
+                Recorded::Capturing(p) => {
+                    (p.tracks.primary.bytes, p.tracks.secondary.map(|a| a.bytes))
+                }
+                _ => return Err(live_error("sealed recording cannot accept packets")),
+            };
+            let video = LiveTemp::from_cursor(&sender, false, &state.video, v)?;
+            let audio = state
+                .audio
+                .as_deref()
+                .zip(a)
+                .map(|(c, b)| LiveTemp::from_cursor(&sender, true, c, b))
+                .transpose()?;
+            drop(sender);
+            opened
+                .send((video, audio))
+                .map_err(|_| std::io::ErrorKind::Interrupted)?;
+            let mut persist = |old, next, change: Option<(bool, String)>| -> std::io::Result<()> {
+                if state.state != old {
+                    return Err(live_error("recording revision changed"));
+                }
+                if let Some((audio, cursor)) = change {
+                    if audio {
+                        state.audio = Some(cursor);
+                    } else {
+                        state.video = cursor;
+                    }
+                }
+                if let Recorded::Sealing(point) = next {
+                    let policy = seal_policy.try_recv().map_err(std::io::Error::other)?;
+                    state.decision = Some(Decision::freeze(
+                        point,
+                        policy.source,
+                        policy.global,
+                        policy.ffmpeg,
+                        policy.plugin,
+                    )?);
+                }
+                state.state = next;
+                let mut value = String::from(LIVE_STATE);
+                value.push_str(&serde_json::to_string(&state)?);
+                runtime
+                    .block_on(
+                        self.db
+                            .recording_checkpoint(&self.key, saved.as_deref(), &value),
+                    )
+                    .map_err(std::io::Error::other)?;
+                saved = Some(value);
+                Ok(())
+            };
+            if !existing {
+                persist(Recorded::Allocated, Recorded::Allocated, None)?;
+            }
+            volume::drive(&mut host, run, rx, ready, persist)?;
+            if !matches!(state.state, Recorded::Sealed(_)) {
+                return Ok(None);
+            }
+            let saved = saved.ok_or_else(|| live_error("missing durable recording seal"))?;
+            Ok(Some(Box::new(LiveJournal {
+                key: self.key,
+                saved,
+                state,
+            })))
+        });
+        let Ok((video, audio)) = tracks.await else {
+            worker.await.map_err(std::io::Error::other)??;
+            return Err(live_error("recording files unavailable").into());
+        };
+        if let Err(error) = wait
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result)
+        {
+            drop((video, audio, tx));
+            worker.await.map_err(std::io::Error::other)??;
+            return Err(error.into());
         }
+        Ok((LiveSession { tx, policy, worker }, video, audio))
     }
 }
 
 /// 一条直播轨道(视频或独立音轨)的录制句柄(拥有所有权,供 `tokio::spawn`)。
 struct LiveRun {
+    wait: Arc<RecordingWait>,
+    reconnect: Arc<crate::recording::store::Reconnect>,
     /// 日志 / 活动里的轨道名("视频" / "音频")。
     label: &'static str,
     client: Client,
@@ -4170,7 +4633,6 @@ struct LiveRun {
     written: Arc<AtomicI64>,
     concurrency: usize,
     temp: LiveTemp,
-    resume_key: String,
     tag: Option<String>,
     /// `Some(另一轨字节数)`:本轨按 [`DB_SAVE_INTERVAL_SECS`] 把两轨合计字节数落库(视频轨负责)。
     persist_with: Option<Arc<AtomicI64>>,
@@ -4192,40 +4654,33 @@ enum LiveEnd {
 }
 
 struct LiveOutcome {
+    recorded: usize,
     bytes: i64,
     end: LiveEnd,
 }
 
-/// 追加写入(可选 init 段 + 媒体段),返回写入字节数;任一步失败都回退到写入前的长度。
-/// 限速已在读取 body 时生效,这里整块追加。
-async fn append_live_chunks(
-    file: &mut File,
-    init: Option<&[u8]>,
-    data: &[u8],
-    start_pos: i64,
-) -> Result<i64, DownloadError> {
-    let mut written = 0i64;
-    let mut write_result: Result<(), std::io::Error> = Ok(());
-    for chunk in init.into_iter().chain(std::iter::once(data)) {
-        if let Err(e) = file.write_all(chunk).await {
-            write_result = Err(e);
-            break;
-        }
-        written += chunk.len() as i64;
-    }
-    if let Err(e) = write_result {
-        // 与点播 writer 一致:回退到写入前的长度,避免半截数据污染续传;回退失败
-        // 仅记录,不掩盖原始写入错误。
-        if let Err(trunc_err) = file.set_len(start_pos as u64).await {
-            log_info!(
-                "[hls] live rollback set_len({}) failed: {}",
-                start_pos,
-                trunc_err
-            );
-        }
-        return Err(write_failure(e));
-    }
-    Ok(written)
+fn live_disposition(
+    video: &LiveOutcome,
+    audio: Option<&LiveOutcome>,
+    discard: bool,
+) -> Disposition {
+    let end = if discard {
+        End::Preserve
+    } else if matches!(video.end, LiveEnd::GaveUp(_))
+        || audio.is_some_and(|a| matches!(a.end, LiveEnd::GaveUp(_)))
+    {
+        End::OutageExhausted
+    } else if matches!(video.end, LiveEnd::Stopped) {
+        End::UserSave
+    } else {
+        End::Natural
+    };
+    let media = match (video.recorded != 0, audio.map(|a| a.recorded != 0)) {
+        (true, None | Some(true)) => Media::Deliverable,
+        (false, None | Some(false)) => Media::Empty,
+        _ => Media::MissingRequiredTrack,
+    };
+    disposition(end, media)
 }
 
 /// 需要写入 `seg` 的 EXT-X-MAP init 段而缓存里没有时拉取并缓存(只保留最新一份)。
@@ -4260,31 +4715,73 @@ async fn ensure_live_init(
     Ok(())
 }
 
+struct LivePollTiming {
+    timeout: Duration,
+    retry_delay: Duration,
+}
+
+fn playlist_transport_interrupted(error: &DownloadError) -> bool {
+    use crate::net_failure::{NetFailure, classify_download_error};
+
+    match error {
+        DownloadError::Request(source) => {
+            source.status().is_none()
+                && (source.is_connect()
+                    || source.is_timeout()
+                    || source.is_body()
+                    || source.is_request())
+        }
+        DownloadError::Other(_) => matches!(
+            classify_download_error(error),
+            Some(NetFailure::Timeout | NetFailure::ConnectTimeout)
+        ),
+        _ => false,
+    }
+}
+
 /// 重新拉取直播播放列表,按现有重试退避(`MAX_RETRIES` 次,指数延迟);用尽则放弃。
 async fn refetch_live_playlist(
     shared: &SegmentShared,
-    root_ctx: &HlsRequestCtx<'_>,
+    reconnect: &crate::recording::store::Reconnect,
+    clock: &TrackWait,
     label: &str,
-) -> Result<LivePlaylist, LiveEnd> {
+    timing: LivePollTiming,
+) -> Result<(LivePlaylist, bool), LiveEnd> {
+    let root_ctx = shared.ctx();
+    let mut reopened = false;
     let mut attempts = 0u32;
     loop {
-        let error = match parse_m3u8(
-            &shared.client,
-            &shared.playlist_url,
-            root_ctx,
-            &shared.cancel,
-        )
-        .await
-        {
-            Ok(fetched) => match LivePlaylist::from_fetched(fetched) {
-                Ok(playlist) => return Ok(playlist),
-                Err(error) => error,
+        let epoch = reconnect.epoch().await;
+        let response = tokio::select! {
+            biased;
+            _ = shared.cancel.cancelled() => return Err(LiveEnd::Stopped),
+            result = clock.remote(async {
+                root_ctx
+                    .fetch_with_timeout(
+                        &shared.client,
+                        &shared.playlist_url,
+                        &shared.cancel,
+                        read_small,
+                        timing.timeout,
+                    )
+                    .await
+                    .map(|body| body.playlist())
+            }) => result.map_err(|error| LiveEnd::GaveUp(error.to_string()))?,
+        };
+        // Only transport failures can spend a reconnect, never parser diagnostics.
+        let (error, broken) = match response {
+            Ok(fetched) => match fetched.and_then(LivePlaylist::from_fetched) {
+                Ok(playlist) => return Ok((playlist, reopened)),
+                Err(error) => (error, false),
             },
             Err(RequestFailure::Retryable(DownloadError::Cancelled)) => {
                 return Err(LiveEnd::Stopped);
             }
             Err(RequestFailure::Fatal(error)) => return Err(LiveEnd::GaveUp(error.to_string())),
-            Err(RequestFailure::Retryable(error)) => error,
+            Err(RequestFailure::Retryable(error)) => {
+                let broken = playlist_transport_interrupted(&error);
+                (error, broken)
+            }
         };
         attempts += 1;
         if attempts >= MAX_RETRIES {
@@ -4314,10 +4811,37 @@ async fn refetch_live_playlist(
         {
             crate::log_error!("[task-activity] failed to persist retry: {}", journal_error);
         }
-        let delay = RETRY_BASE_DELAY * 2u32.saturating_pow(attempts - 1);
+        if shared.cancel.is_cancelled() {
+            return Err(LiveEnd::Stopped);
+        }
+        if broken {
+            clock
+                .interrupted()
+                .map_err(|e| LiveEnd::GaveUp(e.to_string()))?;
+        }
+        let delay = timing.retry_delay * 2u32.saturating_pow(attempts - 1);
         tokio::select! {
+            biased;
             _ = shared.cancel.cancelled() => return Err(LiveEnd::Stopped),
-            _ = tokio::time::sleep(delay) => {}
+            result = clock.remote(tokio::time::sleep(delay)) => {
+                result.map_err(|error| LiveEnd::GaveUp(error.to_string()))?;
+            }
+        }
+        if shared.cancel.is_cancelled() {
+            return Err(LiveEnd::Stopped);
+        }
+        // A returned HTTP status or invalid playlist is a bounded poll retry,
+        // not a broken transport shared by the two tracks.
+        if broken {
+            clock
+                .local(reconnect.debit(&shared.db, &shared.task_id, epoch))
+                .await
+                .map_err(|error| LiveEnd::GaveUp(error.to_string()))?
+                .map_err(|error| LiveEnd::GaveUp(format!("recording reconnect: {error:#}")))?;
+            clock
+                .attempt_started()
+                .map_err(|e| LiveEnd::GaveUp(e.to_string()))?;
+            reopened = true;
         }
     }
 }
@@ -4331,6 +4855,8 @@ async fn refetch_live_playlist(
 /// 检查点原样保留,可续传)。
 async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
     let LiveRun {
+        wait,
+        reconnect,
         label,
         client,
         spec,
@@ -4346,7 +4872,6 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
         written,
         concurrency,
         temp,
-        resume_key,
         tag,
         persist_with,
         interceptor,
@@ -4354,24 +4879,25 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
         track,
         notes,
     } = run;
-    let LiveTemp {
-        mut file,
-        bytes: mut written_bytes,
-        mut recorded,
-        mut next_seq,
-    } = temp;
-    written.store(written_bytes, Ordering::Relaxed);
-
-    // 播放列表请求沿用首次解析时的上下文(以用户 URL 为源站基准)。
-    let root_ctx = HlsRequestCtx {
-        spec: &spec,
-        header_origin_url: &header_origin_url,
+    let limits = WaitLimits::for_cadence(live_poll_interval(playlist.target_duration));
+    let role = if temp.audio {
+        Track::Secondary
+    } else {
+        Track::Primary
     };
+    let clock = wait.track(role, limits.first_media, limits.stall);
+    clock.attempt_started().map_err(std::io::Error::other)?;
+    let mut meter = meter;
+    meter.wait = Some(clock.clone());
+    let mut epoch = 1u64;
+    let mut ingress = TrackIngress::connect(epoch, temp.bytes, temp.recorded, temp.next_seq)?;
+    written.store(ingress.bytes(), Ordering::Relaxed);
+
     let shared = Arc::new(SegmentShared {
         client,
-        spec: Arc::clone(&spec),
+        spec,
         playlist_url,
-        header_origin_url: header_origin_url.clone(),
+        header_origin_url,
         cancel: cancel.clone(),
         task_id: task_id.clone(),
         key_cache,
@@ -4397,26 +4923,16 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             break LiveEnd::Stopped;
         }
 
-        let mut plan =
-            plan_live_segments(next_seq, playlist.media_sequence, playlist.segments.len());
+        let next_seq = ingress.next_seq();
+        let plan = plan_live_segments(next_seq, playlist.media_sequence, playlist.segments.len());
         if plan.regressed {
             regressions += 1;
             if regressions >= MAX_RETRIES {
-                record_task_warning(
-                    &db,
-                    sink.as_ref(),
-                    &task_id,
-                    format!(
-                        "HLS {label}直播播放列表序号回退（当前 {}，已录至 {}），按新序号重新开始录制",
-                        playlist.media_sequence,
-                        next_seq.unwrap_or_default()
-                    ),
-                )
-                .await;
-                next_seq = Some(playlist.media_sequence);
-                plan =
-                    plan_live_segments(next_seq, playlist.media_sequence, playlist.segments.len());
-                regressions = 0;
+                break LiveEnd::GaveUp(format!(
+                    "HLS {label}直播播放列表序号回退（当前 {}，已录至 {}），无法确认连续性",
+                    playlist.media_sequence,
+                    next_seq.unwrap_or_default()
+                ));
             }
         } else {
             regressions = 0;
@@ -4496,15 +5012,29 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             }))
             .buffered(concurrency)
         );
-        while let Some((seg_idx, sequence, result)) = results.next().await {
+        loop {
+            let (seg_idx, sequence, result) = match clock.remote(results.next()).await {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(error) => break 'record LiveEnd::GaveUp(error.to_string()),
+            };
             let seg = &playlist.segments[seg_idx];
             let current_map: Option<MapKey> =
                 seg.map.as_ref().map(|m| (m.uri.clone(), m.byte_range));
 
             let prepared = match result {
-                Ok(data) => ensure_live_init(&shared, seg, last_map.as_ref(), &mut init_cache)
+                Ok(data) => match clock
+                    .remote(ensure_live_init(
+                        &shared,
+                        seg,
+                        last_map.as_ref(),
+                        &mut init_cache,
+                    ))
                     .await
-                    .map(|()| data),
+                {
+                    Ok(result) => result.map(|()| data),
+                    Err(error) => break 'record LiveEnd::GaveUp(error.to_string()),
+                },
                 Err(error) => Err(error),
             };
             let data = match prepared {
@@ -4518,7 +5048,6 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
                 }
                 Err(RequestFailure::Retryable(error)) => {
                     // 该分片(或其 init 段)重试用尽:跳过并继续,避免一个坏分片毁掉整场录制。
-                    next_seq = Some(sequence + 1);
                     failures += 1;
                     record_task_warning(
                         &db,
@@ -4552,21 +5081,30 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             } else {
                 None
             };
-            let chunk_len = append_live_chunks(&mut file, init, &data, written_bytes).await?;
+            let init_len = init.map_or(0, <[u8]>::len);
+            let pending = if ingress.next_seq().is_some_and(|n| n < sequence) {
+                ingress.prepare_after_gap(epoch, sequence, init_len, data.len())?
+            } else {
+                ingress.prepare(epoch, sequence, init_len, data.len())?
+            };
+            let written_bytes = pending.bytes();
+            let next = format_resume_checkpoint(
+                pending.recorded(),
+                written_bytes,
+                pending.next_seq(),
+                tag.as_deref(),
+            );
+            let local = clock.local_begin().map_err(std::io::Error::other)?;
+            temp.append(pending.offset(), init.map(<[u8]>::to_vec), data, next)
+                .await?;
+            pending.confirm();
+            written.store(written_bytes, Ordering::Relaxed);
             if init.is_some() {
                 last_map = current_map;
             }
-            written_bytes += chunk_len;
-            recorded += 1;
-            next_seq = Some(sequence + 1);
-            written.store(written_bytes, Ordering::Relaxed);
-
-            file.flush().await?;
-            db.set_config(
-                &resume_key,
-                &format_resume_checkpoint(recorded, written_bytes, sequence + 1, tag.as_deref()),
-            )
-            .await?;
+            if let Err(error) = local.finish().and_then(|()| clock.new_media()) {
+                break 'record LiveEnd::GaveUp(error.to_string());
+            }
             if let Some(other) = &persist_with
                 && last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS
             {
@@ -4579,16 +5117,21 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
 
         // 被插件丢弃的分片永远不会进入写入循环,游标因此不会越过它们:本轮窗口内
         // 已处理完毕(下载 / 丢弃 / 跳过),下一轮不得重新计划。
-        if let (false, Some(last)) = (dropped.is_empty(), playlist.segments.last()) {
-            let advanced = last.sequence.saturating_add(1);
-            if next_seq.is_none_or(|n| n < advanced) {
-                next_seq = Some(advanced);
-                db.set_config(
-                    &resume_key,
-                    &format_resume_checkpoint(recorded, written_bytes, advanced, tag.as_deref()),
-                )
-                .await?;
-            }
+        if let (false, Some(last)) = (dropped.is_empty(), playlist.segments.last())
+            && ingress.next_seq().is_none_or(|n| n <= last.sequence)
+        {
+            let pending = ingress.skip(epoch, last.sequence)?;
+            let next = format_resume_checkpoint(
+                pending.recorded(),
+                pending.bytes(),
+                pending.next_seq(),
+                tag.as_deref(),
+            );
+            clock
+                .local(temp.append(pending.offset(), None, Vec::new(), next))
+                .await
+                .map_err(std::io::Error::other)??;
+            pending.confirm();
         }
 
         if !playlist.live {
@@ -4599,15 +5142,33 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             .max(LIVE_POLL_FLOOR);
         tokio::select! {
             _ = cancel.cancelled() => break LiveEnd::Stopped,
-            _ = tokio::time::sleep(wait) => {}
+            result = clock.remote(tokio::time::sleep(wait)) => {
+                if let Err(error) = result {
+                    break LiveEnd::GaveUp(error.to_string());
+                }
+            }
         }
-        match refetch_live_playlist(&shared, &root_ctx, label).await {
-            Ok(next) => playlist = next,
+        let timing = LivePollTiming {
+            timeout: SMALL_REQUEST_TIMEOUT,
+            retry_delay: RETRY_BASE_DELAY,
+        };
+        match refetch_live_playlist(&shared, &reconnect, &clock, label, timing).await {
+            Ok((next, reopened)) => {
+                if reopened {
+                    epoch = epoch
+                        .checked_add(1)
+                        .ok_or_else(|| live_error("track epoch exhausted"))?;
+                    ingress.reconnect(epoch)?;
+                }
+                playlist = next;
+            }
             Err(end) => break end,
         }
     };
 
-    file.flush().await.map_err(write_failure)?;
+    let recorded = ingress.recorded();
+    let written_bytes = ingress.bytes();
+    ingress.finish(epoch)?;
     tracing::info!(
         %task_id,
         track = label,
@@ -4622,6 +5183,7 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
         "HLS live track recording ended"
     );
     Ok(LiveOutcome {
+        recorded,
         bytes: written_bytes,
         end,
     })
@@ -4691,7 +5253,7 @@ fn spawn_progress_sampler(
 }
 
 /// 直播录制所需的全部事实(由 `run_hls_download_inner` 在创建 temp 文件前收集)。
-struct LiveRecording {
+struct LiveRecording<'a> {
     segments: Vec<HlsSegment>,
     media_sequence: u64,
     target_duration: u64,
@@ -4699,9 +5261,9 @@ struct LiveRecording {
     is_fmp4: bool,
     playlist_raw: bytes::Bytes,
     variant_tag: Option<String>,
-    abandon_resume: bool,
     replacing: bool,
-    audio: Option<AudioTrack>,
+    audio: Option<(AudioTrack, &'a TempFileGuard)>,
+    video_lease: &'a TempFileGuard,
     ffmpeg: Option<PathBuf>,
     temp_path: PathBuf,
     dest_path: PathBuf,
@@ -4727,8 +5289,26 @@ async fn persist_live_progress(p: &DownloadParams, bytes: i64) {
 /// 意义(断点之后的内容已经过去了)。只有一个字节都没录到时才按取消 / 失败上报。
 /// 写盘 / 落库失败仍是任务错误,temp 与检查点保留,恢复时从检查点追加。
 async fn run_live_recording(
+    p: &mut DownloadParams,
+    rec: LiveRecording<'_>,
+    discard: &CancellationToken,
+) -> Result<(i64, Arc<Path>), DownloadError> {
+    if p.db.has_worker_claim() {
+        return record_with_worker(p, rec, discard).await;
+    }
+    // Direct HLS callers have no actor to claim or retire the recording.
+    let generation = u64::try_from(p.spawn_gen).map_err(std::io::Error::other)?;
+    let worker = p.db.claim_run(&p.task_id, generation).await?;
+    let original = std::mem::replace(&mut p.db, worker);
+    let result = record_with_worker(p, rec, discard).await;
+    let worker = std::mem::replace(&mut p.db, original);
+    worker.release_run().await?;
+    result
+}
+
+async fn record_with_worker(
     p: &DownloadParams,
-    rec: LiveRecording,
+    rec: LiveRecording<'_>,
     discard: &CancellationToken,
 ) -> Result<(i64, Arc<Path>), DownloadError> {
     let LiveRecording {
@@ -4739,9 +5319,9 @@ async fn run_live_recording(
         is_fmp4,
         playlist_raw,
         variant_tag,
-        abandon_resume,
         replacing,
         audio,
+        video_lease,
         ffmpeg,
         temp_path,
         dest_path,
@@ -4763,45 +5343,52 @@ async fn run_live_recording(
     );
     let task_ctx = crate::intercept::ctx::task_ctx(p, ProtocolKind::Hls);
     let notes = ActivityNotes::of(p);
-    let video_temp = open_live_temp(
-        &p.db,
-        LiveTempSpec {
-            is_resume: p.is_resume,
-            temp_path: &temp_path,
-            resume_key: &resume_key,
-            tag: variant_tag.as_deref(),
-            strict_tag: false,
-            // A rolling playlist cannot attest to the already recorded window.
-            abandon: abandon_resume || replacing,
-            first_sequence: media_sequence,
+    let reconnect = Arc::new(crate::recording::store::Reconnect::start(&p.db, &p.task_id).await?);
+    let intent = live_intent(&temp_path, &actual_name, &p.task_id).await?;
+    let files = LiveFiles {
+        intent,
+        video: LiveMember {
+            path: temp_path.clone(),
+            lease: video_lease.clone(),
         },
-    )
-    .await?;
-    let audio_parts = match audio {
-        Some(track) => {
-            let temp = open_live_temp(
-                &p.db,
-                LiveTempSpec {
-                    is_resume: p.is_resume,
-                    temp_path: &track.temp_path,
-                    resume_key: &track.resume_key,
-                    tag: Some(&track.tag),
-                    strict_tag: true,
-                    abandon: replacing,
-                    first_sequence: track.media_sequence,
-                },
-            )
-            .await?;
-            Some((track, temp))
-        }
-        None => None,
+        audio: audio.as_ref().map(|(t, l)| LiveMember {
+            path: t.temp_path.clone(),
+            lease: (*l).clone(),
+        }),
     };
-    let audio_temp_path = audio_parts.as_ref().map(|(t, _)| t.temp_path.clone());
+    let (session, video_temp, audio_temp) = LiveStart {
+        generation: u64::try_from(p.spawn_gen).map_err(std::io::Error::other)?,
+        db: p.db.clone(),
+        key: resume_key,
+        files,
+        name: actual_name.clone(),
+        fmp4: is_fmp4,
+        video: format_resume_checkpoint(0, 0, media_sequence, variant_tag.as_deref()),
+        audio: audio
+            .as_ref()
+            .map(|(t, _)| format_resume_checkpoint(0, 0, t.media_sequence, Some(&t.tag))),
+        discard: discard.clone(),
+    }
+    .start()
+    .await?;
+    let audio_parts = audio.zip(audio_temp);
     let retained = video_temp.bytes + audio_parts.as_ref().map_or(0, |(_, temp)| temp.bytes);
-    begin_hls_transfer(p, &actual_name, replacing, retained, audio_parts.is_some()).await?;
+    if let Err(error) =
+        begin_hls_transfer(p, &actual_name, replacing, retained, audio_parts.is_some()).await
+    {
+        drop(video_temp);
+        drop(audio_parts);
+        session.preserve().await?;
+        return Err(error);
+    }
+    let cadence = audio_parts
+        .as_ref()
+        .and_then(|((track, _), _)| track.live_target)
+        .map_or(target_duration, |audio| audio.max(target_duration));
+    let wait = RecordingWait::new(WaitLimits::for_cadence(live_poll_interval(cadence)).outage);
 
     let key_cache: KeyCache = Arc::new(Mutex::new(HashMap::new()));
-    let meter = SegmentMeter::new(p.speed_limiter.clone());
+    let meter = SegmentMeter::with_counter(p.speed_limiter.clone(), p.db.received_meter());
     let video_written = Arc::new(AtomicI64::new(video_temp.bytes));
     let audio_written = Arc::new(AtomicI64::new(0));
     let mut sampler = spawn_progress_sampler(
@@ -4819,8 +5406,12 @@ async fn run_live_recording(
     // 由本函数单独取消它。音轨的真实错误升级为任务级取消(视频随之以"停止"收尾,
     // 最终以音轨错误为准),与点播一致。
     let audio_cancel = p.cancel_token.child_token();
-    let audio_handle = audio_parts.map(|(track, temp)| {
+    let audio_handle = audio_parts.map(|((track, lease), temp)| {
+        let lease = lease.clone();
+        let path = track.temp_path;
         let run = LiveRun {
+            wait: Arc::clone(&wait),
+            reconnect: Arc::clone(&reconnect),
             label: "音频",
             client: p.client.clone(),
             spec: Arc::clone(&spec),
@@ -4842,7 +5433,6 @@ async fn run_live_recording(
             written: Arc::clone(&audio_written),
             concurrency: concurrency.min(AUDIO_TRACK_MAX_CONCURRENCY),
             temp,
-            resume_key: track.resume_key,
             tag: Some(track.tag),
             persist_with: None,
             interceptor: Arc::clone(&p.interceptor),
@@ -4852,7 +5442,12 @@ async fn run_live_recording(
         };
         let parent = p.cancel_token.clone();
         tokio::spawn(async move {
-            let result = run_live_track(run).await;
+            let result = async {
+                let outcome = run_live_track(run).await?;
+                let audio = output::AudioTrack::written(&lease, &path, outcome.bytes).await?;
+                Ok::<_, DownloadError>((outcome, audio))
+            }
+            .await;
             if result.is_err() {
                 parent.cancel();
             }
@@ -4861,6 +5456,8 @@ async fn run_live_recording(
     });
 
     let video = run_live_track(LiveRun {
+        wait,
+        reconnect,
         label: "视频",
         client: p.client.clone(),
         spec,
@@ -4882,7 +5479,6 @@ async fn run_live_recording(
         written: Arc::clone(&video_written),
         concurrency,
         temp: video_temp,
-        resume_key: resume_key.clone(),
         tag: variant_tag,
         persist_with: Some(Arc::clone(&audio_written)),
         interceptor: Arc::clone(&p.interceptor),
@@ -4929,38 +5525,36 @@ async fn run_live_recording(
     {
         crate::logger::report_error("hls-download", "join_progress_sampler", &error);
     }
-    // 批删此时还未读取清理计划：只停止，不定稿或清盘。
-    if discard.is_cancelled() {
-        return Err(DownloadError::Cancelled);
-    }
-
     let total_so_far =
         video_written.load(Ordering::Relaxed) + audio_written.load(Ordering::Relaxed);
-    let video = match video {
-        Ok(outcome) => outcome,
+    let tracks = video.and_then(|video| Ok((video, audio_result.transpose()?)));
+    let (video, audio_outcome) = match tracks {
+        Ok(tracks) => tracks,
         Err(error) => {
+            session.preserve().await?;
             persist_live_progress(p, total_so_far).await;
             return Err(error);
         }
     };
-    let audio_outcome = match audio_result {
-        Some(Ok(outcome)) => Some(outcome),
-        Some(Err(error)) => {
-            persist_live_progress(p, total_so_far).await;
-            return Err(error);
-        }
-        None => None,
-    };
-
-    if video.bytes == 0 {
+    let audio_track = audio_outcome.as_ref().map(|(outcome, _)| outcome);
+    let decision = live_disposition(&video, audio_track, discard.is_cancelled());
+    if !matches!(decision, Disposition::Seal { .. }) {
+        session.preserve().await?;
         persist_live_progress(p, total_so_far).await;
-        return Err(match video.end {
-            LiveEnd::Stopped => DownloadError::Cancelled,
-            LiveEnd::GaveUp(message) => DownloadError::Other(message),
-            LiveEnd::EndList => {
-                DownloadError::Other("HLS 直播流结束时没有录到任何分片".to_string())
+        return Err(match decision {
+            Disposition::Preserve | Disposition::StoppedEmpty => DownloadError::Cancelled,
+            Disposition::MissingRequiredTrack => {
+                DownloadError::Other("required live track has no complete media".into())
             }
+            _ => match video.end {
+                LiveEnd::GaveUp(message) => DownloadError::Other(message),
+                _ => DownloadError::Other("HLS 直播流结束时没有录到任何分片".to_string()),
+            },
         });
+    }
+    if let Err(error) = MediaFile::verify(video_lease, &temp_path).await {
+        session.preserve().await?;
+        return Err(error.into());
     }
 
     match &video.end {
@@ -4981,8 +5575,8 @@ async fn run_live_recording(
         LiveEnd::EndList => {}
     }
 
-    let (audio_bytes, audio_temp_path) = match (audio_outcome, audio_temp_path) {
-        (Some(audio), Some(audio_temp)) => {
+    let (audio_bytes, audio) = match audio_outcome {
+        Some((audio, track)) => {
             if let LiveEnd::GaveUp(message) = &audio.end {
                 record_task_warning(
                     &p.db,
@@ -4992,47 +5586,29 @@ async fn run_live_recording(
                 )
                 .await;
             }
-            if audio.bytes > 0 {
-                (audio.bytes, Some(audio_temp))
-            } else {
-                // 音轨一个分片都没录到:丢弃空音轨,只出视频并留下 warning 活动。
-                record_task_warning(
-                    &p.db,
-                    p.sink.as_ref(),
-                    &p.task_id,
-                    "未能录到任何音频分片，输出仅含视频，输出文件可能没有声音",
-                )
-                .await;
-                if let Err(error) =
-                    output::remove_muxed_audio(&p.db, &p.task_id, &audio_temp, true).await
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-                if let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await {
-                    crate::logger::report_warning(
-                        "hls-download",
-                        "remove_audio_checkpoint",
-                        &error,
-                    );
-                }
-                (0, None)
-            }
+            (audio.bytes, Some(track))
         }
-        _ => (0, None),
+        None => (0, None),
     };
 
-    // 定稿期间的 ffmpeg mux / remux 不能沿用任务令牌:暂停 / 取消(= 停止并保存)时它已
-    // 取消,会让已录内容无法定稿。改用丢弃令牌——只有删除才会中断定稿。
+    let journal = session
+        .seal(SealPolicy {
+            source: recording_source(is_fmp4, &temp_path).await,
+            global: crate::media_output::OutputPlan::load(&p.db).await,
+            ffmpeg: ffmpeg.is_some(),
+            plugin: wants(p.interceptor.as_ref(), InterceptStage::Remux),
+        })
+        .await?;
     finalize_recording(
         p,
         FinalizeInput {
+            journal: Some(journal),
             temp_path,
             dest_path,
             save_dir,
-            audio_temp_path,
+            audio,
             ffmpeg,
             actual_name,
-            resume_key,
             is_fmp4,
             downloaded_bytes: video.bytes,
             audio_bytes,
@@ -5522,7 +6098,11 @@ async fn download_segment_as(
     if let (Some(track), Some(length)) = (transport.progress, declared_len) {
         track.announce(seg_idx, length);
     }
-    let raw_stream = resp.bytes_stream();
+    let raw_stream = resp.bytes_stream().inspect(|result| {
+        if let Ok(bytes) = result {
+            transport.meter.record(bytes.len());
+        }
+    });
     let mut stream = crate::downloader::maybe_decompress_stream(raw_stream, encoding);
 
     /// Maximum allowed size for a single HLS segment (256 MB).
@@ -6430,6 +7010,82 @@ v360.m3u8\n\
         Ok((address, release_tx))
     }
 
+    #[tokio::test]
+    async fn hls_receipt_cancellation_before_limiter_grant_settles_only_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::events::{EngineEvent, EventSink};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Events(Mutex<Vec<EngineEvent>>);
+        impl EventSink for Events {
+            fn emit(&self, event: EngineEvent) {
+                self.0.lock().expect("events").push(event);
+            }
+        }
+
+        let (addr, _) = static_server(vec![("/part.ts", b"0123456789".to_vec())]).await?;
+        let url = format!("http://{addr}/part.ts");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        db.insert_task("meter", &url, "part.ts", "/tmp", 1, 0, "", "", "", 1)
+            .await?;
+        let run = db.claim_run("meter", 1).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        run.bind_run_progress(tx.downgrade())?;
+        let sink = Arc::new(Events::default());
+        let reporter = tokio::spawn(
+            crate::download_manager::OrderedProgress::new(rx).report(db.clone(), sink.clone()),
+        );
+        let limiter = crate::speed_limiter::SpeedLimiter::new(1);
+        let meter = super::SegmentMeter::with_counter(limiter.clone(), run.received_meter());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let spec =
+            crate::downloader::DownloadSpec::new(crate::downloader::RequestSpec::empty_get());
+        let ctx = HlsRequestCtx {
+            spec: &spec,
+            header_origin_url: &url,
+        };
+        let transport = SegmentTransport {
+            client: &client,
+            ctx: &ctx,
+            cancel_token: &cancel,
+            meter: &meter,
+            progress: None,
+            header_timeout: Duration::from_secs(3),
+            idle_timeout: Duration::from_secs(3),
+        };
+        let download = super::download_segment_once(&transport, &url, None, 0);
+        let stop = async {
+            while limiter.throttle_waits() == 0 {
+                tokio::task::yield_now().await;
+            }
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(download, stop)
+        })
+        .await?;
+        assert!(matches!(
+            result,
+            Err(super::RequestFailure::Retryable(DownloadError::Cancelled))
+        ));
+        run.release_run().await?;
+        drop(tx);
+        reporter.await?;
+        assert_eq!(
+            db.load_task_by_id("meter")
+                .await?
+                .expect("task")
+                .downloaded_bytes,
+            0
+        );
+        assert!(matches!(sink.0.lock().expect("events").as_slice(),
+            [EngineEvent::TaskTransferred { task_id, bytes: 10 }] if task_id == "meter"));
+        Ok(())
+    }
+
     async fn stalled_segment_error(
         send_headers: bool,
     ) -> Result<String, Box<dyn std::error::Error>> {
@@ -6637,10 +7293,12 @@ v360.m3u8\n\
             segment_limit: 2,
             connection_cap: 0,
         };
+        let lease = super::TempFileGuard::acquire(temp_path, "t-audio").await?;
         let mut resume = super::prepare_audio_track(&run, is_resume, false).await?;
-        let file = resume.open(db, &run.track.resume_spec()).await?;
+        let partial = super::MediaFile::open(&lease, temp_path).await?;
+        let file = resume.start(db, &run.track.resume_spec(), partial).await?;
         written.resume(resume.bytes, resume.first_idx);
-        let total = super::run_audio_track(run, resume, file).await?;
+        let (total, _) = super::run_audio_track(run, resume, file).await?;
         Ok((total, written.written()))
     }
 
@@ -6659,7 +7317,7 @@ v360.m3u8\n\
         let dir = scratch_dir("audio_checkpoint_failure");
         let temp = dir.join("clip.audio.m4a.fdownloading");
         let url = crate::db::sqlite_url(&dir.join("checkpoint.db"));
-        let db = crate::db::Db::connect(&url).await?;
+        let (db, guard) = crate::db::Db::connect_exclusive(&url, &dir).await?;
         let pool = sqlx::AnyPool::connect(&url).await?;
         sqlx::query("CREATE TRIGGER fail_checkpoint BEFORE INSERT ON config WHEN NEW.key = 'hls_audio_resume_t-audio' AND NEW.value NOT LIKE '0:0:%' BEGIN SELECT RAISE(ABORT, 'checkpoint write failed'); END")
             .execute(&pool).await?;
@@ -6681,7 +7339,9 @@ v360.m3u8\n\
         run_audio_fixture(address, &temp, &db, true).await?;
         assert_eq!(std::fs::read(&temp)?, AUDIO_SEGMENTS.concat());
         pool.close().await;
+        db.close().await;
         drop(db);
+        drop(guard);
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             crate::logger::report_warning("hls-test", "remove_checkpoint_fixture", &error);
         }
@@ -6786,7 +7446,7 @@ v360.m3u8\n\
     #[tokio::test]
     async fn unusable_ffmpeg_is_not_reported_available() {
         assert!(
-            !crate::dash_downloader::ffmpeg_usable(std::path::Path::new(
+            !crate::media::ffmpeg_usable(std::path::Path::new(
                 "/nonexistent/dir/ffmpeg-does-not-exist"
             ))
             .await
@@ -6835,9 +7495,10 @@ v360.m3u8\n\
 
     /// 按默认 MP4 方案转封装单轨 TS,返回产物临时文件。
     async fn produce_mp4(
+        db: &crate::db::Db,
         ts: &std::path::Path,
         ffmpeg: Option<&std::path::Path>,
-    ) -> std::path::PathBuf {
+    ) -> crate::media_output::MuxFile {
         use crate::media_output::{MuxInputs, OutputPlan, Produced, SourceFormat};
         let plan = OutputPlan::global("mp4");
         let steps = crate::media_output::plan_steps(
@@ -6851,11 +7512,11 @@ v360.m3u8\n\
         let expected_bytes = std::fs::metadata(ts).expect("ts metadata").len();
         let (produced, fallback) = crate::media_output::produce(
             &MuxInputs {
+                db,
                 task_id: "t",
                 video: ts,
                 audio: None,
                 work_dir: ts.parent().expect("ts parent"),
-                stem: "clip",
                 ffmpeg,
                 expected_bytes,
                 cancel: &cancel,
@@ -6867,9 +7528,9 @@ v360.m3u8\n\
         .expect("produce output");
         assert_eq!(fallback, None, "MP4 目标不应回退到其它容器");
         match produced {
-            Produced::File { path, ext } => {
+            Produced::File { file, ext } => {
                 assert_eq!(ext, "mp4");
-                path
+                file
             }
             other => panic!("TS must be remuxed into a new MP4, got {other:?}"),
         }
@@ -6877,25 +7538,24 @@ v360.m3u8\n\
 
     #[tokio::test]
     async fn remux_streams_ts_into_mp4_when_ffmpeg_is_available() {
-        let dir = scratch_dir("remux_ffmpeg");
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let Some((ffmpeg, ts)) = ffmpeg_fixture(&dir, "clip.ts", &["video", "audio"]) else {
             eprintln!("[skip] 未设置 FLUXDOWN_TEST_FFMPEG，跳过真实 ffmpeg remux");
-            std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
             return;
         };
 
-        let mp4 = produce_mp4(&ts, Some(ffmpeg.as_path())).await;
-        let Ok(bytes) = std::fs::read(&mp4) else {
+        let file = produce_mp4(&db, &ts, Some(ffmpeg.as_path())).await;
+        let mp4 = file.verified_path().await.unwrap();
+        let Ok(bytes) = std::fs::read(mp4) else {
             panic!("read mp4");
         };
         assert_eq!(&bytes[4..8], b"ftyp");
         assert!(ts.exists(), "remux 不删除源 .ts,由调用方在落库后清理");
-        let probe = probe_streams(&ffmpeg, &mp4);
+        let probe = probe_streams(&ffmpeg, mp4);
         assert!(
             probe.contains("Video:") && probe.contains("Audio:"),
             "{probe}"
         );
-        std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
     }
 
     /// 无 ffmpeg 时走流式重封装:产出可播放的音视频 MP4,源 `.ts` 与临时文件都不留残。
@@ -6906,7 +7566,7 @@ v360.m3u8\n\
             eprintln!("[skip] 未设置 FLUXDOWN_TEST_FFMPEG，跳过流式 remux 真实素材");
             return;
         };
-        let dir = scratch_dir("remux_streaming");
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let ts = dir.join("clip.ts");
         let encoded = std::process::Command::new(&ffmpeg)
             .args(["-y", "-loglevel", "error"])
@@ -6928,55 +7588,56 @@ v360.m3u8\n\
             .is_ok_and(|status| status.success());
         if !encoded {
             eprintln!("[skip] ffmpeg 无法编码 H.264 测试素材");
-            std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
             return;
         }
-        let mp4 = produce_mp4(&ts, None).await;
+        let legacy = dir.join("clip.mp4.mux.fdownloading");
+        std::fs::write(&legacy, b"unrelated").unwrap();
+        let file = produce_mp4(&db, &ts, None).await;
+        let mp4 = file.verified_path().await.unwrap().to_owned();
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"unrelated");
         assert!(ts.exists(), "remux 不删除源 .ts,由调用方在落库后清理");
         let probe = probe_streams(&ffmpeg, &mp4);
         assert!(
             probe.contains("Video: h264") && probe.contains("Audio: aac"),
             "{probe}"
         );
-        std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
+        drop(file);
+        assert!(!mp4.exists());
     }
 
     #[tokio::test]
     async fn ffmpeg_copy_merges_separate_audio_into_video() {
-        let dir = scratch_dir("mux_ffmpeg");
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let Some((ffmpeg, video)) = ffmpeg_fixture(&dir, "video.ts", &["video"]) else {
             eprintln!("[skip] 未设置 FLUXDOWN_TEST_FFMPEG，跳过真实 ffmpeg mux");
-            std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
             return;
         };
         let Some((_, audio)) = ffmpeg_fixture(&dir, "audio.ts", &["audio"]) else {
-            std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
             return;
         };
-        let out = dir.join("merged.mp4.fdownloading");
         let cancel = tokio_util::sync::CancellationToken::new();
 
         let result = crate::media_output::copy_to_mp4(
+            &db,
             &video,
             Some(audio.as_path()),
-            &out,
             1024,
             &cancel,
             &ffmpeg,
         )
         .await;
 
-        assert!(result.is_ok(), "{result:?}");
-        let Ok(bytes) = std::fs::read(&out) else {
+        let file = result.expect("merge tracks");
+        let out = file.verified_path().await.unwrap();
+        let Ok(bytes) = std::fs::read(out) else {
             panic!("read merged");
         };
         assert_eq!(&bytes[4..8], b"ftyp");
-        let probe = probe_streams(&ffmpeg, &out);
+        let probe = probe_streams(&ffmpeg, out);
         assert!(
             probe.contains("Video:") && probe.contains("Audio:"),
             "{probe}"
         );
-        std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
     }
 
     // ---------------------------------------------------------------------
@@ -7215,7 +7876,10 @@ v360.m3u8\n\
     }
 
     fn live_segment_body(sequence: u64) -> Vec<u8> {
-        format!("S{sequence}-{}", "x".repeat(sequence as usize + 1)).into_bytes()
+        let mut packet = vec![0xff; 188];
+        packet[..13].copy_from_slice(&[0x47, 0x41, 0, 0x10, 0, 0, 1, 0xe0, 0, 178, 0x80, 0, 0]);
+        packet[13..21].copy_from_slice(&sequence.to_be_bytes());
+        packet
     }
 
     fn live_segment_routes(sequences: std::ops::Range<u64>) -> Vec<(String, Vec<Option<Vec<u8>>>)> {
@@ -7268,6 +7932,8 @@ v360.m3u8\n\
             raw: bytes::Bytes::copy_from_slice(first_playlist.as_bytes()),
         })?;
         Ok(super::LiveRun {
+            wait: super::RecordingWait::new(std::time::Duration::from_secs(60)),
+            reconnect: Default::default(),
             label: "视频",
             client: reqwest::Client::builder().no_proxy().build()?,
             spec: std::sync::Arc::new(crate::downloader::DownloadSpec::new(
@@ -7287,7 +7953,6 @@ v360.m3u8\n\
             written,
             concurrency: 3,
             temp,
-            resume_key: "hls_resume_t-live".to_owned(),
             tag: None,
             persist_with: None,
             interceptor: crate::intercept::noop(),
@@ -7301,13 +7966,39 @@ v360.m3u8\n\
         })
     }
 
-    async fn fresh_live_temp(path: &std::path::Path) -> Result<super::LiveTemp, std::io::Error> {
-        Ok(super::LiveTemp {
-            file: super::File::create(path).await?,
-            bytes: 0,
-            recorded: 0,
-            next_seq: None,
-        })
+    async fn fresh_live_temp(
+        path: &std::path::Path,
+        db: &crate::db::Db,
+    ) -> Result<super::LiveTemp, DownloadError> {
+        Ok(live_fixture_session(path, db).await?.1)
+    }
+
+    async fn live_fixture_session(
+        path: &std::path::Path,
+        db: &crate::db::Db,
+    ) -> Result<(super::LiveSession, super::LiveTemp, Option<super::LiveTemp>), DownloadError> {
+        let lease = super::TempFileGuard::acquire(path, "t-live").await?;
+        let intent = super::live_intent(path, "live.ts", "t-live").await?;
+        super::LiveStart {
+            generation: 1,
+            db: db.clone(),
+            key: "hls_resume_t-live".into(),
+            name: "live.ts".into(),
+            fmp4: false,
+            files: super::LiveFiles {
+                intent,
+                video: super::LiveMember {
+                    path: path.to_owned(),
+                    lease,
+                },
+                audio: None,
+            },
+            video: "0:0:0".into(),
+            audio: None,
+            discard: tokio_util::sync::CancellationToken::new(),
+        }
+        .start()
+        .await
     }
 
     fn concat_segments(sequences: &[u64]) -> Vec<u8> {
@@ -7315,6 +8006,270 @@ v360.m3u8\n\
             .iter()
             .flat_map(|n| live_segment_body(*n))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn live_refused_first_packet_waits_for_all_persistent_claims()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
+        let path = dir.join("live.ts.fdownloading");
+        let intent = dir.join("live.ts.recording.fdownloading");
+        let base = dir.to_str().unwrap();
+        db.insert_task(
+            "t-live",
+            "https://example.org/live",
+            "live.ts",
+            base,
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let (session, temp, _) = live_fixture_session(&path, &db).await?;
+        let key = "hls_resume_t-live";
+        let before = db.get_config(key).await?.unwrap();
+        db.set_config(key, "newer").await?;
+        assert!(
+            temp.append(0, None, live_segment_body(0), "1:188:1".into())
+                .await
+                .is_err()
+        );
+        drop(temp);
+        drop(session.tx);
+        assert!(session.worker.await?.is_err());
+        db.set_config(key, &before).await?;
+        let original = std::fs::read(&intent)?;
+        for leaf in [
+            "live.ts.fdownloading",
+            "live.ts.recording.fdownloading",
+            "live.ts.recording",
+        ] {
+            db.insert_task(
+                "other",
+                "https://example.org/other",
+                leaf,
+                base,
+                1,
+                0,
+                "",
+                "",
+                "",
+                1,
+            )
+            .await?;
+            for _ in 0..2 {
+                assert!(live_fixture_session(&path, &db).await.is_err());
+                assert_eq!(std::fs::read(&path)?, live_segment_body(0));
+                assert_eq!(std::fs::read(&intent)?, original);
+            }
+            db.delete_task("other").await?;
+        }
+        let mut plan = crate::task_edit::storage::MovePlan::default();
+        plan.pairs.push((dir.join("other"), intent.clone()));
+        let edit = format!("{}other", crate::task_edit::storage::JOURNAL_PREFIX);
+        db.set_config(&edit, &serde_json::to_string(&plan)?).await?;
+        for _ in 0..2 {
+            assert!(live_fixture_session(&path, &db).await.is_err());
+            assert_eq!(std::fs::read(&path)?, live_segment_body(0));
+            assert_eq!(std::fs::read(&intent)?, original);
+        }
+        db.delete_config(&edit).await?;
+        let (session, temp, _) = live_fixture_session(&path, &db).await?;
+        assert_eq!(std::fs::metadata(path)?.len(), 0);
+        drop(temp);
+        drop(session.tx);
+        session.worker.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_sealed_reopens_without_source_and_retires_intent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
+        let path = dir.join("live.ts.fdownloading");
+        let url = "http://127.0.0.1:1/offline.m3u8";
+        db.insert_task(
+            "t-live",
+            url,
+            "live.ts",
+            dir.to_str().unwrap(),
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let run = db.claim_run("t-live", 1).await?;
+        let (session, temp, _) = live_fixture_session(&path, &run).await?;
+        temp.append(0, None, live_segment_body(1), "1:188:2".into())
+            .await?;
+        drop(temp);
+        session
+            .seal(super::SealPolicy {
+                source: crate::media_output::SourceFormat::Ts,
+                global: crate::media_output::OutputPlan::global("original"),
+                ffmpeg: false,
+                plugin: false,
+            })
+            .await?;
+        run.release_run().await?;
+        let run = db.claim_run("t-live", 2).await?;
+        let mut p = vod_params("t-live", url, &dir, &run, crate::intercept::noop())?;
+        p.file_name = "live.ts".into();
+        p.is_resume = true;
+        let discard = tokio_util::sync::CancellationToken::new();
+        assert!(super::local_recording(&db, "t-live").await?);
+        let intent = dir.join("live.ts.recording.fdownloading");
+        let bytes = std::fs::read(&intent)?;
+        std::fs::write(&intent, b"bad")?;
+        for _ in 0..2 {
+            assert!(
+                super::finish_local_volume(&p, None, &discard)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path)?, live_segment_body(1));
+        }
+        std::fs::write(&intent, &bytes)?;
+        let checkpoint = db.get_config("hls_resume_t-live").await?;
+        let saved = checkpoint.as_deref().unwrap();
+        let mut legacy = super::decode_live(saved)?.unwrap();
+        legacy.validated_units = false;
+        let old = format!("{}{}", super::LIVE_STATE, serde_json::to_string(&legacy)?);
+        run.recording_checkpoint("hls_resume_t-live", Some(saved), &old)
+            .await?;
+        for _ in 0..2 {
+            assert!(
+                super::finish_local_volume(&p, None, &discard)
+                    .await
+                    .is_err()
+            );
+            assert!(super::sealed_point("t-live", Some(&old)).is_err());
+            assert_eq!(std::fs::read(&path)?, live_segment_body(1));
+            assert_eq!(
+                db.get_config("hls_resume_t-live").await?.as_deref(),
+                Some(old.as_str())
+            );
+        }
+        run.recording_checkpoint("hls_resume_t-live", Some(&old), saved)
+            .await?;
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            super::finalize_recording(
+                &p,
+                super::FinalizeInput {
+                    journal: None,
+                    temp_path: path.clone(),
+                    dest_path: dir.join("live.ts"),
+                    save_dir: dir.to_path_buf(),
+                    audio: None,
+                    ffmpeg: None,
+                    actual_name: "live.ts".into(),
+                    is_fmp4: false,
+                    downloaded_bytes: 188,
+                    audio_bytes: 0,
+                },
+                &cancelled,
+            )
+            .await,
+            Err(super::DownloadError::Cancelled)
+        ));
+        assert!(!dir.join("live.ts").try_exists()?);
+        assert_eq!(std::fs::read(&intent)?, bytes);
+        assert_eq!(std::fs::read(&path)?, live_segment_body(1));
+        assert_eq!(db.get_config("hls_resume_t-live").await?, checkpoint);
+        let (size, output) = super::run_hls_download_with_ffmpeg(
+            &mut p,
+            None,
+            &discard,
+            super::RootRequest::Fetch(None),
+        )
+        .await?;
+        assert_eq!(size, 188);
+        assert_eq!(std::fs::read(output.as_ref())?, live_segment_body(1));
+        assert!(!intent.try_exists()?);
+        assert!(!super::local_recording(&db, "t-live").await?);
+        run.release_run().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_track_rejects_truncated_media_before_checkpoint() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.ts.fdownloading");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let (session, temp, _) = live_fixture_session(&path, &db).await?;
+        let before = db.get_config("hls_resume_t-live").await?;
+        let error = temp
+            .append(0, None, vec![0x47], "1:1:1".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        drop(temp);
+        session.preserve().await?;
+        assert_eq!(db.get_config("hls_resume_t-live").await?, before);
+        assert_eq!(std::fs::metadata(path)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_track_requires_both_media_receipts_before_any_save() {
+        use super::{Disposition, LiveEnd, LiveOutcome, live_disposition};
+        let video = LiveOutcome {
+            recorded: 1,
+            bytes: 188,
+            end: LiveEnd::Stopped,
+        };
+        let mut audio = LiveOutcome {
+            recorded: 0,
+            bytes: 100,
+            end: LiveEnd::GaveUp("lost".into()),
+        };
+        assert_eq!(
+            live_disposition(&video, Some(&audio), false),
+            Disposition::MissingRequiredTrack
+        );
+        audio.recorded = 1;
+        assert_eq!(
+            live_disposition(&video, Some(&audio), false),
+            Disposition::Seal { interrupted: true }
+        );
+        assert_eq!(
+            live_disposition(&video, Some(&audio), true),
+            Disposition::Preserve
+        );
+    }
+
+    #[tokio::test]
+    async fn live_track_rejected_first_cursor_preserves_packet_without_reporting_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let address = sequenced_server(live_segment_routes(5..6)).await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.ts.fdownloading");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let run = live_run_fixture(
+            address,
+            &live_playlist_text(5, 1, true),
+            fresh_live_temp(&path, &db).await?,
+            &db,
+            tokio_util::sync::CancellationToken::new(),
+            written.clone(),
+        )
+        .await?;
+        let key = "hls_resume_t-live";
+        db.set_config(key, "1:17:99").await?;
+        assert!(super::run_live_track(run).await.is_err());
+        assert_eq!(db.get_config(key).await?.as_deref(), Some("1:17:99"));
+        assert_eq!(written.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read(path)?, live_segment_body(5));
+        Ok(())
     }
 
     #[tokio::test]
@@ -7337,7 +8292,7 @@ v360.m3u8\n\
         let run = live_run_fixture(
             address,
             &live_playlist_text(5, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&temp, &db).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::clone(&written),
@@ -7366,7 +8321,10 @@ v360.m3u8\n\
             .get_config("hls_resume_t-live")
             .await?
             .unwrap_or_default();
-        assert_eq!(checkpoint, format!("4:{}:9", expected.len()));
+        assert_eq!(
+            super::decode_live(&checkpoint)?.unwrap().video,
+            format!("4:{}:9", expected.len())
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -7387,7 +8345,7 @@ v360.m3u8\n\
         let run = live_run_fixture(
             address,
             &live_playlist_text(0, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&temp, &db).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -7423,7 +8381,7 @@ v360.m3u8\n\
         let run = live_run_fixture(
             address,
             &live_playlist_text(0, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&temp, &db).await?,
             &db,
             cancel.clone(),
             std::sync::Arc::clone(&written),
@@ -7461,7 +8419,7 @@ v360.m3u8\n\
         let run = live_run_fixture(
             address,
             &live_playlist_text(0, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&temp, &db).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -7505,29 +8463,25 @@ v360.m3u8\n\
         let dir = scratch_dir("live_resume");
         let temp = dir.join("live.ts.fdownloading");
         let prefix = concat_segments(&[3, 4]);
-        let mut on_disk = prefix.clone();
-        on_disk.extend_from_slice(b"partial-garbage");
-        std::fs::write(&temp, &on_disk)?;
         let db = crate::db::Db::connect("sqlite::memory:").await?;
-        db.set_config(
-            "hls_resume_t-live",
-            &super::format_resume_checkpoint(2, prefix.len() as i64, 5, None),
-        )
-        .await?;
-
-        let opened = super::open_live_temp(
-            &db,
-            super::LiveTempSpec {
-                is_resume: true,
-                temp_path: &temp,
-                resume_key: "hls_resume_t-live",
-                tag: None,
-                strict_tag: false,
-                abandon: false,
-                first_sequence: 3,
-            },
-        )
-        .await?;
+        let (session, first, _) = live_fixture_session(&temp, &db).await?;
+        first
+            .append(
+                0,
+                None,
+                prefix.clone(),
+                super::format_resume_checkpoint(2, prefix.len() as i64, 5, None),
+            )
+            .await?;
+        drop(first);
+        drop(session.tx);
+        session.worker.await??;
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&temp)?
+            .write_all(b"partial-garbage")?;
+        let opened = fresh_live_temp(&temp, &db).await?;
         assert_eq!(opened.next_seq, Some(5));
         assert_eq!(opened.recorded, 2);
         let run = live_run_fixture(
@@ -7620,6 +8574,251 @@ v360.m3u8\n\
         })
     }
 
+    const PARTIAL_HEADS: [&str; 2] = [
+        "206 Partial Content",
+        "200 OK\r\nContent-Range: bytes 0-15/32",
+    ];
+
+    async fn serve_small(
+        listener: tokio::net::TcpListener,
+        replies: &[(&str, &str, &str)],
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for &(path, head, body) in replies {
+            let (mut socket, _) = listener.accept().await?;
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await?.expect("missing HLS request");
+            assert_eq!(request.split_whitespace().nth(1), Some(path));
+            while let Some(line) = lines.next_line().await? {
+                if line.is_empty() {
+                    break;
+                }
+                assert!(!line.to_ascii_lowercase().starts_with("range:"));
+            }
+            let reply = format!(
+                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_partial_root_fails_instead_of_falling_back_to_http()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for head in PARTIAL_HEADS {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("http://{}/root.m3u8", listener.local_addr()?);
+            let (_root, db, dir) = crate::db::Db::isolated_output().await;
+            let dir_text = dir.to_string_lossy();
+            db.insert_task("root", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
+                .await?;
+            let mut p = vod_params("root", &url, &dir, &db, crate::intercept::noop())?;
+            p.ffmpeg_path = Some(dir.join("absent-ffmpeg"));
+            let discard = tokio_util::sync::CancellationToken::new();
+            let replies = [("/root.m3u8", head, "not a playlist!!")];
+            let download = super::run_hls_download(p, &discard);
+            let (served, fallback) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(serve_small(listener, &replies), download)
+                })
+                .await?;
+            served?;
+            assert!(fallback.is_none());
+            let task = db.load_task_by_id("root").await?.ok_or("missing task")?;
+            assert_eq!(task.status, 4);
+            assert!(task.error_message.contains("partial response"));
+            assert!(!dir.join("v.ts").try_exists()?);
+            assert!(!dir.join(format!("v.ts{}", super::TEMP_EXT)).try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_partial_audio_playlist_preserves_both_track_checkpoints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let master = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"main\",DEFAULT=YES,URI=\"a.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=100000,AUDIO=\"audio\"\nv.m3u8\n";
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXTINF:4,\ns0.ts\n#EXTINF:4,\ns1.ts\n#EXT-X-ENDLIST\n";
+        for head in PARTIAL_HEADS {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("http://{}/master.m3u8", listener.local_addr()?);
+            let (_root, db, dir) = crate::db::Db::isolated_output().await;
+            let dir_text = dir.to_string_lossy();
+            db.insert_task("pair", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
+                .await?;
+            let video = dir.join(format!("v.ts{}", super::TEMP_EXT));
+            let audio = dir.join(format!("v.audio.m4a{}", super::TEMP_EXT));
+            std::fs::write(&video, b"video")?;
+            std::fs::write(&audio, b"audio!")?;
+            let tag = super::audio_track_tag(&format!("http://{}/a.m3u8", listener.local_addr()?));
+            let saved_audio = super::format_resume_checkpoint(1, 6, 0, Some(&tag));
+            db.set_config("hls_resume_pair", "1:5:0").await?;
+            db.set_config("hls_audio_resume_pair", &saved_audio).await?;
+            let mut p = vod_params("pair", &url, &dir, &db, crate::intercept::noop())?;
+            p.is_resume = true;
+            let discard = tokio_util::sync::CancellationToken::new();
+            let download = super::run_hls_download_with_ffmpeg(
+                &mut p,
+                Some(dir.join("absent-ffmpeg")),
+                &discard,
+                super::RootRequest::Fetch(None),
+            );
+            let replies = [
+                ("/master.m3u8", "200 OK", master),
+                ("/v.m3u8", "200 OK", media),
+                ("/a.m3u8", head, media),
+            ];
+            let (served, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(serve_small(listener, &replies), download)
+            })
+            .await?;
+            served?;
+            assert!(
+                matches!(result, Err(DownloadError::Other(msg)) if msg.contains("partial response"))
+            );
+            assert_eq!(std::fs::read(video)?, b"video");
+            assert_eq!(std::fs::read(audio)?, b"audio!");
+            assert_eq!(
+                db.get_config("hls_resume_pair").await?.as_deref(),
+                Some("1:5:0")
+            );
+            assert_eq!(
+                db.get_config("hls_audio_resume_pair").await?,
+                Some(saved_audio)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_key_requires_full_response_and_preserves_forbidden_and_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::RequestFailure::Retryable;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let spec = super::DownloadSpec::new(super::RequestSpec::empty_get());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let key = "0123456789abcdef";
+        const FORBIDDEN: &str = "403 Forbidden\r\nContent-Range: bytes */32";
+        for head in PARTIAL_HEADS.into_iter().chain(["200 OK", FORBIDDEN]) {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("http://{}/key", listener.local_addr()?);
+            let ctx = HlsRequestCtx {
+                spec: &spec,
+                header_origin_url: &url,
+            };
+            let replies = [("/key", head, key)];
+            let fetch = super::fetch_key_once(&client, &url, &ctx, &cancel);
+            let (served, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(serve_small(listener, &replies), fetch)
+            })
+            .await?;
+            served?;
+            match head {
+                "200 OK" => assert_eq!(
+                    result.map_err(super::RequestFailure::into_error)?,
+                    key.as_bytes()
+                ),
+                FORBIDDEN => assert!(matches!(
+                    result,
+                    Err(Retryable(DownloadError::Request(e)))
+                        if e.status() == Some(reqwest::StatusCode::FORBIDDEN)
+                )),
+                _ => assert!(matches!(
+                    result,
+                    Err(Retryable(DownloadError::Other(msg))) if msg.contains("partial response")
+                )),
+            }
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/key", listener.local_addr()?);
+        let ctx = HlsRequestCtx {
+            spec: &spec,
+            header_origin_url: &url,
+        };
+        let fetch = super::fetch_key_once(&client, &url, &ctx, &cancel);
+        tokio::pin!(fetch);
+        let _socket = tokio::select! {
+            connection = listener.accept() => connection?.0,
+            _ = &mut fetch => panic!("key fetch ended before the server accepted it"),
+        };
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), fetch).await?;
+        assert!(matches!(result, Err(Retryable(DownloadError::Cancelled))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_binding_hls_rejects_shared_audio_before_resetting_either_track()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let master = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"main\",DEFAULT=YES,URI=\"a.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=100000,AUDIO=\"audio\"\nv.m3u8\n";
+        for (task, ending) in [("vod", "#EXT-X-ENDLIST\n"), ("live", "")] {
+            let media = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\ns.ts\n{ending}");
+            let (address, _) = static_server(vec![
+                ("/master.m3u8", master.as_bytes().to_vec()),
+                ("/v.m3u8", media.as_bytes().to_vec()),
+                ("/a.m3u8", media.into_bytes()),
+            ])
+            .await?;
+            let url = format!("http://{address}/master.m3u8");
+            let dir = scratch_dir(task);
+            let db = crate::db::Db::connect("sqlite::memory:").await?;
+            db.insert_task(
+                task,
+                &url,
+                "v.ts",
+                &dir.to_string_lossy(),
+                0,
+                0,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await?;
+            let video = dir.join(format!("v.ts{}", super::TEMP_EXT));
+            let audio = dir.join(format!("v.audio.m4a{}", super::TEMP_EXT));
+            let other = dir.join("other");
+            std::fs::write(&video, b"original video")?;
+            std::fs::write(&other, b"unrelated audio")?;
+            std::fs::hard_link(&other, &audio)?;
+            let key = super::audio_resume_key(task);
+            db.set_config(&key, "1:2:0:another-track").await?;
+            let mut p = vod_params(task, &url, &dir, &db, crate::intercept::noop())?;
+            p.is_resume = true;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::run_hls_download_with_ffmpeg(
+                    &mut p,
+                    Some("ffmpeg".into()),
+                    &tokio_util::sync::CancellationToken::new(),
+                    super::RootRequest::Fetch(None),
+                ),
+            )
+            .await;
+            let video_bytes = std::fs::read(&video);
+            let audio_bytes = std::fs::read(&other);
+            assert!(!dir.join("v.ts.recording.fdownloading").try_exists()?);
+            std::fs::remove_dir_all(dir)?;
+            assert!(matches!(
+                result?,
+                Err(DownloadError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+            assert_eq!(video_bytes?, b"original video");
+            assert_eq!(audio_bytes?, b"unrelated audio");
+            assert_eq!(
+                db.get_config(&key).await?.as_deref(),
+                Some("1:2:0:another-track")
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn replacement_vod_reuses_only_verified_prefix() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -7663,8 +8862,7 @@ v360.m3u8\n\
                 ("/s1.m4s?sig=new", b"last".to_vec()),
             ])
             .await?;
-            let dir = scratch_dir(tag);
-            let db = crate::db::Db::connect("sqlite::memory:").await?;
+            let (_root, db, dir) = crate::db::Db::isolated_output().await;
             let old_url = format!("http://{address}/old.m3u8");
             db.insert_task(
                 tag,
@@ -7866,10 +9064,149 @@ v360.m3u8\n\
     }
 
     #[tokio::test]
+    async fn recording_group_merged_rejection_keeps_both_inputs_and_checkpoint()
+    -> anyhow::Result<()> {
+        use crate::output;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
+        let url = "https://example.org/master.m3u8";
+        db.insert_task(
+            "pair",
+            url,
+            "v.ts",
+            dir.to_str().unwrap(),
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let db = db.claim_run("pair", 1).await?;
+        let raw = dir.join("v.ts.fdownloading");
+        let audio = dir.join("v.audio.m4a.fdownloading");
+        let product = dir.join("product");
+        std::fs::write(&raw, b"raw")?;
+        std::fs::write(&audio, b"audio")?;
+        std::fs::write(&product, b"muxed")?;
+        let lease = output::reserve_audio_partial(&db, "pair", &audio, true).await?;
+        let track = output::AudioTrack::partial(&lease, &audio).await?;
+        db.set_config("hls_resume_pair", "v").await?;
+        db.set_config("hls_audio_resume_pair", "a").await?;
+        let p = vod_params("pair", url, &dir, &db, crate::intercept::noop())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let gate = super::ReusePublication::lock(&db).await;
+        let avoid = Default::default();
+        let publish = || {
+            output::publication::publish_merged(
+                &p,
+                &gate,
+                &raw,
+                &product,
+                "v.mp4",
+                Some(&track),
+                &avoid,
+            )
+        };
+        sqlx::query("CREATE TRIGGER hold_audio BEFORE DELETE ON config WHEN OLD.key='hls_audio_resume_pair' BEGIN SELECT RAISE(IGNORE); END").execute(db.pool()).await?;
+        assert!(publish().await.is_err());
+        assert_eq!(std::fs::read(&audio)?, b"audio");
+        assert_eq!(std::fs::read(&raw)?, b"raw");
+        assert_eq!(std::fs::read(&product)?, b"muxed");
+        assert_eq!(
+            db.get_config("hls_resume_pair").await?.as_deref(),
+            Some("v")
+        );
+        assert!(!dir.join("v.mp4").try_exists()?);
+        sqlx::query("DROP TRIGGER hold_audio")
+            .execute(db.pool())
+            .await?;
+        let (path, size) = publish().await?;
+        assert_eq!(size, 5);
+        assert_eq!(std::fs::read(path.as_ref())?, b"muxed");
+        assert!(!audio.try_exists()? && !raw.try_exists()?);
+        assert!(db.load_task_artifacts("pair").await?.is_empty());
+        assert_eq!(db.audio_partial_name("pair").await?, "");
+        assert_eq!(db.get_config("hls_audio_resume_pair").await?, None);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn recording_group_rejects_partial_registration_then_publishes_both() -> anyhow::Result<()>
+    {
+        use crate::output;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
+        let url = "https://example.org/master.m3u8";
+        db.insert_task(
+            "pair",
+            url,
+            "track.ts",
+            dir.to_str().unwrap(),
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let db = db.claim_run("pair", 1).await?;
+        let video = dir.join("track.ts.fdownloading");
+        let audio = dir.join("track.audio.m4a.fdownloading");
+        let occupied = dir.join("track.audio.m4a");
+        std::fs::write(&video, b"video")?;
+        std::fs::write(&audio, b"audio")?;
+        std::fs::write(&occupied, b"unrelated")?;
+        let lease = output::reserve_audio_partial(&db, "pair", &audio, true).await?;
+        let track = output::AudioTrack::partial(&lease, &audio).await?;
+        db.set_config("hls_resume_pair", "v").await?;
+        db.set_config("hls_audio_resume_pair", "a").await?;
+        let mut p = vod_params("pair", url, &dir, &db, crate::intercept::noop())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        p.file_name = "track.ts".into();
+        let gate = super::ReusePublication::lock(&db).await;
+        let avoid = Default::default();
+        let publish = |track| {
+            output::publication::publish_recording(
+                &p, &gate, &video, &video, "track.ts", track, &avoid,
+            )
+        };
+        sqlx::query("CREATE TRIGGER reject_audio BEFORE INSERT ON task_artifacts BEGIN SELECT RAISE(IGNORE); END").execute(db.pool()).await?;
+        assert!(publish(&track).await.is_err());
+        assert_eq!(std::fs::read(&video)?, b"video");
+        assert_eq!(std::fs::read(&audio)?, b"audio");
+        assert!(!dir.join("track.ts").try_exists()?);
+        assert!(!dir.join("track.audio (1).m4a").try_exists()?);
+        assert_eq!(
+            db.get_config("hls_resume_pair").await?.as_deref(),
+            Some("v")
+        );
+        assert_eq!(
+            db.get_config("hls_audio_resume_pair").await?.as_deref(),
+            Some("a")
+        );
+        assert_eq!(db.audio_output_name("pair").await?, "");
+        sqlx::query("DROP TRIGGER reject_audio")
+            .execute(db.pool())
+            .await?;
+        let renewed = output::AudioTrack::partial(&lease, &audio).await?;
+        let (main, sidecar, bytes) = publish(&renewed).await?;
+        assert_eq!(bytes, 10);
+        assert_eq!(std::fs::read(main.as_ref())?, b"video");
+        assert_eq!(std::fs::read(sidecar)?, b"audio");
+        assert_eq!(std::fs::read(occupied)?, b"unrelated");
+        assert_eq!(db.audio_output_name("pair").await?, "track.audio (1).m4a");
+        assert_eq!(
+            db.load_task_artifacts("pair").await?,
+            ["track.audio (1).m4a"]
+        );
+        assert_eq!(db.get_config("hls_resume_pair").await?, None);
+        assert_eq!(db.get_config("hls_audio_resume_pair").await?, None);
+        Ok(())
+    }
+    #[tokio::test]
     async fn converted_hls_output_survives_competing_overwrite_before_finalize()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = scratch_dir("converted_hls_finalize");
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let task_id = "t-converted";
         let url = "http://127.0.0.1/v.m3u8";
         db.insert_task(
@@ -7885,6 +9222,7 @@ v360.m3u8\n\
             0,
         )
         .await?;
+        let db = db.claim_run(task_id, 1).await?;
         let params = vod_params(
             task_id,
             url,
@@ -7900,13 +9238,13 @@ v360.m3u8\n\
         let (_, landed) = super::finalize_recording(
             &params,
             super::FinalizeInput {
+                journal: None,
                 temp_path: temp,
                 dest_path: dir.join("v.ts"),
                 save_dir: dir.clone(),
-                audio_temp_path: None,
+                audio: None,
                 ffmpeg: None,
                 actual_name: "v.ts".into(),
-                resume_key: format!("hls_resume_{task_id}"),
                 is_fmp4: true,
                 downloaded_bytes: 8,
                 audio_bytes: 0,
@@ -8019,8 +9357,7 @@ v360.m3u8\n\
             ("/s2.ts", encrypted[2].clone()),
         ])
         .await?;
-        let dir = scratch_dir("filtered_aes");
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let url = format!("http://{address}/v.m3u8");
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-aes", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
@@ -8174,8 +9511,7 @@ v360.m3u8\n\
                 }
             });
         }
-        let dir = scratch_dir("slow_head");
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let url = format!("http://{address}/v.m3u8");
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-slow", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
@@ -8289,8 +9625,7 @@ v360.m3u8\n\
                 }
             })
         };
-        let dir = scratch_dir("vod_progress");
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let url = format!("http://{address}/v.m3u8");
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-prog", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
@@ -8429,8 +9764,7 @@ v360.m3u8\n\
             ("/signed/s2.ts?sig=A", b"CCCC".to_vec()),
         ])
         .await?;
-        let dir = scratch_dir("vod_rewrite");
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let url = format!("http://{address}/v.m3u8");
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-rw", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
@@ -8687,8 +10021,7 @@ v360.m3u8\n\
             vec![("/s0.ts", b"AAAA".to_vec()), ("/s1.ts", b"BBBB".to_vec())],
         )
         .await?;
-        let dir = scratch_dir("refresh_ok");
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let (_root, db, dir) = crate::db::Db::isolated_output().await;
         let url = format!("http://{address}/v.m3u8");
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-rf", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
@@ -8796,7 +10129,7 @@ v360.m3u8\n\
         let mut run = live_run_fixture(
             address,
             &live_playlist_text(5, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&temp, &db).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -8821,7 +10154,10 @@ v360.m3u8\n\
             .get_config("hls_resume_t-live")
             .await?
             .unwrap_or_default();
-        assert_eq!(checkpoint, format!("3:{}:9", expected.len()));
+        assert_eq!(
+            super::decode_live(&checkpoint)?.unwrap().video,
+            format!("3:{}:9", expected.len())
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8841,7 +10177,7 @@ v360.m3u8\n\
         let mut run = live_run_fixture(
             address,
             &live_playlist_text(5, 3, true),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&temp, &db).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -8863,7 +10199,10 @@ v360.m3u8\n\
             .get_config("hls_resume_t-live")
             .await?
             .unwrap_or_default();
-        assert_eq!(checkpoint, format!("3:{}:8", expected.len()));
+        assert_eq!(
+            super::decode_live(&checkpoint)?.unwrap().video,
+            format!("3:{}:8", expected.len())
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

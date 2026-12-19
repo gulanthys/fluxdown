@@ -19,7 +19,7 @@ mod timing;
 
 pub(crate) use mp4::Mp4Summary;
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -32,13 +32,13 @@ const READ_CHUNK: usize = 256 * 1024;
 /// 视频 / 音频写缓冲各自的大小。
 const WRITE_BUFFER: usize = 256 * 1024;
 
-/// 把 `src`（TS）重封装为 `dst`（MP4，已存在则截断）。阻塞 IO，须在阻塞线程调用。
+/// 两个独立偏移的原候选句柄分别写视频和音频；只在阻塞线程调用。
 ///
 /// 成功返回两条轨的时长摘要；失败时 `dst` 可能残留半成品，由调用方清理；
 /// 取消返回 `ErrorKind::Interrupted`。
 pub(crate) fn remux_file(
     src: &Path,
-    dst: &Path,
+    dst: (File, File),
     cancel: &CancellationToken,
 ) -> io::Result<Mp4Summary> {
     remux_with(|| File::open(src), dst, READ_CHUNK, cancel)
@@ -46,7 +46,7 @@ pub(crate) fn remux_file(
 
 fn remux_with<R: Read>(
     mut open: impl FnMut() -> io::Result<R>,
-    dst: &Path,
+    dst: (File, File),
     chunk: usize,
     cancel: &CancellationToken,
 ) -> io::Result<Mp4Summary> {
@@ -72,12 +72,7 @@ fn remux_with<R: Read>(
         ));
     }
 
-    let video_file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dst)?;
-    let audio_file = OpenOptions::new().write(true).open(dst)?;
+    let (video_file, audio_file) = dst;
     let mut video = BufWriter::with_capacity(WRITE_BUFFER, video_file);
     video.write_all(&header)?;
     let mut audio = BufWriter::with_capacity(WRITE_BUFFER, audio_file);
@@ -99,9 +94,7 @@ fn remux_with<R: Read>(
     }
     writer.video.flush()?;
     writer.audio.flush()?;
-    drop(writer);
-
-    let written = std::fs::metadata(dst)?.len();
+    let written = writer.video.get_ref().metadata()?.len();
     if written != total {
         return Err(io::Error::new(
             ErrorKind::UnexpectedEof,

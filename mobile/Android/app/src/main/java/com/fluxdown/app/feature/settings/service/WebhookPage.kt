@@ -165,20 +165,6 @@ internal fun WebhookPage() {
         )
     }
 
-    fun confirmClear() {
-        overlays.showDialog(
-            FluxDialogSpec(
-                title = context.str(R.string.webhookLogClear),
-                message = context.str(R.string.webhookLogSubtitle),
-                icon = FluxIcons.Trash,
-                buttons = listOf(
-                    FluxDialogButton(context.str(R.string.cancel)),
-                    FluxDialogButton(context.str(R.string.webhookLogClear), FluxDialogButtonStyle.Destructive) { controller.clearDeliveries() },
-                ),
-            ),
-        )
-    }
-
     SettingsPageFrame(title = str(R.string.webhookNavTitle), onBack = { nav.pop() }) {
         if (!available) {
             flowItem(0, gate, KEY_UNAVAILABLE) {
@@ -321,16 +307,6 @@ internal fun WebhookPage() {
                             loading = controller.simulating,
                             enabled = !readOnly && !controller.simulating,
                             onClick = controller::simulate,
-                        )
-                    }
-                    row(hasIcon = true) {
-                        FluxActionRow(
-                            title = str(R.string.webhookLogClear),
-                            icon = FluxIcons.Trash,
-                            tone = Tone.Coral,
-                            loading = controller.clearing,
-                            enabled = !readOnly && log.isNotEmpty() && !controller.clearing,
-                            onClick = ::confirmClear,
                         )
                     }
                 }

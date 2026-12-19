@@ -14,14 +14,13 @@ use super::ctx::{
     ProbedCtx, ProbedResult, RefreshCtx, RemuxCtx, RemuxResult, RequestCtx, RunMeta, SegmentItem,
     SegmentsHeader, SegmentsResult, SelectResult, TaskCtx,
 };
-use super::patch::{
-    RequestPatch, RequestTarget, apply_request_patch, check_refresh_patch, request_snapshot,
-};
+use super::patch::{RequestPatch, RequestTarget, apply_request_patch, request_snapshot};
 use super::{
     ActivityNotes, FileScope, InterceptAbort, InterceptStage, InterceptorEntry, TaskInterceptor,
 };
 use crate::db::Db;
-use crate::download_manager::content_reuse::{ReusePublication, is_linked_path};
+use crate::download_manager::content_reuse::ReusePublication;
+use crate::file_hash::PersistentFileVersion;
 use crate::logger::log_warn;
 
 /// 单次插件调用的结果。
@@ -39,6 +38,27 @@ fn entries_for(
     ic.entries()
         .iter()
         .filter(move |e| e.stages.contains(&stage))
+}
+
+#[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LocalHooks {
+    entries: Vec<(String, bool)>,
+    archive: bool,
+}
+
+impl LocalHooks {
+    pub(crate) fn capture(ic: &dyn TaskInterceptor) -> Self {
+        Self {
+            entries: entries_for(ic, InterceptStage::Finalize)
+                .map(|entry| (entry.identity.clone(), entry.fail_task))
+                .collect(),
+            archive: ic.has_archivers(),
+        }
+    }
+
+    pub(crate) fn has_finalize(&self) -> bool {
+        !self.entries.is_empty()
+    }
 }
 
 fn ctx_value<S: Serialize>(ctx: &S) -> Result<serde_json::Value, String> {
@@ -201,7 +221,7 @@ pub async fn run_prepare(
 }
 
 /// `refresh`：被拒请求的凭据换发，每个插件看到前一个换发后的请求身份。
-/// 返回是否有插件改写了凭据（未改写则调用方按原错误处理）。
+/// 仅在整批完成且相对被拒身份有净变化时交回候选。取消或插件中止不得交回前缀。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_refresh(
     ic: &dyn TaskInterceptor,
@@ -214,11 +234,25 @@ pub async fn run_refresh(
     target: &mut RequestTarget<'_>,
 ) -> Result<bool, InterceptAbort> {
     let stage = InterceptStage::Refresh;
-    let mut changed = false;
+    let mut candidate = None;
+    let mut changes = Vec::new();
     for entry in entries_for(ic, stage) {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let staged = candidate.as_mut().map(|(url, spec)| {
+            RequestTarget::for_refresh(
+                url,
+                spec,
+                target.kind,
+                target.has_audio_track,
+                target.is_resume,
+            )
+        });
+        let current = staged.as_ref().unwrap_or(target);
         let ctx = RefreshCtx {
             task,
-            request: request_snapshot(target.url, target.spec, meta),
+            request: request_snapshot(current.url, current.spec, meta),
             status,
             refresh_count,
         };
@@ -229,31 +263,45 @@ pub async fn run_refresh(
                 continue;
             }
         };
-        match invoke::<RequestPatch>(ic, entry, stage, arg, Some(cancel), None).await {
-            Invoke::Value(patch) => {
-                let applied = check_refresh_patch(&patch, target.kind)
-                    .and_then(|()| apply_request_patch(target, &patch));
-                match applied {
-                    Ok(outcome) if !outcome.changed.is_empty() => {
-                        changed = true;
-                        notes
-                            .add(format!(
-                                "插件 {} 刷新了凭据（HTTP {status}）：{}",
-                                entry.identity,
-                                outcome.changed.join("、")
-                            ))
-                            .await;
-                    }
-                    Ok(_) => {}
-                    Err(e) => tolerate(notes, entry, stage, e).await?,
+        let reply = invoke::<RequestPatch>(ic, entry, stage, arg, Some(cancel), None).await;
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        match reply {
+            Invoke::Value(patch) => match current.prepare_refresh(&patch) {
+                Ok(Some((url, spec, outcome))) => {
+                    candidate = Some((url, spec));
+                    changes.push((&entry.identity, outcome.changed));
                 }
-            }
+                Ok(None) => {}
+                Err(e) => tolerate(notes, entry, stage, e).await?,
+            },
             Invoke::Nothing => {}
             Invoke::Failed(e) => tolerate(notes, entry, stage, e).await?,
-            Invoke::Cancelled => return Ok(changed),
+            Invoke::Cancelled => return Ok(false),
         }
     }
-    Ok(changed)
+    let Some((url, spec)) = candidate else {
+        return Ok(false);
+    };
+    // 单次改写已与原身份比较过；多个插件可能把前面的改动全部撤回。
+    if cancel.is_cancelled() || (changes.len() > 1 && !target.refresh_changed(&url, &spec)) {
+        return Ok(false);
+    }
+    for (identity, fields) in changes {
+        notes
+            .add(format!(
+                "插件 {identity} 刷新了凭据（HTTP {status}）：{}",
+                fields.join("、")
+            ))
+            .await;
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+    }
+    *target.url = url;
+    *target.spec = spec;
+    Ok(true)
 }
 
 /// `probed` 阶段的合并决定（后一个插件覆盖前一个）。
@@ -509,6 +557,7 @@ pub async fn run_segments(
 
 /// `finalize` 的输入：下载产物位于 `save_dir/file_name`。
 pub struct FinalizeInput<'a> {
+    pub(crate) landed: Option<PersistentFileVersion>,
     pub task: &'a TaskCtx,
     pub db: &'a Db,
     pub task_id: &'a str,
@@ -523,50 +572,68 @@ async fn replace_output(
     input: &FinalizeInput<'_>,
     current: &str,
     name: &str,
-) -> Result<Option<(i64, Arc<Path>)>, String> {
-    if !super::patch::valid_file_name(name) {
+    returned: crate::output::publication::PluginReturn<'_>,
+    lease: Option<&Arc<Path>>,
+) -> Result<Option<(i64, Arc<Path>, PersistentFileVersion)>, String> {
+    if !super::patch::valid_file_name(name) || Path::new(name).file_name() != Some(name.as_ref()) {
         return Err("replaceWith 非法".to_string());
     }
-    let publication = ReusePublication::lock(input.db).await;
-    let target = input.save_dir.join(name);
-    if publication.is_moving(&target).await {
-        return Err("replacement file is being moved".to_owned());
-    }
-    let meta = match tokio::fs::metadata(&target).await {
-        Ok(m) if m.is_file() => m,
-        _ => return Err("replaceWith 指向的文件不存在".to_string()),
-    };
     if name == current {
         return Ok(None);
     }
+    let publication = ReusePublication::lock(input.db).await;
+    let decision = input
+        .db
+        .get_exists_decision(input.task_id)
+        .await
+        .map_err(|e| format!("replaceWith: {e}"))?;
+    if crate::file_exists::ExistsDecision::from_db(&decision).has_unowned_path() {
+        return Err("replaceWith 不能退休已采用的文件".to_string());
+    }
+    let target = input.save_dir.join(name);
     let old = input.save_dir.join(current);
-    if publication.is_moving(&old).await || is_linked_path(input.db, &old, &[]).await {
+    if publication.is_protected_except(&old, lease).await {
         return Err("原文件被其他下载使用".to_string());
     }
-    match tokio::fs::remove_file(old).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("删除原文件失败: {e}")),
-    }
-    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    input
-        .db
-        .replace_task_output(input.task_id, name, size)
+    let (size, version) = crate::output::publication::replace_plugin(
+        input.db,
+        &publication,
+        input.task_id,
+        old,
+        target.clone(),
+        returned,
+    )
+    .await
+    .map_err(|e| format!("replaceWith: {e}"))?;
+    Ok(Some((
+        size,
+        publication.protect_intermediate(target),
+        version,
+    )))
+}
+
+async fn finalize_audio_version(
+    path: Option<&str>,
+) -> Result<Option<PersistentFileVersion>, String> {
+    let Some(path) = path else { return Ok(None) };
+    let version = PersistentFileVersion::capture(Path::new(path))
         .await
-        .map_err(|e| format!("更新文件信息失败: {e}"))?;
-    Ok(Some((size, publication.protect_intermediate(target))))
+        .map_err(|e| format!("finalize 音轨: {e}"))?
+        .ok_or_else(|| "finalize 音轨不存在".to_string())?;
+    Ok(Some(version))
 }
 
 /// `finalize`：依次执行；`replaceWith` 生效后下一个插件看到新文件。返回最终
 /// 替换结果 `(文件名, 大小)`，无替换为 `None`。
-pub async fn run_finalize(
+pub(crate) async fn run_finalize(
     ic: &dyn TaskInterceptor,
     notes: &ActivityNotes,
     cancel: &CancellationToken,
     input: FinalizeInput<'_>,
     lease: &mut Option<Arc<Path>>,
-) -> Result<Option<(String, i64)>, InterceptAbort> {
+) -> Result<Finalized, InterceptAbort> {
     let stage = InterceptStage::Finalize;
+    let mut primary = input.landed.clone();
     let mut name = input.file_name.clone();
     let mut size = input.total_bytes;
     let mut replaced: Option<(String, i64)> = None;
@@ -578,6 +645,8 @@ pub async fn run_finalize(
                 .protect_intermediate(input.save_dir.join(&name)),
         );
     }
+    let mut audio = None;
+    let mut receipt = None;
     for entry in entries_for(ic, stage) {
         let ctx = FinalizeCtx {
             task: input.task,
@@ -594,7 +663,61 @@ pub async fn run_finalize(
                 continue;
             }
         };
-        match invoke::<FinalizeResult>(
+        let before = PersistentFileVersion::capture(&input.save_dir.join(&name))
+            .await
+            .map_err(|e| InterceptAbort {
+                identity: entry.identity.clone(),
+                stage,
+                message: format!("replaceWith: {e}"),
+            })?
+            .ok_or_else(|| InterceptAbort {
+                identity: entry.identity.clone(),
+                stage,
+                message: "replaceWith 原文件不存在".to_string(),
+            })?;
+        let abort = |message| InterceptAbort {
+            identity: entry.identity.clone(),
+            stage,
+            message,
+        };
+        if primary.as_ref().is_some_and(|expected| expected != &before) {
+            return Err(abort("finalize 原文件已变更".to_string()));
+        }
+        if audio.is_some()
+            && finalize_audio_version(input.audio_path.as_deref())
+                .await
+                .map_err(abort)?
+                != audio
+        {
+            return Err(abort("finalize 音轨已变更".to_string()));
+        }
+        if audio.is_none() && input.audio_path.is_some() {
+            audio = finalize_audio_version(input.audio_path.as_deref())
+                .await
+                .map_err(abort)?;
+        }
+        let operation = crate::db::PublicationId::new();
+        let calling =
+            serde_json::to_string(&(operation.key(), &entry.identity, &name, &before, &audio))
+                .map_err(|e| abort(e.to_string()))?;
+        let previous = match receipt.take() {
+            Some(value) => value,
+            None => input
+                .db
+                .prior_installation(input.task_id)
+                .await
+                .map_err(|e| abort(format!("load installation: {e}")))?,
+        };
+        if cancel.is_cancelled() {
+            primary = Some(before);
+            break;
+        }
+        input
+            .db
+            .transition_finalize(input.task_id, &save_dir, &name, &previous, &calling)
+            .await
+            .map_err(|e| abort(format!("prepare finalize: {e}")))?;
+        let result = invoke::<FinalizeResult>(
             ic,
             entry,
             stage,
@@ -602,8 +725,61 @@ pub async fn run_finalize(
             Some(cancel),
             Some(input.save_dir.clone().into()),
         )
-        .await
+        .await;
+        let outcome = match &result {
+            Invoke::Value(r) if r.fail.is_some() => "rejected",
+            Invoke::Value(r) if r.replace_with.is_some() => "replacement",
+            Invoke::Failed(error) => {
+                return Err(abort(format!("插件后处理无法确认交付结果: {error}")));
+            }
+            // Dropping a dispatched call gives us no result. Preserve the
+            // calling receipt so recovery cannot invoke it or seal delivery.
+            Invoke::Cancelled => {
+                return Err(abort("插件后处理已中断，无法确认交付结果".to_string()));
+            }
+            _ => "unchanged",
+        };
+        let target = match &result {
+            Invoke::Value(r) => r
+                .replace_with
+                .as_deref()
+                .filter(|n| super::patch::valid_file_name(n)),
+            _ => None,
+        };
+        let after = match target {
+            Some(next) if outcome == "replacement" && next != name => {
+                PersistentFileVersion::capture(&input.save_dir.join(next))
+                    .await
+                    .map_err(|e| abort(format!("replaceWith: {e}")))?
+            }
+            _ => None,
+        };
+        let returned = serde_json::to_string(&(
+            operation.key(),
+            &entry.identity,
+            &name,
+            &before,
+            &audio,
+            outcome,
+            target,
+            &after,
+        ))
+        .map_err(|e| abort(e.to_string()))?;
+        input
+            .db
+            .transition_finalize(input.task_id, &save_dir, &name, &calling, &returned)
+            .await
+            .map_err(|e| abort(format!("record finalize: {e}")))?;
+        let returned = receipt.insert(returned);
+        if audio.is_some()
+            && finalize_audio_version(input.audio_path.as_deref())
+                .await
+                .map_err(abort)?
+                != audio
         {
+            return Err(abort("finalize 音轨已变更".to_string()));
+        }
+        match result {
             Invoke::Value(r) => {
                 if let Some(message) = r.fail {
                     return Err(InterceptAbort {
@@ -613,8 +789,15 @@ pub async fn run_finalize(
                     });
                 }
                 if let Some(next) = r.replace_with {
-                    match replace_output(&input, &name, &next).await {
-                        Ok(Some((new_size, replacement_lease))) => {
+                    let claim = crate::output::publication::PluginReturn {
+                        operation,
+                        before: before.clone(),
+                        after,
+                        receipt: std::borrow::Cow::Borrowed(returned),
+                    };
+                    match replace_output(&input, &name, &next, claim, lease.as_ref()).await {
+                        Ok(Some((new_size, replacement_lease, version))) => {
+                            primary = Some(version);
                             *lease = Some(replacement_lease);
                             notes
                                 .add(format!("插件 {} 将下载文件替换为 {next}", entry.identity))
@@ -622,23 +805,51 @@ pub async fn run_finalize(
                             name = next;
                             size = new_size;
                             replaced = Some((name.clone(), size));
+                            continue;
                         }
                         Ok(None) => {}
-                        Err(e) => tolerate(notes, entry, stage, e).await?,
+                        Err(e) => {
+                            if entry.fail_task {
+                                return Err(abort(e));
+                            }
+                            input
+                                .db
+                                .require_uncontested_output(input.task_id, &save_dir, &name)
+                                .await
+                                .map_err(|err| abort(format!("{e}: {err}")))?;
+                            tolerate(notes, entry, stage, e).await?;
+                        }
                     }
                 }
             }
             Invoke::Nothing => {}
-            Invoke::Failed(e) => tolerate(notes, entry, stage, e).await?,
-            Invoke::Cancelled => {
-                notes
-                    .add("插件后处理已取消，任务按原文件完成".to_string())
-                    .await;
-                return Ok(replaced);
+            Invoke::Failed(_) | Invoke::Cancelled => {
+                unreachable!("unconfirmed calls never record a result")
             }
         }
+        // A no-op or tolerated failure still hands off the original file.
+        if PersistentFileVersion::capture(&input.save_dir.join(&name))
+            .await
+            .map_err(|err| abort(format!("finalize: {err}")))?
+            .as_ref()
+            != Some(&before)
+        {
+            return Err(abort("finalize 原文件已变更".to_string()));
+        }
+        primary = Some(before);
     }
-    Ok(replaced)
+    Ok(Finalized {
+        replaced,
+        primary,
+        audio,
+    })
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Finalized {
+    pub(crate) replaced: Option<(String, i64)>,
+    pub(crate) primary: Option<PersistentFileVersion>,
+    pub(crate) audio: Option<PersistentFileVersion>,
 }
 
 /// `remux` 的输入：轨道和输出路径都相对独立工作区。
@@ -1032,14 +1243,114 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn finalize_requires_registered_audio_before_calling_plugin() {
+        let (db, notes) = notes_with_task().await;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let task = task();
+        let file = dir.join(&task.file_name);
+        tokio::fs::write(&file, b"downloaded").await.unwrap();
+        let ic = ScriptedInterceptor::new(vec![entry("a@b", &[InterceptStage::Finalize], false)]);
+        let input = FinalizeInput {
+            landed: None,
+            task: &task,
+            db: &db,
+            task_id: &task.id,
+            save_dir: dir.clone(),
+            file_name: task.file_name.clone(),
+            total_bytes: 10,
+            audio_path: Some(dir.join("missing.audio").to_string_lossy().into_owned()),
+        };
+        let error = run_finalize(&ic, &notes, &CancellationToken::new(), input, &mut None)
+            .await
+            .expect_err("missing audio");
+        assert!(error.message.contains("音轨不存在"));
+        assert!(ic.seen.lock().unwrap().is_empty());
+        tokio::fs::remove_file(file).await.unwrap();
+        tokio::fs::remove_dir(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finalize_interrupted_after_dispatch_cannot_complete_or_replay() -> anyhow::Result<()> {
+        struct Interrupted {
+            entry: InterceptorEntry,
+            cancel: CancellationToken,
+        }
+
+        #[async_trait::async_trait]
+        impl TaskInterceptor for Interrupted {
+            fn entries(&self) -> &[InterceptorEntry] {
+                std::slice::from_ref(&self.entry)
+            }
+
+            fn source_url(&self) -> &str {
+                "https://example.com/source"
+            }
+
+            async fn call(
+                &self,
+                _: &str,
+                _: InterceptStage,
+                _: String,
+                _: Option<FileScope>,
+            ) -> Result<Option<String>, String> {
+                self.cancel.cancel();
+                std::future::pending().await
+            }
+        }
+
+        let (db, notes) = notes_with_task().await;
+        let dir = tempfile::tempdir()?;
+        let task = task();
+        db.set_task_location(&task.id, dir.path().to_str().unwrap(), &task.file_name)
+            .await?;
+        let file = dir.path().join(&task.file_name);
+        std::fs::write(&file, b"original")?;
+        let db = db.claim_run(&task.id, 1).await?;
+        let input = || FinalizeInput {
+            landed: None,
+            task: &task,
+            db: &db,
+            task_id: &task.id,
+            save_dir: dir.path().to_owned(),
+            file_name: task.file_name.clone(),
+            total_bytes: 8,
+            audio_path: None,
+        };
+        let ic = Interrupted {
+            entry: entry("a@b", &[InterceptStage::Finalize], false),
+            cancel: CancellationToken::new(),
+        };
+        let error = run_finalize(&ic, &notes, &ic.cancel, input(), &mut None)
+            .await
+            .expect_err("an interrupted hook has no delivery receipt");
+        assert!(error.message.contains("无法确认交付结果"));
+        let next = ScriptedInterceptor::new(vec![ic.entry]);
+        assert!(
+            run_finalize(&next, &notes, &CancellationToken::new(), input(), &mut None)
+                .await
+                .is_err()
+        );
+        assert!(next.seen.lock().unwrap().is_empty());
+        assert!(db.complete_transfer(&task.id, 8).await.is_err());
+        assert!(db.has_finalize_receipt(&task.id).await?);
+        assert_eq!(std::fs::read(file)?, b"original");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn finalize_rejects_same_name_replacement_if_output_disappeared() {
         let (db, notes) = notes_with_task().await;
         let save_dir =
             std::env::temp_dir().join(format!("finalize-reused-name-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir(&save_dir).await.unwrap();
         let task = task();
+        db.set_task_location(&task.id, save_dir.to_str().unwrap(), &task.file_name)
+            .await
+            .unwrap();
         let file = save_dir.join(&task.file_name);
         tokio::fs::write(&file, b"downloaded").await.unwrap();
+        let db = db.claim_run(&task.id, 1).await.unwrap();
         let ic = ScriptedInterceptor::new(vec![entry("a@b", &[InterceptStage::Finalize], true)])
             .reply(
                 "a@b",
@@ -1048,6 +1359,7 @@ pub(crate) mod tests {
             );
         let cancel = CancellationToken::new();
         let input = || FinalizeInput {
+            landed: None,
             task: &task,
             db: &db,
             task_id: &task.id,
@@ -1057,12 +1369,21 @@ pub(crate) mod tests {
             audio_path: None,
         };
         let mut lease = None;
+        let proof = run_finalize(&ic, &notes, &cancel, input(), &mut lease)
+            .await
+            .unwrap();
+        assert!(proof.replaced.is_none());
+        assert!(db.has_finalize_receipt(&task.id).await.unwrap());
         assert!(
             run_finalize(&ic, &notes, &cancel, input(), &mut lease)
                 .await
-                .unwrap()
-                .is_none()
+                .is_err()
         );
+        assert_eq!(ic.seen.lock().unwrap().len(), 1);
+        assert!(db.complete_transfer(&task.id, 10).await.is_err());
+        db.seal_delivery(&task.id, &proof).await.unwrap();
+        db.complete_transfer(&task.id, 10).await.unwrap();
+        assert!(!db.has_finalize_receipt(&task.id).await.unwrap());
         tokio::fs::remove_file(file).await.unwrap();
         let error = run_finalize(&ic, &notes, &cancel, input(), &mut lease)
             .await
@@ -1250,18 +1571,8 @@ pub(crate) mod tests {
         );
         let mut url = "https://example.com/a.bin".to_string();
         let mut spec = RequestSpec::default();
-        let mut target = RequestTarget {
-            url: &mut url,
-            spec: &mut spec,
-            file_name: None,
-            segment_count: None,
-            connection_cap: None,
-            hint_file_size: None,
-            range_verified: None,
-            is_resume: false,
-            kind: ProtocolKind::Http,
-            has_audio_track: false,
-        };
+        let mut target =
+            RequestTarget::for_refresh(&mut url, &mut spec, ProtocolKind::Http, false, false);
         let changed = run_refresh(
             &ic,
             &notes,
@@ -1296,6 +1607,107 @@ pub(crate) mod tests {
                 .any(|n| n == "插件 b@b 刷新了凭据（HTTP 403）：请求头")
         );
         assert!(notes.iter().all(|n| !n.contains("tok-new")));
+    }
+
+    #[tokio::test]
+    async fn refresh_cancelled_in_second_plugin_discards_first_patch() {
+        struct CancelSecond {
+            entries: [InterceptorEntry; 2],
+            cancel: CancellationToken,
+        }
+
+        #[async_trait::async_trait]
+        impl TaskInterceptor for CancelSecond {
+            fn entries(&self) -> &[InterceptorEntry] {
+                &self.entries
+            }
+
+            fn source_url(&self) -> &str {
+                "https://example.com/a.bin"
+            }
+
+            async fn call(
+                &self,
+                identity: &str,
+                _: InterceptStage,
+                arg: String,
+                _: Option<FileScope>,
+            ) -> Result<Option<String>, String> {
+                if identity == "a@a" {
+                    return Ok(Some(
+                        r#"{"cookies":"a=1","url":"https://example.com/new","removeHeaders":["Referer"]}"#
+                            .to_string(),
+                    ));
+                }
+                let ctx: serde_json::Value = serde_json::from_str(&arg).expect("context");
+                assert_eq!(ctx["request"]["cookies"], "a=1");
+                assert_eq!(ctx["request"]["url"], "https://example.com/new");
+                self.cancel.cancel();
+                std::future::pending().await
+            }
+        }
+
+        let (db, notes) = notes_with_task().await;
+        let stages = [InterceptStage::Refresh];
+        let ic = CancelSecond {
+            entries: [entry("a@a", &stages, true), entry("b@b", &stages, true)],
+            cancel: CancellationToken::new(),
+        };
+        let mut url = task().url;
+        let mut spec = RequestSpec::default();
+        let mut target =
+            RequestTarget::for_refresh(&mut url, &mut spec, ProtocolKind::Http, false, false);
+        let changed = run_refresh(
+            &ic,
+            &notes,
+            &ic.cancel,
+            &task(),
+            &RunMeta::default(),
+            403,
+            0,
+            &mut target,
+        )
+        .await
+        .expect("cancel");
+        assert!(!changed);
+        assert_eq!(url, task().url);
+        assert!(spec.cookies.is_empty());
+        assert!(!spec.pins.referrer);
+        assert!(plugin_notes(&db).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_reverted_by_second_plugin_does_not_grant_retry() {
+        let (db, notes) = notes_with_task().await;
+        let stage = InterceptStage::Refresh;
+        let ic = ScriptedInterceptor::new(vec![
+            entry("a@a", &[stage], true),
+            entry("b@b", &[stage], true),
+        ])
+        .reply("a@a", stage, Ok(Some(r#"{"cookies":"new"}"#)))
+        .reply("b@b", stage, Ok(Some(r#"{"cookies":"old"}"#)));
+        let mut url = task().url;
+        let mut spec = RequestSpec {
+            cookies: "old".to_string(),
+            ..Default::default()
+        };
+        let mut target =
+            RequestTarget::for_refresh(&mut url, &mut spec, ProtocolKind::Http, false, false);
+        let changed = run_refresh(
+            &ic,
+            &notes,
+            &CancellationToken::new(),
+            &task(),
+            &RunMeta::default(),
+            401,
+            0,
+            &mut target,
+        )
+        .await
+        .expect("refresh");
+        assert!(!changed);
+        assert_eq!(spec.cookies, "old");
+        assert!(plugin_notes(&db).await.is_empty());
     }
 
     #[tokio::test]
@@ -1426,16 +1838,11 @@ pub(crate) mod tests {
         let (db, notes) = notes_with_task().await;
         let task = task();
         let cancel = CancellationToken::new();
-        let workspace = RemuxWorkspace::new(
-            &db,
-            &task.id,
-            &std::env::temp_dir(),
-            Path::new("a.ts"),
-            None,
-            &cancel,
-        )
-        .await
-        .expect("create remux workspace");
+        let root = std::env::temp_dir().join(format!("fd-manifest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).expect("create fixture");
+        let workspace = RemuxWorkspace::new(&db, &task.id, &root, Path::new("a.ts"), None, &cancel)
+            .await
+            .expect("create remux workspace");
         let playlist =
             b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n";
         std::fs::write(workspace.root().join("segment.ts"), b"segment").expect("write segment");
@@ -1479,7 +1886,11 @@ pub(crate) mod tests {
         }
         let segment = workspace.root().join("segment.ts");
         drop(workspace);
-        assert!(!segment.exists());
+        assert_eq!(
+            std::fs::read(segment).expect("preserve unknown member"),
+            b"segment"
+        );
+        std::fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[tokio::test]

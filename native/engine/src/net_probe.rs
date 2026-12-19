@@ -30,7 +30,7 @@ const MIN_SLICE_BYTES: u64 = 256 * 1024;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
-const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 /// 单条路线在传输时长之外留给建连、握手与收尾的余量。
 const ROUTE_OVERHEAD: Duration = Duration::from_secs(40);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
@@ -38,6 +38,9 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 const PEAK_WINDOW_SAMPLES: usize = 5;
 
 static MEASURING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) static MEASUREMENT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// [`DownloadManager::probe_egress`] 的结果：任务起跑时会用的出口。
 pub(crate) struct ProbeEgress {
@@ -229,6 +232,11 @@ impl DownloadManager {
             .and_then(|id| self.probe_active_identity(id))
             .and_then(|identity| identity.current_for(&source.url))
         {
+            // A worker may have applied a method/body patch after creation. Reusing its
+            // UA must not turn that transaction back into a plain range GET.
+            if !spec.is_get_like() || spec.body.is_some() {
+                return Err(non_replayable());
+            }
             source.active_ua = Some(spec);
             Some(ua)
         } else {
@@ -289,12 +297,30 @@ impl DownloadManager {
         match (task_id, url) {
             (Some(task_id), None) => {
                 let db = self.database();
-                let task = db
-                    .load_task_by_id(task_id)
+                let (task, restricted) = db
+                    .load_task_for_probe(task_id)
                     .await
                     .map_err(|error| MeasureError::Failed(format!("{error:#}")))?
                     .ok_or(MeasureError::NotFound)?;
                 let url = parse_source_url(&task.url)?;
+                // Captured bodies are memory-only. The method survives completion and
+                // file clearance; a browser-only original cannot be fetched by its alias.
+                if restricted
+                    || !task.request_method.is_empty()
+                    || self.browser_owns_source(&task)
+                    || task.html_only
+                    || matches!(
+                        task.error_message.as_str(),
+                        crate::downloader::POST_ONLY_RESUME_MESSAGE
+                            | crate::downloader::POST_ONLY_ENDPOINT_MESSAGE
+                            | crate::downloader::BROWSER_ONLY_RESUME_MESSAGE
+                    )
+                    || crate::route_health::exit_pinned_active(
+                        &url[url::Position::BeforeHost..url::Position::AfterPort],
+                    )
+                {
+                    return Err(non_replayable());
+                }
                 let (cookies, referrer, headers) = crate::task_edit::request_context(db, &task)
                     .await
                     .map_err(|error| MeasureError::Failed(format!("{error:#}")))?;
@@ -392,6 +418,10 @@ impl DownloadManager {
             },
         }
     }
+}
+
+fn non_replayable() -> MeasureError {
+    MeasureError::InvalidArgument("task source does not allow additional probe requests".to_owned())
 }
 
 fn parse_source_url(raw: &str) -> Result<Url, MeasureError> {
@@ -541,7 +571,7 @@ async fn measure_bounded(source: &Source, prepared: Prepared, limits: Limits) ->
     let egress = prepared.proxy.log_endpoint();
     let label = prepared.label.clone();
     match tokio::time::timeout(
-        limits.max_duration + ROUTE_OVERHEAD,
+        limits.max_duration.saturating_add(ROUTE_OVERHEAD),
         measure_route(source, prepared, limits),
     )
     .await
@@ -687,48 +717,59 @@ async fn handshake_timing(
     let Some(server_name) = tls_server_name else {
         return timing;
     };
-    let stream = match stream.into_std() {
-        Ok(stream) => stream,
-        Err(error) => {
-            timing.error = Some(format!("TLS setup failed: {error}"));
-            return timing;
-        }
-    };
-    let handshake =
-        tokio::task::spawn_blocking(move || tls_handshake(stream, server_name, ignore_tls_errors))
-            .await;
-    match handshake {
+    let handshake = tls_handshake(stream, server_name, ignore_tls_errors);
+    match tokio::time::timeout(TLS_TIMEOUT, handshake).await {
         Ok(Ok(elapsed)) => timing.tls_ms = Some(millis(elapsed)),
         Ok(Err(error)) => timing.error = Some(format!("TLS handshake failed: {error}")),
-        Err(error) => timing.error = Some(format!("TLS handshake task failed: {error}")),
+        Err(_) => timing.error = Some("TLS handshake timed out".to_owned()),
     }
     timing
 }
 
-fn tls_handshake(
-    mut stream: std::net::TcpStream,
+// rustls 直接读写非阻塞套接字。握手与测量 future 同寿命，不把连接移给不可取消的阻塞线程。
+struct HandshakeSocket(tokio::net::TcpStream);
+
+impl std::io::Read for HandshakeSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.try_read(buf)
+    }
+}
+
+impl std::io::Write for HandshakeSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.try_write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // try_write 没有用户态缓冲。
+        Ok(())
+    }
+}
+
+async fn tls_handshake(
+    stream: tokio::net::TcpStream,
     server_name: String,
     ignore_tls_errors: bool,
 ) -> Result<Duration, String> {
-    stream
-        .set_nonblocking(false)
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(TLS_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(TLS_TIMEOUT))
-        .map_err(|error| error.to_string())?;
     let config = crate::tls::client_config(crate::tls::HttpVersion::Http1, ignore_tls_errors)?;
     let name =
         rustls::pki_types::ServerName::try_from(server_name).map_err(|error| error.to_string())?;
     let mut connection =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|error| error.to_string())?;
+    let mut socket = HandshakeSocket(stream);
     let started = Instant::now();
-    while connection.is_handshaking() {
-        connection
-            .complete_io(&mut stream)
-            .map_err(|error| error.to_string())?;
+    while connection.is_handshaking() || connection.wants_write() {
+        let ready = if connection.wants_write() {
+            socket.0.writable().await
+        } else {
+            socket.0.readable().await
+        };
+        ready.map_err(|error| error.to_string())?;
+        match connection.complete_io(&mut socket) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error.to_string()),
+        }
     }
     Ok(started.elapsed())
 }
@@ -743,44 +784,57 @@ struct ConnOutcome {
 /// 多连接共享的计数与停止信号。
 struct Shared {
     total: AtomicU64,
-    stop: AtomicBool,
-    budget_hit: AtomicBool,
+    stop: CancellationToken,
     max_bytes: u64,
+    deadline: tokio::time::Instant,
 }
 
 impl Shared {
-    fn add(&self, bytes: u64) {
-        let total = self.total.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if total >= self.max_bytes {
-            self.budget_hit.store(true, Ordering::Relaxed);
-            self.stop.store(true, Ordering::Relaxed);
+    fn add(&self, bytes: u64) -> u64 {
+        let before = self
+            .total
+            .update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                total.saturating_add(bytes).min(self.max_bytes)
+            });
+        let remaining = self.max_bytes - before;
+        if bytes >= remaining {
+            self.stop.cancel();
+        }
+        bytes.min(remaining)
+    }
+
+    // Poll cancellation first: a ready body can exhaust the allowance before
+    // join_all even polls the next range request. Wake blocked readers too.
+    async fn until_stopped<T>(&self, operation: impl Future<Output = T>) -> Option<T> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => None,
+            () = tokio::time::sleep_until(self.deadline) => None,
+            result = operation => (tokio::time::Instant::now() < self.deadline).then_some(result),
         }
     }
 }
 
-async fn read_body(
-    mut response: reqwest::Response,
-    shared: &Shared,
-    deadline: tokio::time::Instant,
-) -> ConnOutcome {
+async fn read_body(mut response: reqwest::Response, shared: &Shared) -> ConnOutcome {
     let mut outcome = ConnOutcome {
         bytes: 0,
         error: None,
         eof: false,
     };
-    while !shared.stop.load(Ordering::Relaxed) {
-        match tokio::time::timeout_at(deadline, response.chunk()).await {
-            Err(_) => break,
-            Ok(Ok(Some(chunk))) => {
+    while let Some(chunk) = shared.until_stopped(response.chunk()).await {
+        match chunk {
+            Ok(Some(chunk)) => {
                 let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-                outcome.bytes = outcome.bytes.saturating_add(len);
-                shared.add(len);
+                outcome.bytes += shared.add(len);
             }
-            Ok(Ok(None)) => {
+            Ok(None) => {
                 outcome.eof = true;
                 break;
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 outcome.error = Some(format!("read failed: {error}"));
                 break;
             }
@@ -789,11 +843,44 @@ async fn read_body(
     outcome
 }
 
-/// `Content-Range: bytes a-b/total` 的总大小。
-fn content_range_total(response: &reqwest::Response) -> Option<u64> {
-    let value = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
-    let (_, total) = value.rsplit_once('/')?;
-    total.trim().parse().ok()
+/// 只有合法的 `bytes a-b/*` 才返回未知总量；不能拿片段长度推算来源大小。
+fn checked_range_total(
+    response: &reqwest::Response,
+    offset: u64,
+) -> Result<Option<u64>, &'static str> {
+    const INVALID: &str = "invalid Content-Range for requested bytes";
+    fn decimal(value: &str) -> Result<u64, &'static str> {
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        value.parse().map_err(|_| INVALID)
+    }
+
+    let mut ranges = response.headers().get_all(CONTENT_RANGE).into_iter();
+    let (Some(range), None) = (ranges.next(), ranges.next()) else {
+        return Err(INVALID);
+    };
+    let value = range.to_str().map_err(|_| INVALID)?;
+    let (unit, range) = value.split_once(' ').ok_or(INVALID)?;
+    let (span, total) = range.split_once('/').ok_or(INVALID)?;
+    let (start, end) = span.split_once('-').ok_or(INVALID)?;
+    let end = decimal(end)?;
+    if !unit.eq_ignore_ascii_case("bytes") || decimal(start)? != offset || end < offset {
+        return Err(INVALID);
+    }
+    if let Some(length) = content_length(response)
+        && length.checked_sub(1) != Some(end - offset)
+    {
+        return Err(INVALID);
+    }
+    if total == "*" {
+        return Ok(None);
+    }
+    let total = decimal(total)?;
+    if total <= end {
+        return Err(INVALID);
+    }
+    Ok(Some(total))
 }
 
 fn content_length(response: &reqwest::Response) -> Option<u64> {
@@ -811,6 +898,7 @@ async fn open_range(
     prepared: &Prepared,
     source: &Source,
     offset: u64,
+    deadline: tokio::time::Instant,
 ) -> Result<reqwest::Response, String> {
     let request = crate::downloader::build_request(
         &prepared.client,
@@ -821,18 +909,66 @@ async fn open_range(
     .with_user_agent_spec(source.active_ua.as_deref())
     .header("Range", format!("bytes={offset}-"))
     .header("Accept-Encoding", "identity");
-    match tokio::time::timeout(FIRST_BYTE_TIMEOUT, request.send()).await {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => Err(format!("{error:#}")),
-        Err(_) => Err("no response headers within 20 s".to_owned()),
-    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    request
+        .timeout(remaining.min(HEADER_TIMEOUT))
+        .send()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+async fn read_additional_range(
+    prepared: &Prepared,
+    source: &Source,
+    offset: u64,
+    total: u64,
+    shared: &Shared,
+) -> Option<ConnOutcome> {
+    let error = match shared
+        .until_stopped(open_range(prepared, source, offset, shared.deadline))
+        .await?
+    {
+        Ok(response) if response.status() == StatusCode::PARTIAL_CONTENT => {
+            match checked_range_total(&response, offset) {
+                Ok(Some(size)) if size == total => return Some(read_body(response, shared).await),
+                Ok(_) => "inconsistent Content-Range total".to_owned(),
+                Err(error) => error.to_owned(),
+            }
+        }
+        Ok(response) => format!("HTTP {}", response.status()),
+        Err(error) => error,
+    };
+    Some(ConnOutcome {
+        bytes: 0,
+        error: Some(error),
+        eof: false,
+    })
 }
 
 async fn transfer(source: &Source, prepared: &Prepared, limits: Limits, report: &mut RouteReport) {
     let started = Instant::now();
-    let first = match open_range(prepared, source, 0).await {
-        Ok(response) => response,
-        Err(error) => {
+    let Some(deadline) = tokio::time::Instant::now().checked_add(limits.max_duration) else {
+        report.error = Some("measurement duration is too large".into());
+        report.stopped_by = "error".into();
+        return;
+    };
+    let shared = Shared {
+        total: AtomicU64::new(0),
+        stop: CancellationToken::new(),
+        max_bytes: limits.max_bytes,
+        deadline,
+    };
+    let first = match shared
+        .until_stopped(open_range(prepared, source, 0, deadline))
+        .await
+    {
+        None => {
+            report.error = Some("no response headers within measurement budget".into());
+            report.stopped_by = "time".into();
+            return;
+        }
+        Some(Ok(response)) => response,
+        Some(Err(error)) => {
             report.error = Some(error);
             report.stopped_by = "error".to_owned();
             return;
@@ -847,12 +983,19 @@ async fn transfer(source: &Source, prepared: &Prepared, limits: Limits, report: 
         return;
     }
     let ranged = status == StatusCode::PARTIAL_CONTENT;
-    report.range_supported = Some(ranged);
     report.total_bytes = if ranged {
-        content_range_total(&first)
+        match checked_range_total(&first, 0) {
+            Ok(total) => total,
+            Err(error) => {
+                report.error = Some(error.to_owned());
+                report.stopped_by = "error".into();
+                return;
+            }
+        }
     } else {
         content_length(&first)
     };
+    report.range_supported = Some(ranged);
     let connections = match (ranged, report.total_bytes) {
         (true, Some(total)) if source.connections > 1 => {
             let by_size = (total / MIN_SLICE_BYTES).max(1);
@@ -862,48 +1005,27 @@ async fn transfer(source: &Source, prepared: &Prepared, limits: Limits, report: 
         }
         _ => 1,
     };
-    let shared = Shared {
-        total: AtomicU64::new(0),
-        stop: AtomicBool::new(false),
-        budget_hit: AtomicBool::new(false),
-        max_bytes: limits.max_bytes,
-    };
     let transfer_started = Instant::now();
-    let deadline = tokio::time::Instant::now() + limits.max_duration;
     let total_size = report.total_bytes.unwrap_or(0);
     let shared_ref = &shared;
     let mut readers = Vec::with_capacity(usize::try_from(connections).unwrap_or(1));
-    readers.push(futures_util::future::Either::Left(read_body(
-        first, shared_ref, deadline,
-    )));
+    readers.push(futures_util::future::Either::Left(async move {
+        Some(read_body(first, shared_ref).await)
+    }));
     for index in 1..connections {
         let offset = total_size / u64::from(connections) * u64::from(index);
-        readers.push(futures_util::future::Either::Right(async move {
-            match open_range(prepared, source, offset).await {
-                Ok(response) if response.status() == StatusCode::PARTIAL_CONTENT => {
-                    read_body(response, shared_ref, deadline).await
-                }
-                Ok(response) => ConnOutcome {
-                    bytes: 0,
-                    error: Some(format!("HTTP {}", response.status())),
-                    eof: false,
-                },
-                Err(error) => ConnOutcome {
-                    bytes: 0,
-                    error: Some(error),
-                    eof: false,
-                },
-            }
-        }));
+        readers.push(futures_util::future::Either::Right(read_additional_range(
+            prepared, source, offset, total_size, shared_ref,
+        )));
     }
-    let done = AtomicBool::new(false);
-    let sampler = sample_peak(&shared, &done);
     let readers = async {
         let outcomes = join_all(readers).await;
-        done.store(true, Ordering::Relaxed);
+        shared.stop.cancel();
         outcomes
     };
-    let (peak, outcomes) = tokio::join!(sampler, readers);
+    let (peak, outcomes) = tokio::join!(sample_peak(&shared), readers);
+    // A cancelled first-response wait never established a data connection.
+    let outcomes = || outcomes.iter().flatten();
     let seconds = transfer_started.elapsed().as_secs_f64();
     let bytes = shared.total.load(Ordering::Relaxed);
     report.bytes = bytes;
@@ -911,20 +1033,18 @@ async fn transfer(source: &Source, prepared: &Prepared, limits: Limits, report: 
     report.avg_bytes_per_sec = per_second(bytes, seconds);
     report.peak_bytes_per_sec = peak.max(report.avg_bytes_per_sec);
     report.connections_used = u32::try_from(
-        outcomes
-            .iter()
+        outcomes()
             .filter(|outcome| outcome.bytes > 0 || outcome.error.is_none())
             .count(),
     )
     .unwrap_or(u32::MAX);
-    report.per_connection_bytes_per_sec = outcomes
-        .iter()
+    report.per_connection_bytes_per_sec = outcomes()
         .map(|outcome| per_second(outcome.bytes, seconds))
         .collect();
-    let first_error = outcomes.iter().find_map(|outcome| outcome.error.clone());
-    report.stopped_by = if shared.budget_hit.load(Ordering::Relaxed) {
+    let first_error = outcomes().find_map(|outcome| outcome.error.clone());
+    report.stopped_by = if bytes == limits.max_bytes {
         "bytes"
-    } else if outcomes.iter().any(|outcome| outcome.eof) && bytes > 0 {
+    } else if outcomes().any(|outcome| outcome.eof) && bytes > 0 {
         "eof"
     } else if bytes == 0 && first_error.is_some() {
         "error"
@@ -949,14 +1069,15 @@ fn per_second(bytes: u64, seconds: f64) -> u64 {
 }
 
 /// 每 200 ms 取一次累计字节，返回 1 秒滑动窗口内的峰值速率。
-async fn sample_peak(shared: &Shared, done: &AtomicBool) -> u64 {
+async fn sample_peak(shared: &Shared) -> u64 {
     let mut samples = std::collections::VecDeque::with_capacity(PEAK_WINDOW_SAMPLES + 1);
     samples.push_back(0_u64);
     let mut peak = 0_u64;
-    let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
-    interval.tick().await;
-    while !done.load(Ordering::Relaxed) {
-        interval.tick().await;
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + SAMPLE_INTERVAL,
+        SAMPLE_INTERVAL,
+    );
+    while shared.until_stopped(interval.tick()).await.is_some() {
         let total = shared.total.load(Ordering::Relaxed);
         samples.push_back(total);
         if samples.len() > PEAK_WINDOW_SAMPLES + 1 {
@@ -974,24 +1095,607 @@ async fn sample_peak(shared: &Shared, done: &AtomicBool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{Db, NewTaskRow};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn manager(db: Db) -> DownloadManager {
+        DownloadManager::new(
+            db,
+            crate::download_manager::DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: "/tmp".into(),
+                app_data_dir: String::new(),
+                data_dir: std::env::temp_dir(),
+                bt_config: Default::default(),
+                proxy_config: ProxyConfig::default(),
+                user_agent: String::new(),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .unwrap()
+    }
+
+    async fn request_headers(listener: &TcpListener) -> (TcpStream, String) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        (
+            stream,
+            String::from_utf8(head).unwrap().to_ascii_lowercase(),
+        )
+    }
+
+    async fn expect_closed(mut stream: TcpStream) {
+        match stream.read(&mut [0]).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected peer to close: {result:?}"),
+        }
+    }
+
+    fn task_request(id: &str) -> MeasureRequest {
+        MeasureRequest {
+            task_id: Some(id.into()),
+            routes: vec!["direct".into()],
+            connections: Some(3),
+            max_bytes: 4,
+            max_duration: Duration::from_secs(10),
+            ..MeasureRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn non_replayable_tasks_are_rejected_before_dialing_or_spending_the_original_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let browser = crate::task_edit::BrowserSource::from_urls(Some("https://page.test/"), None);
+        let row = |id| NewTaskRow {
+            id,
+            url: &url,
+            file_name: "file",
+            save_dir: "/tmp",
+            status: 2,
+            ..Default::default()
+        };
+        db.insert_new_tasks(
+            &[
+                NewTaskRow {
+                    request_method: "POST",
+                    status: 3,
+                    ..row("cleared")
+                },
+                NewTaskRow {
+                    request_method: "PUT",
+                    ..row("captured")
+                },
+                NewTaskRow {
+                    origin_url: " BlOb:https://page.test/1",
+                    ..row("blob")
+                },
+                NewTaskRow {
+                    origin_url: "data:,captured",
+                    ..row("data")
+                },
+                NewTaskRow {
+                    browser_source: browser.as_ref(),
+                    ..row("hint")
+                },
+                NewTaskRow {
+                    resolver_plugin_id: "ephemeral",
+                    ..row("resolved")
+                },
+                NewTaskRow {
+                    resolver_item: "episode",
+                    ..row("unresolved")
+                },
+                NewTaskRow {
+                    status: 4,
+                    error_message: crate::downloader::POST_ONLY_RESUME_MESSAGE,
+                    ..row("lost")
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(db.begin_task_file_clear("cleared").await.unwrap());
+        db.finish_task_file_clear("cleared", true).await.unwrap();
+        db.set_task_range_verified("hint", false).await.unwrap();
+        let manager = manager(db.clone());
+        let before = db.load_all_tasks().await.unwrap();
+        for task in &before {
+            assert!(
+                matches!(
+                    manager
+                        .measure_routes_future(task_request(&task.task_id))
+                        .await,
+                    Err(MeasureError::InvalidArgument(_))
+                ),
+                "{}",
+                task.task_id
+            );
+        }
+        assert_eq!(db.load_all_tasks().await.unwrap(), before);
+        assert!(manager.retry_pending_task_ids().is_empty());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn paused_queued_and_browser_sources_refuse_measurement_after_reopen() {
+        use crate::download_manager::{BrowserDownloadStartSpec, NewTaskSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let save_dir = dir.path().to_str().unwrap().to_owned();
+        let db = Db::open(dir.path()).await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let mut live = manager(db.clone());
+        live.load_queues().await.unwrap();
+        let mut ids = Vec::new();
+        for (name, hint, paused) in [("paused", -1, true), ("queued", 42, false)] {
+            let id = live
+                .create_task(NewTaskSpec {
+                    url: format!("{url}/{name}"),
+                    save_dir: save_dir.clone(),
+                    file_name: name.into(),
+                    queue_id: crate::model::LATER_QUEUE_ID.into(),
+                    hint_file_size: hint,
+                    start_paused: paused,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                db.load_task_by_id(&id).await.unwrap().unwrap().status,
+                if paused { 2 } else { 0 }
+            );
+            ids.push(id);
+        }
+        assert!(live.has_pending_downloads());
+        ids.push(
+            live.start_browser_download(BrowserDownloadStartSpec {
+                url: format!("{url}/browser"),
+                file_name: "browser".into(),
+                save_dir,
+                queue_id: crate::model::MAIN_QUEUE_ID.into(),
+                referrer: String::new(),
+                total_bytes: 42,
+                request_method: String::new(),
+                category_route: None,
+            })
+            .await
+            .unwrap(),
+        );
+        async fn rejected(manager: &DownloadManager, ids: &[String]) {
+            for id in ids {
+                assert!(
+                    matches!(
+                        manager.measure_routes_future(task_request(id)).await,
+                        Err(MeasureError::InvalidArgument(_))
+                    ),
+                    "{id}"
+                );
+            }
+        }
+        rejected(&live, &ids).await;
+        drop(live);
+        db.close().await;
+        drop(db);
+        let reopened = Db::open(dir.path()).await.unwrap();
+        let next = manager(reopened.clone());
+        rejected(&next, &ids).await;
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(next);
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_probe_leaves_the_captured_body_for_the_original_task() {
+        use crate::download_manager::{NewTaskSpec, TaskDonePhase};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let mut manager = manager(db.clone());
+        manager.load_queues().await.unwrap();
+        let mut done = manager.take_done_rx().unwrap();
+        let id = manager
+            .create_task(NewTaskSpec {
+                url: format!("http://{}/form", listener.local_addr().unwrap()),
+                save_dir: dir.path().to_str().unwrap().into(),
+                file_name: "form.bin".into(),
+                method: Some("POST".into()),
+                body: Some(crate::downloader::CapturedRequestBody::Urlencoded {
+                    raw: "k=v".into(),
+                }),
+                hint_file_size: -1,
+                start_paused: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let before = db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert!(matches!(
+            manager.measure_routes_future(task_request(&id)).await,
+            Err(MeasureError::InvalidArgument(_))
+        ));
+        assert_eq!(db.load_task_by_id(&id).await.unwrap().unwrap(), before);
+        let server = async {
+            let (mut stream, head) = request_headers(&listener).await;
+            assert!(head.starts_with("post /form "), "{head}");
+            assert!(!head.contains("range:"), "{head}");
+            let mut body = [0; 3];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"k=v");
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+            ).await.unwrap();
+        };
+        let download = async {
+            manager.resume_task(&id).await;
+            loop {
+                let event = done.recv().await.unwrap();
+                assert_eq!(event.task_id, id);
+                manager.on_task_done(&event).await;
+                if matches!(event.phase, TaskDonePhase::Finished) {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, download);
+        })
+        .await
+        .unwrap();
+        let after = db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(after.status, 3, "{}", after.error_message);
+        assert_eq!(
+            std::fs::read(dir.path().join(after.file_name)).unwrap(),
+            b"data"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_live_measurement_releases_the_slot_and_preserves_task_accounting() {
+        let _measurement = MEASUREMENT_TEST.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "plain";
+        db.insert_task(id, &url, "file", "/tmp", 1, 64, "", "", "", 4)
+            .await
+            .unwrap();
+        db.update_task_progress(id, 19).await.unwrap();
+        db.set_task_range_verified(id, false).await.unwrap();
+        let manager = manager(db.clone());
+        #[cfg(feature = "plugins")]
+        let manager = {
+            let mut manager = manager;
+            manager.set_max_auto_retries(1);
+            manager.plugin_request_retry(id, 60_000).await;
+            assert_eq!(manager.retry_pending_task_ids(), [id]);
+            manager
+        };
+        let before = db.load_task_by_id(id).await.unwrap().unwrap();
+        let retries = manager.retry_pending_task_ids();
+        let accept = || async {
+            // The independent handshake sends no HTTP.
+            expect_closed(listener.accept().await.unwrap().0).await;
+            let (stream, head) = request_headers(&listener).await;
+            assert!(head.starts_with("get /file "), "{head}");
+            stream
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut first = Box::pin(
+                manager
+                    .measure_routes_future(task_request(id))
+                    .await
+                    .unwrap(),
+            );
+            let pending = tokio::select! {
+                stream = accept() => stream,
+                report = &mut first => panic!("unexpected early report: {report:?}"),
+            };
+            assert!(matches!(
+                manager.measure_routes_future(task_request(id)).await,
+                Err(MeasureError::Busy)
+            ));
+            drop(first);
+            expect_closed(pending).await;
+            let next = manager
+                .measure_routes_future(task_request(id))
+                .await
+                .unwrap();
+            let server =
+                async {
+                    accept().await.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+                ).await.unwrap();
+                };
+            let (report, ()) = tokio::join!(next, server);
+            let route = &report.routes[0];
+            assert!(route.ok, "{route:?}");
+            assert_eq!((route.bytes, route.connections_used), (4, 1));
+            assert_eq!(route.stopped_by, "bytes");
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.retry_pending_task_ids(), retries);
+        assert_eq!(db.load_task_by_id(id).await.unwrap().unwrap(), before);
+        assert!(!db.get_task_range_verified(id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_tls_closes_the_handshake_before_the_next_measurement() {
+        let _measurement = MEASUREMENT_TEST.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manager = manager(Db::connect("sqlite::memory:").await.unwrap());
+        let request = MeasureRequest {
+            url: Some(format!("https://{}/file", listener.local_addr().unwrap())),
+            routes: vec!["direct".into()],
+            max_duration: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let mut measurement = Box::pin(
+            manager
+                .measure_routes_future(request.clone())
+                .await
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let client_hello = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut record = [0; 5];
+                stream.read_exact(&mut record).await.unwrap();
+                assert_eq!(record[0], 22, "expected TLS handshake record");
+                let length = usize::from(u16::from_be_bytes([record[3], record[4]]));
+                let mut payload = vec![0; length];
+                stream.read_exact(&mut payload).await.unwrap();
+                assert_eq!(payload.first(), Some(&1), "expected ClientHello");
+                stream
+            };
+            let stream = tokio::select! {
+                stream = client_hello => stream,
+                report = &mut measurement => panic!("unexpected early report: {report:?}"),
+            };
+            drop(measurement);
+            expect_closed(stream).await;
+            drop(manager.measure_routes_future(request).await.unwrap());
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            listener.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    async fn transfer_setup(connections: u32) -> (TcpListener, Source, Prepared) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = MeasureRequest {
+            url: Some(format!("http://{}/file", listener.local_addr().unwrap())),
+            connections: Some(connections),
+            ..Default::default()
+        };
+        let manager = manager(Db::connect("sqlite::memory:").await.unwrap());
+        let source = manager.measure_source(&request).await.unwrap();
+        let prepared = prepare_config(
+            &source,
+            "direct".into(),
+            ProxyConfig::default(),
+            String::new(),
+            "",
+        )
+        .unwrap();
+        (listener, source, prepared)
+    }
+
+    async fn measure_responses(first: &str, second: Option<&str>) -> RouteReport {
+        let (listener, source, prepared) = transfer_setup(2).await;
+        let limits = Limits {
+            max_bytes: 16,
+            max_duration: Duration::from_secs(10),
+        };
+        let mut report = RouteReport::default();
+        let server = async {
+            for (index, headers) in std::iter::once(first).chain(second).enumerate() {
+                let (mut stream, head) = request_headers(&listener).await;
+                let offset = if index == 0 { 0 } else { MIN_SLICE_BYTES };
+                let range = format!("range: bytes={offset}-");
+                assert!(head.lines().any(|line| line == range), "{head}");
+                let reply = format!(
+                    "HTTP/1.1 {headers}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, transfer(&source, &prepared, limits, &mut report));
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            listener.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        report
+    }
+
+    #[tokio::test]
+    async fn invalid_first_range_neither_opens_more_connections_nor_counts_data() {
+        for headers in [
+            "206 Partial Content",
+            "206 Partial Content\r\nContent-Range: items 0-3/524288",
+            "206 Partial Content\r\nContent-Range: bytes 1-4/524288",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/3",
+            "206 Partial Content\r\nContent-Range: bytes 0-2/524288",
+            "206 Partial Content\r\nContent-Range: bytes +0-3/524288",
+            "206 Partial Content\r\nContent-Range: bytes 0-+3/524288",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/+524288",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/18446744073709551616",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/*/524288",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/524288, bytes 0-3/524288",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/524288\r\nContent-Range: bytes 0-3/524288",
+        ] {
+            let report = measure_responses(headers, None).await;
+            assert!(
+                !report.ok && report.error.is_some(),
+                "{headers}: {report:?}"
+            );
+            assert_eq!(report.http_status, Some(206));
+            assert_eq!(report.stopped_by, "error");
+            assert_eq!((report.range_supported, report.total_bytes), (None, None));
+            assert_eq!((report.bytes, report.connections_used), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_matching_additional_ranges_contribute_to_a_measurement() {
+        let first = "206 Partial Content\r\nContent-Range: bytes 0-3/524288";
+        for second in [
+            "200 OK",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/524288",
+            "206 Partial Content\r\nContent-Range: bytes 262144-262143/524288",
+            "206 Partial Content\r\nContent-Range: bytes 262144-262147/524289",
+            "206 Partial Content\r\nContent-Range: bytes 262144-262147/*",
+        ] {
+            let report = measure_responses(first, Some(second)).await;
+            assert!(report.ok && report.error.is_some(), "{second}: {report:?}");
+            assert_eq!(report.stopped_by, "eof");
+            assert_eq!(report.total_bytes, Some(524288));
+            assert_eq!((report.bytes, report.connections_used), (4, 1));
+        }
+        let second = "206 Partial Content\r\nContent-Range: bytes 262144-262147/524288";
+        let report = measure_responses(first, Some(second)).await;
+        assert!(report.ok && report.error.is_none(), "{report:?}");
+        assert_eq!((report.bytes, report.connections_used), (8, 2));
+    }
+
+    #[tokio::test]
+    async fn unknown_range_total_and_full_response_use_one_connection() {
+        for (headers, ranged, total) in [
+            (
+                "206 Partial Content\r\nContent-Range: Bytes 0-3/*",
+                true,
+                None,
+            ),
+            ("200 OK", false, Some(4)),
+        ] {
+            let report = measure_responses(headers, None).await;
+            assert!(report.ok && report.error.is_none(), "{report:?}");
+            assert_eq!(report.range_supported, Some(ranged));
+            assert_eq!(report.total_bytes, total);
+            assert_eq!((report.bytes, report.connections_used), (4, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_and_time_limits_interrupt_blocked_bodies_and_range_header_waits() {
+        let (listener, source, prepared) = transfer_setup(3).await;
+        // A ready first body can consume the entire budget before join_all polls
+        // another reader. Its first poll must not even connect to the listener.
+        let shared = Shared {
+            total: AtomicU64::new(0),
+            stop: CancellationToken::new(),
+            max_bytes: 1,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        };
+        let server = async {
+            let (mut first, _) = request_headers(&listener).await;
+            first.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/786432\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+            ).await.unwrap();
+        };
+        let client = async {
+            let first = open_range(&prepared, &source, 0, shared.deadline)
+                .await
+                .unwrap();
+            assert_eq!(read_body(first, &shared).await.bytes, 1);
+            tokio::select! {
+                biased;
+                result = listener.accept() => panic!("extra connection: {result:?}"),
+                result = read_additional_range(
+                    &prepared, &source, MIN_SLICE_BYTES, 3 * MIN_SLICE_BYTES, &shared,
+                ) => {
+                    assert!(result.is_none());
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
+
+        for fill_budget in [true, false] {
+            let limits = Limits {
+                max_bytes: 4,
+                max_duration: if fill_budget {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(500)
+                },
+            };
+            let mut report = RouteReport::default();
+            let server = async {
+                let (mut first, head) = request_headers(&listener).await;
+                assert!(head.contains("range: bytes=0-"), "{head}");
+                first.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-786431/786432\r\nContent-Length: 786432\r\nConnection: close\r\n\r\na"
+                ).await.unwrap();
+                let (mut second, head) = request_headers(&listener).await;
+                let (pending, _) = request_headers(&listener).await;
+                let offset = if head.contains("range: bytes=262144-") {
+                    262144
+                } else {
+                    524288
+                };
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-786431/786432\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    786432 - offset,
+                    if fill_budget { "bcd" } else { "b" },
+                );
+                second.write_all(response.as_bytes()).await.unwrap();
+                tokio::join!(
+                    expect_closed(first),
+                    expect_closed(second),
+                    expect_closed(pending)
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(server, transfer(&source, &prepared, limits, &mut report));
+            })
+            .await
+            .unwrap();
+            assert!(report.ok && report.error.is_none(), "{report:?}");
+            assert_eq!(
+                report.stopped_by,
+                if fill_budget { "bytes" } else { "time" }
+            );
+            assert_eq!(report.bytes, if fill_budget { 4 } else { 2 });
+            assert_eq!(report.connections_used, 2);
+            assert_eq!(report.per_connection_bytes_per_sec.len(), 2);
+        }
+    }
 
     #[tokio::test]
     async fn task_route_probe_keeps_issued_headers_only_on_the_issuing_origin() {
         use std::collections::HashMap;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        async fn request_headers(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(stream.read_u8().await.unwrap());
-            }
-            (
-                stream,
-                String::from_utf8(head).unwrap().to_ascii_lowercase(),
-            )
-        }
 
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1033,23 +1737,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let manager = DownloadManager::new(
-            db,
-            crate::download_manager::DownloadManagerConfig {
-                max_concurrent: 1,
-                speed_limit_bps: 0,
-                upload_limit_bps: 0,
-                default_save_dir: "/tmp".into(),
-                app_data_dir: String::new(),
-                data_dir: std::env::temp_dir(),
-                bt_config: Default::default(),
-                proxy_config: ProxyConfig::default(),
-                user_agent: String::new(),
-            },
-            Arc::new(crate::NoopSink),
-            Arc::new(crate::NoopSelection),
-        )
-        .unwrap();
+        let manager = manager(db);
         let source = manager
             .measure_source(&MeasureRequest {
                 task_id: Some(id.into()),
@@ -1085,7 +1773,8 @@ mod tests {
                 .unwrap();
         };
         let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, open_range(&prepared, &source, 0))
+            let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
+            tokio::join!(server, open_range(&prepared, &source, 0, deadline))
         })
         .await
         .unwrap();
@@ -1118,17 +1807,15 @@ mod tests {
     }
 
     #[test]
-    fn budget_hit_stops_all_readers() {
+    fn final_chunk_cannot_overflow_or_exceed_the_remaining_budget() {
         let shared = Shared {
-            total: AtomicU64::new(0),
-            stop: AtomicBool::new(false),
-            budget_hit: AtomicBool::new(false),
-            max_bytes: 10,
+            total: AtomicU64::new(u64::MAX - 2),
+            stop: CancellationToken::new(),
+            max_bytes: u64::MAX,
+            deadline: tokio::time::Instant::now(),
         };
-        shared.add(6);
-        assert!(!shared.stop.load(Ordering::Relaxed));
-        shared.add(4);
-        assert!(shared.stop.load(Ordering::Relaxed));
-        assert!(shared.budget_hit.load(Ordering::Relaxed));
+        assert_eq!(shared.add(4), 2);
+        assert_eq!(shared.total.load(Ordering::Relaxed), u64::MAX);
+        assert!(shared.stop.is_cancelled());
     }
 }

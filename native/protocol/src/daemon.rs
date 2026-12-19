@@ -4991,6 +4991,66 @@ pub struct DiagnosticsProbeResult {
 // Webhook 任务事件推送（免费自托管）
 // ---------------------------------------------------------------------------
 
+/// Per-process endpoint derived only from a canonical daemon instance UUID.
+pub fn webhook_history_socket(instance: &str) -> Option<String> {
+    let bytes = instance.as_bytes();
+    if bytes.len() != 36
+        || !bytes.iter().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    Some(format!("wh-{}", instance.get(20..)?))
+}
+
+/// Opaque identifiers issued by the local history owner. Never a user credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebhookHistoryIntent {
+    pub library_id: String,
+    pub grant_id: String,
+    pub generation: i64,
+    pub operation_id: String,
+}
+
+/// PC-only history protocol. The transport, not this request, supplies the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "action",
+    content = "payload",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WebhookHistoryCommand {
+    Prepare { visible_ids: Vec<String> },
+    Commit(WebhookHistoryIntent),
+    Resolve(WebhookHistoryIntent),
+    Acknowledge(WebhookHistoryIntent),
+}
+
+/// Only a fresh preparation authorizes the caller to send one commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    content = "intent",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WebhookHistoryReply {
+    Prepared(WebhookHistoryIntent),
+    Pending(WebhookHistoryIntent),
+    Committed(WebhookHistoryIntent),
+    Rejected(WebhookHistoryIntent),
+    Acknowledged(WebhookHistoryIntent),
+    Stale,
+}
+
 /// 一条投递记录（`GET /api/v1/webhooks/deliveries` 列表项）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

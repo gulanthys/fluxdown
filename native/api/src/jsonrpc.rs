@@ -550,30 +550,28 @@ async fn get_global_stat(id: &Value, host: &dyn ApiHost) -> Value {
     )
 }
 
-/// `aria2.purgeDownloadResult`：无参数，清除全部已停止（complete/error）
-/// 任务的结果记录（`delete_files=false`，语义等价 SQLite 常驻持久化下的
-/// 「清空历史列表项」）。逐条删除尽力而为；持久化失败时返回首个错误。
+/// `aria2.purgeDownloadResult`：仅清除本次快照中的已停止结果。逐条尝试，
+/// 保留首个错误；遇到冲突不重新取快照，以免删掉重试后产生的新结果。
 async fn purge_download_result(id: &Value, host: &dyn ApiHost) -> Value {
-    let tasks = match host.list_tasks().await {
+    let host = match host.task_results() {
+        Ok(session) => session,
+        Err(error) => return rpc_err(id, 1, &error.to_string()),
+    };
+    let tasks = match host.list_task_results().await {
         Ok(tasks) => tasks,
         Err(error) => return rpc_err(id, 1, &error.to_string()),
     };
     let mut first_error = None;
-    for task in tasks
-        .iter()
-        .filter(|task| aria2::is_stopped_status(task.status))
-    {
-        if let Err(error) = host.delete_task(&task.task_id, false).await {
-            tracing::warn!(task_id = %task.task_id, %error, "purging stopped download result failed");
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+    for (task_id, status, revision) in tasks {
+        if !aria2::is_stopped_status(status) {
+            continue;
+        }
+        if let Err(error) = host.remove_task_result(&task_id, status, revision).await {
+            tracing::warn!(%task_id, %error, "purging stopped download result failed");
+            first_error.get_or_insert(error);
         }
     }
-    match first_error {
-        Some(error) => rpc_err(id, 1, &error.to_string()),
-        None => rpc_ok(id, Value::String("OK".to_string())),
-    }
+    unit_result(id, first_error.map_or(Ok(()), Err))
 }
 
 /// `aria2.removeDownloadResult`：`params = [gid]`，仅允许已停止任务。
@@ -582,19 +580,30 @@ async fn remove_download_result(arr: &[Value], id: &Value, host: &dyn ApiHost) -
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    let task = match find_task_by_gid(host, gid).await {
-        Ok(t) => t,
-        Err(e) => return rpc_err(id, 1, &e),
+    let host = match host.task_results() {
+        Ok(session) => session,
+        Err(error) => return rpc_err(id, 1, &error.to_string()),
     };
-    if !aria2::is_stopped_status(task.status) {
-        let canonical = aria2::task_id_to_gid(&task.task_id);
+    let tasks = match host.list_task_results().await {
+        Ok(tasks) => tasks,
+        Err(error) => return rpc_err(id, 1, &error.to_string()),
+    };
+    let (task_id, status, revision) = match aria2::resolve_gid(tasks, gid, |row| &row.0) {
+        Ok(row) => row,
+        Err(error) => return rpc_err(id, 1, &error),
+    };
+    if !aria2::is_stopped_status(status) {
+        let canonical = aria2::task_id_to_gid(&task_id);
         return rpc_err(
             id,
             1,
             &format!("Could not remove download result of GID#{canonical}"),
         );
     }
-    unit_result(id, host.delete_task(&task.task_id, false).await)
+    unit_result(
+        id,
+        host.remove_task_result(&task_id, status, revision).await,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +625,7 @@ fn require_gid<'a>(arr: &'a [Value], id: &Value) -> Result<&'a str, Value> {
 /// GID 必填参数校验 + 反查为完整 [`TaskDto`] 的公共逻辑。
 async fn find_task_by_gid(host: &dyn ApiHost, gid: &str) -> Result<TaskDto, String> {
     let tasks = host.list_tasks().await.map_err(|e| e.to_string())?;
-    aria2::resolve_gid(&tasks, gid).cloned()
+    aria2::resolve_gid(tasks, gid, |task| &task.task_id)
 }
 
 /// `Result<(), ApiError>` → `"OK"`/`code:1` 响应。
@@ -672,8 +681,10 @@ mod tests {
         paused: Mutex<Vec<String>>,
         continued: Mutex<Vec<String>>,
         deleted: Mutex<Vec<(String, bool)>>,
-        delete_errors: HashMap<String, String>,
-        list_error: Option<String>,
+        results: Mutex<Vec<(String, i32, i64)>>,
+        after_snapshot: HashMap<String, (i32, i64)>,
+        result_errors: Mutex<HashMap<String, String>>,
+        result_list_error: Option<String>,
     }
 
     impl TestHost {
@@ -701,13 +712,52 @@ mod tests {
     }
 
     #[async_trait]
-    impl ApiHost for TestHost {
-        async fn list_tasks(&self) -> Result<Vec<TaskDto>, ApiError> {
-            if let Some(message) = &self.list_error {
+    impl crate::service::TaskResults for &TestHost {
+        async fn list_task_results(&self) -> Result<Vec<(String, i32, i64)>, ApiError> {
+            if let Some(message) = &self.result_list_error {
                 return Err(ApiError::Internal(message.clone()));
             }
+            let mut results = self.results.lock().unwrap();
+            let snapshot = results.clone();
+            // 模拟快照与条件删除之间发生的重试或重新完成。
+            for (task_id, status, revision) in results.iter_mut() {
+                if let Some(&next) = self.after_snapshot.get(task_id) {
+                    (*status, *revision) = next;
+                }
+            }
+            Ok(snapshot)
+        }
+        async fn remove_task_result(
+            &self,
+            task_id: &str,
+            status: i32,
+            result_revision: i64,
+        ) -> Result<(), ApiError> {
+            if let Some(message) = self.result_errors.lock().unwrap().remove(task_id) {
+                return Err(ApiError::Internal(message));
+            }
+            let mut results = self.results.lock().unwrap();
+            let index = results
+                .iter()
+                .position(|(id, state, rev)| {
+                    id == task_id && *state == status && *rev == result_revision
+                })
+                .ok_or_else(|| ApiError::Conflict("result-changed".into()))?;
+            results.remove(index);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl ApiHost for TestHost {
+        async fn list_tasks(&self) -> Result<Vec<TaskDto>, ApiError> {
             Ok(self.tasks.clone())
         }
+
+        fn task_results(&self) -> Result<Box<dyn crate::service::TaskResults + '_>, ApiError> {
+            Ok(Box::new(self))
+        }
+
         async fn get_task(&self, task_id: &str) -> Result<Option<TaskDto>, ApiError> {
             Ok(self.tasks.iter().find(|t| t.task_id == task_id).cloned())
         }
@@ -720,9 +770,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((task_id.to_string(), delete_files));
-            if let Some(message) = self.delete_errors.get(task_id) {
-                return Err(ApiError::Internal(message.clone()));
-            }
             Ok(())
         }
         async fn pause_task(&self, task_id: &str) -> Result<(), ApiError> {
@@ -1116,73 +1163,139 @@ mod tests {
 
     #[tokio::test]
     async fn remove_download_result_rejects_non_stopped_task() {
-        let host = TestHost::default().with_tasks(vec![task("1a1a", 1)]);
+        let host = TestHost {
+            results: Mutex::new(vec![("1a1a".into(), 1, 7)]),
+            ..Default::default()
+        };
         let resp = call(&host, "aria2.removeDownloadResult", json!(["1a1a"])).await;
         assert_eq!(resp["error"]["code"], 1);
         assert_eq!(
             resp["error"]["message"],
             "Could not remove download result of GID#1a1a"
         );
+        assert_eq!(*host.results.lock().unwrap(), [("1a1a".into(), 1, 7)]);
+        assert!(host.deleted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn remove_download_result_deletes_stopped_task() {
-        let host = TestHost::default().with_tasks(vec![task("1a1a", 3)]);
-        let resp = call(&host, "aria2.removeDownloadResult", json!(["1a1a"])).await;
+        let host = TestHost {
+            results: Mutex::new(vec![("1a1a".into(), 3, i64::MAX)]),
+            ..Default::default()
+        };
+        let resp = call(&host, "aria2.removeDownloadResult", json!(["1A"])).await;
         assert_eq!(resp["result"], "OK");
-        assert_eq!(host.deleted.lock().unwrap()[0], ("1a1a".to_string(), false));
+        assert!(host.results.lock().unwrap().is_empty());
+        assert!(host.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_download_result_checks_prefix_against_active_tasks_too() {
+        let host = TestHost {
+            results: Mutex::new(vec![("aa01".into(), 4, 9), ("aa02".into(), 1, 2)]),
+            ..Default::default()
+        };
+        let resp = call(&host, "aria2.removeDownloadResult", json!(["aa"])).await;
+        assert_eq!(resp["error"]["message"], "GID aa is not unique");
+        assert_eq!(
+            *host.results.lock().unwrap(),
+            [("aa01".into(), 4, 9), ("aa02".into(), 1, 2)]
+        );
+        assert!(host.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_download_result_preserves_new_result_with_same_status() {
+        let host = TestHost {
+            results: Mutex::new(vec![("aa01".into(), 4, 9)]),
+            after_snapshot: HashMap::from([("aa01".into(), (4, 11))]),
+            ..Default::default()
+        };
+        let resp = call(&host, "aria2.removeDownloadResult", json!(["aa"])).await;
+        assert_eq!(resp["error"]["code"], 1);
+        assert_eq!(resp["error"]["message"], "result-changed");
+        assert_eq!(*host.results.lock().unwrap(), [("aa01".into(), 4, 11)]);
+        assert!(host.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn purge_download_result_preserves_restarted_and_recompleted_tasks() {
+        let host = TestHost {
+            results: Mutex::new(vec![
+                ("a".into(), 4, 9),
+                ("b".into(), 3, 3),
+                ("c".into(), 4, 8),
+            ]),
+            after_snapshot: HashMap::from([("a".into(), (1, 10)), ("b".into(), (3, 5))]),
+            ..Default::default()
+        };
+        let resp = call(&host, "aria2.purgeDownloadResult", json!([])).await;
+        assert_eq!(resp["error"]["message"], "result-changed");
+        assert_eq!(
+            *host.results.lock().unwrap(),
+            [("a".into(), 1, 10), ("b".into(), 3, 5)]
+        );
+        assert!(host.deleted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn purge_download_result_keeps_first_failure_and_cleans_remaining_tasks() {
         let host = TestHost {
-            tasks: vec![task("a", 3), task("b", 4), task("c", 3)],
-            delete_errors: HashMap::from([
+            results: Mutex::new(vec![
+                ("a".into(), 3, 1),
+                ("b".into(), 4, 2),
+                ("c".into(), 3, 3),
+            ]),
+            result_errors: Mutex::new(HashMap::from([
                 ("a".into(), "first persistence failure".into()),
                 ("c".into(), "later failure".into()),
-            ]),
+            ])),
             ..Default::default()
         };
         let response = call(&host, "aria2.purgeDownloadResult", json!([])).await;
         assert_eq!(response["error"]["message"], "first persistence failure");
+        assert!(host.result_errors.lock().unwrap().is_empty());
         assert_eq!(response["error"]["code"], 1);
         assert!(response.get("result").is_none());
         assert_eq!(
-            *host.deleted.lock().unwrap(),
-            vec![
-                ("a".into(), false),
-                ("b".into(), false),
-                ("c".into(), false)
-            ]
+            *host.results.lock().unwrap(),
+            [("a".into(), 3, 1), ("c".into(), 3, 3)]
         );
-    }
-
-    #[tokio::test]
-    async fn purge_download_result_reports_list_failure_without_deleting() {
-        let host = TestHost {
-            list_error: Some("database unavailable".into()),
-            ..Default::default()
-        };
-        let response = call(&host, "aria2.purgeDownloadResult", json!([])).await;
-        assert_eq!(response["error"]["message"], "database unavailable");
-        assert!(response.get("result").is_none());
         assert!(host.deleted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
+    async fn result_list_failure_never_falls_back_to_ordinary_deletion() {
+        let host = TestHost {
+            tasks: vec![task("a", 3)],
+            result_list_error: Some("database unavailable".into()),
+            ..Default::default()
+        };
+        for (method, params) in [
+            ("aria2.purgeDownloadResult", json!([])),
+            ("aria2.removeDownloadResult", json!(["a"])),
+        ] {
+            let response = call(&host, method, params).await;
+            assert_eq!(response["error"]["message"], "database unavailable");
+            assert!(response.get("result").is_none());
+            assert!(host.deleted.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn purge_download_result_deletes_all_stopped_tasks_only() {
-        let host = TestHost::default().with_tasks(vec![task("a", 3), task("b", 1), task("c", 4)]);
+        let host = TestHost {
+            results: Mutex::new(vec![
+                ("a".into(), 3, 7),
+                ("b".into(), 1, 2),
+                ("c".into(), 4, 9),
+            ]),
+            ..Default::default()
+        };
         let resp = call(&host, "aria2.purgeDownloadResult", json!([])).await;
         assert_eq!(resp["result"], "OK");
-        let mut deleted: Vec<String> = host
-            .deleted
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, _)| id.clone())
-            .collect();
-        deleted.sort();
-        assert_eq!(deleted, ["a", "c"]);
+        assert_eq!(*host.results.lock().unwrap(), [("b".into(), 1, 2)]);
+        assert!(host.deleted.lock().unwrap().is_empty());
     }
 
     // -- 降级方法 ----------------------------------------------------------------

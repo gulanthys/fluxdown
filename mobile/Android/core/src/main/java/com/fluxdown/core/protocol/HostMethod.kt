@@ -158,7 +158,6 @@ object HostMethod {
     const val daemonSelectionUnsubscribe = "daemon.selection.unsubscribe"
     const val daemonSelectionResolve = "daemon.selection.resolve"
     const val daemonWebhookGet = "daemon.webhook.get"
-    const val daemonWebhookClearDeliveries = "daemon.webhook.clearDeliveries"
     const val daemonWebhookSimulate = "daemon.webhook.simulate"
     const val daemonWebhookTest = "daemon.webhook.test"
     const val daemonCdnReportsPeek = "daemon.cdnReports.peek"

@@ -29,7 +29,6 @@ import com.fluxdown.core.protocol.WebhookEndpointWriter
 import com.fluxdown.core.protocol.WebhookSimulateResponse
 import com.fluxdown.core.protocol.WebhookTestResponse
 import com.fluxdown.core.protocol.callJson
-import com.fluxdown.core.protocol.callUnit
 import com.fluxdown.fluxui.overlay.FluxOverlayState
 import com.fluxdown.fluxui.overlay.FluxToastKind
 import com.fluxdown.fluxui.overlay.LocalFluxOverlays
@@ -63,7 +62,7 @@ internal fun copyToClipboard(context: Context, label: String, text: String, sens
 }
 
 /**
- * S12 页面状态：端点写入（读-改-写 + 冲突重放）、测试、模拟、清空投递日志。
+ * S12 页面状态：端点写入（读-改-写 + 冲突重放）、测试、模拟。
  * 测试结果只显示在发起行，保存 / 删除后作废。
  */
 @Stable
@@ -81,8 +80,6 @@ internal class WebhookController(
     var simulating by mutableStateOf(false)
         private set
     var simulateText by mutableStateOf<String?>(null)
-        private set
-    var clearing by mutableStateOf(false)
         private set
 
     private val writer = WebhookEndpointWriter(ContainerDaemonConfigPort(container))
@@ -184,22 +181,6 @@ internal class WebhookController(
                 simulateText = text(R.string.webhookTestFail, "error" to failureDetail(e))
             } finally {
                 simulating = false
-            }
-        }
-    }
-
-    fun clearDeliveries() {
-        if (clearing) return
-        clearing = true
-        scope.launch {
-            try {
-                container.session.callUnit(HostMethod.daemonWebhookClearDeliveries)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: HostException) {
-                overlays.toast(daemonWriteErrorText(context, e), FluxToastKind.Error)
-            } finally {
-                clearing = false
             }
         }
     }

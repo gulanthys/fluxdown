@@ -10,9 +10,7 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -f docker/server.Dockerfile .
 # 版本号 = 构建参数 FLUXDOWN_APP_VERSION（发布流水线传 tag 版本；不传则回落 crate 版本）。
 #
-# 运行（首次打开 Web 界面时先输入一次性初始化口令——`docker logs <容器>` 或卷内 agent/setup-bootstrap——再自行设置访问密钥；
-# 也可用 -e FLUXDOWN_TOKEN=... 预置，此时不生成口令）：
-#   docker run -d -p 17800:17800 -v fluxdown-data:/data fluxdown-server
+# 首次运行前由管理员在最终容器内一次登记，详见 README 和 docker-compose.yml。
 
 # ── Stage 1: Web 前端（Vite SPA，bun 锁文件；产物架构无关，跑在构建机架构）──
 FROM --platform=$BUILDPLATFORM oven/bun:1 AS web
@@ -104,16 +102,19 @@ RUN apt-get update \
 WORKDIR /app
 # fluxdownd 必须与 fluxdown-agent 同目录（agent 按同级路径拉起 daemon）
 COPY --from=server /usr/local/bin/fluxdown-agent /usr/local/bin/fluxdownd /app/
-# FLUXDOWN_BIND / FLUXDOWN_DATABASE_URL / FLUXDOWN_DEMO / FLUXDOWN_LANG 等见 native/agent 的 server 模式说明
+COPY --chmod=0755 docker/server-entrypoint.sh /app/
+# Debian 基础镜像提供 setpriv 和 mountpoint。保留既有下载路径，服务用户只读其父目录。
+RUN command -v setpriv && command -v mountpoint && chgrp 65532 /root && chmod 0750 /root
 # FLUXDOWN_INSTALL_SOURCE：容器内替换二进制会随重建丢失，应用内更新改为提示拉取新镜像。
 # MIMALLOC_PURGE_DELAY=0：释放的内存立即归还系统（mimalloc 只在启动时读取；daemon 继承）。
 ENV FLUXDOWN_BIND=[::]:17800 \
     FLUXDOWN_DATA_DIR=/data \
+    FLUXDOWN_SAVE_DIR=/root/Downloads \
+    HOME=/root \
     FLUXDOWN_INSTALL_SOURCE=docker \
     MIMALLOC_PURGE_DELAY=0
-VOLUME /data
 EXPOSE 17800
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
     CMD curl -fsS "http://127.0.0.1:${FLUXDOWN_BIND##*:}/ping" || exit 1
 # tini 作 PID 1：转发 SIGTERM 给 agent（agent 会关停 daemon）并回收子进程
-ENTRYPOINT ["/usr/bin/tini", "--", "/app/fluxdown-agent", "--server"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/server-entrypoint.sh"]

@@ -93,44 +93,45 @@ pub async fn run(cancel: CancellationToken, host: ShellHost) -> AgentResult {
 
 /// [`run`] 的完整形态：`server` 为 `Some` 时按 `--server` 契约装配（见 [`crate::server_mode`]）。
 ///
-/// 桌面模式下，UI Gateway 开始服务之前的失败会写入启动失败记录（见 [`StartupReport`]），供
-/// 拉起本进程的桌面界面展示具体原因。
+/// 桌面实例取得状态锁后才可写启动失败记录。未取得锁的进程只向调用者返回错误。
 pub(crate) async fn run_with(
     cancel: CancellationToken,
     host: ShellHost,
     server: Option<ServerRuntime>,
 ) -> AgentResult {
-    let report = match server {
-        Some(_) => None,
-        None => match resolve_agent_data_dir() {
-            Ok(agent_data_dir) => Some(StartupReport::new(&endpoint_dir(
-                bearer_override().as_deref(),
-                &agent_data_dir,
-            ))),
-            Err(error) => {
-                tracing::warn!(error = %error, "agent data directory is unresolvable; startup failures cannot be reported to the desktop");
-                None
-            }
-        },
-    };
-    let result = run_agent(cancel, host, server, report.as_ref()).await;
-    if let Some(report) = &report {
-        report.finish(&result).await;
-    }
-    result
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let registry = fluxdown_storage_guard::Registry::managed()?;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let registry = desktop_registry_unavailable()?;
+    run_registered(cancel, host, server, registry).await
 }
 
-async fn run_agent(
-    shutdown: CancellationToken,
+/// Start with an independently provisioned registry. The executable always
+/// obtains it from the machine declaration, never from environment overrides.
+///
+/// ```no_run
+/// # async fn start(host: fluxdown_agent::shell::ShellHost) -> fluxdown_agent::runtime::AgentResult {
+/// let registry = fluxdown_storage_guard::Registry::managed()?;
+/// fluxdown_agent::runtime::run_registered(Default::default(), host, None, registry).await
+/// # }
+/// ```
+pub async fn run_registered(
+    cancel: CancellationToken,
     host: ShellHost,
     server: Option<ServerRuntime>,
-    report: Option<&StartupReport>,
+    registry: Arc<fluxdown_storage_guard::Registry>,
 ) -> AgentResult {
-    let cancel = CancellationToken::new();
-    let _cancel_on_exit = cancel.clone().drop_guard();
-    let server_config = server.as_ref().map(|server| &server.config);
     let paths = AgentPaths::resolve()?;
-    let store = match StateStore::open(paths.agent_data_dir.clone()).await {
+    let store = match StateStore::open_registered(
+        &registry,
+        paths.agent_data_dir.clone(),
+        paths.agent_bearer.as_deref(),
+        server
+            .as_ref()
+            .and_then(|server| server.config.setup_code_copy.as_deref()),
+    )
+    .await
+    {
         Ok(store) => Arc::new(store),
         Err(StateError::Locked) => {
             tracing::info!(
@@ -141,8 +142,42 @@ async fn run_agent(
         }
         Err(error) => return Err(StartupError::new(AgentStartupFailureKind::DataDir, error).into()),
     };
+    let report = server.is_none().then(|| {
+        crate::logging::init_desktop(&store, &paths.daemon_data_dir);
+        StartupReport::new(
+            &store,
+            endpoint_dir(paths.agent_bearer.as_deref(), store.data_dir()),
+        )
+    });
+    // Keep our own store reference through the final failure write and log flush.
+    let result = run_agent(cancel, host, server, paths, store.clone(), report.as_ref()).await;
+    if let Some(report) = report {
+        report.finish(&result).await;
+        crate::logging::finish(&result);
+    }
+    result
+}
+
+async fn run_agent(
+    shutdown: CancellationToken,
+    host: ShellHost,
+    server: Option<ServerRuntime>,
+    paths: AgentPaths,
+    store: Arc<StateStore>,
+    report: Option<&StartupReport<'_>>,
+) -> AgentResult {
+    let cancel = CancellationToken::new();
+    let _cancel_on_exit = cancel.clone().drop_guard();
+    let server_config = server.as_ref().map(|server| &server.config);
     let mut state = store
         .load()
+        .await
+        .map_err(|error| StartupError::new(AgentStartupFailureKind::DataDir, error))?;
+    // First issuance precedes the first state snapshot. A later missing bearer
+    // cannot be mistaken for a new installation.
+    let bearer_override = paths.agent_bearer.as_deref();
+    let discovery = endpoint_dir(bearer_override, store.data_dir());
+    let bearer = load_or_create_bearer(&store, bearer_override)
         .await
         .map_err(|error| StartupError::new(AgentStartupFailureKind::DataDir, error))?;
     initialize_device_identity(&mut state, &store, server_config, &paths.daemon_data_dir)
@@ -174,13 +209,8 @@ async fn run_agent(
     // `FLUXDOWN_BIND` 决定、通常在容器 / 反代后面）。与持久化的 `lan_enabled`（下次启动才
     // 生效）区分开，界面据此决定是否展示配对码或提示「重启后生效」。
     state.gateway.lan_active = server_config.is_some() || !bound.ip().is_loopback();
-    let bearer_override = bearer_override();
-    let bearer = load_or_create_bearer(store.data_dir(), bearer_override.as_deref())
-        .await
-        .map_err(|error| StartupError::new(AgentStartupFailureKind::DataDir, error))?;
-    let endpoint_dir = server
-        .is_none()
-        .then(|| endpoint_dir(bearer_override.as_deref(), store.data_dir()));
+    store.verify_directory(&discovery)?;
+    let endpoint_dir = server.is_none().then_some(discovery);
     // 本机 IPC 端点紧跟 TCP 之后建立（早于 daemon 与各服务装配）：界面在装配期间发起的连接
     // 由内核排队。建不起来只记录原因，界面照常走 TCP。先于端点文件建立：Windows 随机管道名随
     // 端点文件一起发布。
@@ -226,7 +256,7 @@ async fn run_agent(
     let supervisor = Arc::new(
         DaemonSupervisor::new(explicit_daemon_bind)
             .with_extra_env(daemon_env)
-            .with_stderr_log(daemon_stderr_log.clone()),
+            .with_stderr_log(&store),
     );
     let daemon_config = DaemonClientConfig::discovered(
         paths.daemon_rpc_url.clone(),
@@ -1324,8 +1354,17 @@ fn gateway_bind_address(
 
 const DEFAULT_GATEWAY_PORT: u16 = 17800;
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn desktop_registry_unavailable() -> std::io::Result<Arc<fluxdown_storage_guard::Registry>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "use the embedded mobile host",
+    ))
+}
+
 struct AgentPaths {
     agent_data_dir: PathBuf,
+    agent_bearer: Option<PathBuf>,
     /// daemon 的 engine 数据目录（`daemon.lock` 进程租约所在）。
     daemon_data_dir: PathBuf,
     daemon_token_file: PathBuf,
@@ -1336,6 +1375,18 @@ struct AgentPaths {
 impl AgentPaths {
     fn resolve() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let agent_data_dir = resolve_agent_data_dir()?;
+        #[cfg(windows)]
+        if portable_data_dir().is_some_and(|root| agent_data_dir == root.join("agent")) {
+            let dirs = directories::ProjectDirs::from("dev", "zerx", "FluxDown")
+                .ok_or("could not verify the previous agent state location")?;
+            let legacy = dirs.data_dir().join("agent");
+            if legacy != agent_data_dir
+                && (legacy.join("agent-state.json").try_exists()?
+                    || legacy.join("device-id").try_exists()?)
+            {
+                return Err("portable agent state requires a verified migration from the previous installation".into());
+            }
+        }
         // daemon 的 bearer 与进程租约落在 engine 数据目录（`fluxdown_engine::data_dir::resolve_data_dir`），
         // 与 agent 自己的 ProjectDirs 根不同；未显式指定时必须按同一规则推导，否则永远等不到 token。
         let daemon_data_dir = resolve_engine_data_dir();
@@ -1347,6 +1398,7 @@ impl AgentPaths {
             .filter(|url| !url.trim().is_empty());
         Ok(Self {
             agent_data_dir,
+            agent_bearer: bearer_override(),
             daemon_data_dir,
             daemon_token_file,
             daemon_rpc_url,
@@ -1388,15 +1440,7 @@ pub fn resolve_agent_data_dir() -> Result<PathBuf, Box<dyn std::error::Error + S
     }
     #[cfg(target_os = "windows")]
     if let Some(portable) = portable_data_dir() {
-        // 便携版与引擎 data_dir 同判定；旧版本把状态写在 ProjectDirs，首启迁移一次。
-        let target = portable.join("agent");
-        match project_root() {
-            Ok(root) => migrate_legacy_agent_state(&root.join("agent"), &target),
-            Err(error) => {
-                tracing::warn!(error = %error, "could not locate legacy agent state for portable migration");
-            }
-        }
-        return Ok(target);
+        return Ok(portable.join("agent"));
     }
     Ok(project_root()?.join("agent"))
 }
@@ -1411,23 +1455,6 @@ pub(crate) fn portable_data_dir() -> Option<PathBuf> {
         .join("portable")
         .exists()
         .then(|| exe_dir.join("portable_data"))
-}
-
-/// 目标无状态文件而旧位置有时复制 `agent-state.json`（登录态 / 设备身份）；失败不阻断启动。
-#[cfg(target_os = "windows")]
-fn migrate_legacy_agent_state(legacy: &Path, target: &Path) {
-    let name = "agent-state.json";
-    let (from, to) = (legacy.join(name), target.join(name));
-    if to.exists() || !from.is_file() {
-        return;
-    }
-    if let Err(error) = std::fs::create_dir_all(target) {
-        tracing::warn!(path = %target.display(), error = %error, "could not create portable agent state directory");
-        return;
-    }
-    if let Err(error) = std::fs::copy(&from, &to) {
-        tracing::warn!(source = %from.display(), target = %to.display(), error = %error, "could not migrate legacy agent state");
-    }
 }
 
 pub(crate) fn resolve_engine_data_dir() -> PathBuf {

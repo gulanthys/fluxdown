@@ -1,0 +1,33 @@
+# H · 基线之外的宿主与专用事务
+
+这里按真实调用点编号，不增补或改写 Clippy 基线。路径相对 `native/`。运行计时器、收取消息、保存调用者应答、转换 RPC 错误是宿主职责；裁决任务资格、选择后续业务动作不是。以下各项和 A–G 共用状态与验收规则。
+
+| ID | 基线行 | 处置 | 入口与原因 | 目标权限与迁移步骤 | 前置 | 验收条件 | 现有测试 | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| H01 | - | 保留 | `daemon/src/runtime.rs::take_engine_receivers` 与 `daemon/src/actor.rs::run_actor` 是实际回流消费者 | 保留单次领取、唤醒、串行投递；不从 `TaskDone` 自行推断成功。启用插件时解析与失败重试两路都必须排空，关闭插件不能等待不存在的消息。领取失败应中止启动 | D13,G01,G04 | 补测第二次领取、两个插件回执交错及关闭后无自旋；验证无活动任务、到期 RSS 和客户端请求时无周期性扫盘 | retry_waits_for_the_previous_reporters_terminal_frame,rss_actor_releases_a_site_and_wakes_its_backlog_after_cooldown | 已验收 |
+| H02 | - | 迁移 | `daemon/src/actor.rs::{run_actor,next_worker_event,execute_operation}` 的 `RestartMissingFile` 同时查状态、等代次、选复位或删除重建 | 把等待资格和复位/删旧授权交给引擎恢复流程。宿主保留应答、超时和事件优先级；先把回执交引擎收尾，确认等待的代次真正退役后重新检查当前记录，不能只认 `Finished`；删除未提交不得授权重建 | C24,E08,F15,G07,H01 | 同任务重复请求拒绝、同刻已排队完成优先、旧代超时不伤后继，超时保留记录与文件。补测最后消息为选择回执及调用者断开 | desktop_redownload_prefers_queued_completion_to_ready_timeout,desktop_redownload_timeout_retains_task_and_files,desktop_redownload_restarts_missing_file_after_worker_stops,desktop_redownload_keeps_shared_file_owned_by_another_task | 已验收 |
+| H03 | - | 迁移 | `daemon/src/actor.rs::{pause_all_task_ids,execute_operation}` 用状态数字和做种状态选目标，引擎又补内存意图 | 把持久态选择与内存补集交给批量暂停流程，宿主仅发命令和返回错误。保留目标顺序、去重和静默语义，查询失败不执行不完整的暂停 | A17,G06 | 覆盖待重试失败、待恢复编辑、做种中与排队做种、终态失败；补测候选查询失败不改变队列 | pause_all_targets_active_downloads_and_live_seeders_only,pause_all_covers_retry_pending_but_keeps_terminal_failures,pause_all_reaches_edits_after_writer_exit_without_sending_single_pause_notices | 已验收 |
+| H04 | - | 迁移 | `daemon/src/actor.rs::run_actor` 在 `missing_cleanup` 自己复查缺失并决定批删 | 把扫描结果当候选交给引擎删除流程。仅允许复核仍意外缺失且归属匹配的已完成记录；只删记录，不提升为磁盘删除。保留复查和逐项失败报告，勿与用户清盘共用授权 | E08,E16,G02 | 补测扫描后文件恢复、换源重启、用户主动清空、共享路径与 DB 查询失败；不误删有效记录或新文件 | scan_missing_files_round_trip_self_heals_when_file_returns,scan_missing_files_auto_delete_reports_ids,scan_missing_files_skips_completed_task_when_active_task_shares_path | 已验收 |
+| H05 | - | 迁移 | `daemon/src/actor.rs::{start_bt_move,commit_maintenance}` 在等待超时和准备出错时根据 `resume_after` 直接恢复 | 宿主保留 deadline、异步工作和应答。把超时/失败回交搬移流程核对原暂停归属、用户改意、未结日志，再决定是否恢复；成功、未变、重试、退出时各只收尾一次 | B17,E20,H01 | 补测等停写超时、用户随后暂停/删除、重复维护回执、actor 退出后按日志恢复；不得启动第二个写者或丢失已提交目标 | unfinished_bt_move_preserves_parked_file_and_journals_on_delete,resumed_bt_move_preserves_reused_file_and_its_journal | 已验收 |
+| H06 | - | 保留 | `cli/src/local.rs::run_add_local` 是一次性宿主，不是 daemon 的常驻重试循环 | 维持无自动重试、持续消费进度、先交付 `on_task_done` 再判断等待集合；Ctrl-C 用暂停保留续传。若引擎改变最后一条消息的形态，改用明确退役结果而非猜测 | C24,G04 | 补测多 URL 部分建档失败、等待期间侧带回执、满进度通道、Ctrl-C、完成通道提前关闭；不能悬挂或把失败报成功 | local_add_uses_configured_reuse_root_with_custom_destination,local_add_uses_absolute_destination_without_a_working_directory | 已验收 |
+| H07 | - | 保留 | `engine/src/task_effects/transfer.rs` 的轨道失败与 `db.rs::{record_dash_failure,reset_incomplete_tasks_to_paused,reset_missing_task_for_restart}` 不是普通状态写 | 保留轨道归因与错误版本的一次提交、启动有序复位、缺失文件进度与断点原子重置。各事务只接受对应场景，不能成为任意改状态的替代入口；不复用普通 `persist` 拆散事务 | G06 | 补测同一失败重复写、失败轨道切换、复位中断、手动暂停不被启动恢复、失败后不发成功；SQLite 与 PostgreSQL 都要给事务证据 | offline_audio_expiry_renews_only_audio_without_reprobing_video,missing_file_restart_resets_progress_and_checkpoints | 已验收 |
+| H08 | - | 保留 | `daemon/src/actor.rs::run_actor` 退出时丢弃应答和接收端并刷写活动历史；`engine/src/download_manager/lifecycle/shutdown.rs` 管引擎退出 | 宿主先终止等待与选择、释放外部 done 接收端，再关引擎，最后有界刷写活动和速度历史并关闭命令；不得把退出确认当成已完成持久化的凭证 | C24,G09,G11,H01 | 补测取消与显式关闭两条路径、活动写失败和超时、残留选择与重下请求；无因满队列卡住或重复发布 | shutdown_unblocks_a_stopping_writer_on_a_full_done_channel,download_failure_diagnostics_flush_unreported_failures_and_forget_deleted_tasks | 已验收 |
+| H09 | - | 保留 | `engine/src/download_manager/lifecycle.rs::TaskRegistry`、`lifecycle/state.rs`、`task_receipt.rs` 与 `task_jobs.rs` 是分配/退役和后台工作所有者；签名清单不能证明内部行为 | 保留代次、选择、停写、槽位、后台作业许可的唯一状态源；只授予指定任务和代次，不在新端口复制注册表或把 `&TaskJobs` 当只读证明。侧带回执不获取 writer 退役权 | - | 旧消息不能停放/退役后继，已停写等待者不能重装句柄，后台通知不代替终态。补测不同协议同时退出只释放各自预订 | stale_messages_cannot_park_or_retire_a_successor,retry_waits_for_the_current_writer_even_after_repeated_resume,independent_session_passes_a_saturated_file_lane_but_obeys_its_own_barrier | 已验收 |
+
+横向核对：`mobile` 经进程内 daemon 或远端 RPC 复用行为，`agent`、桌面、Web 不新增状态机。若切换影响 RPC 返回值、事件顺序或可用方法，停止该项并先列出协议兼容方案；不能把接口变化藏在内部重构中。
+
+## 验收证据
+
+[命令与结果](README.md#验收记录)按目标共享；原入口列用于追溯，当前权限归属见下表。
+
+| ID | 落地位置 | 补充验证 |
+|---|---|---|
+| `H01` | `daemon/src/{runtime.rs::take_engine_receivers,actor.rs::run_actor}、engine/src/download_manager/host.rs::accept_worker_event` | `startup_failure_releases_lease_and_mailboxes_are_single_use` |
+| `H02` | `engine/src/download_manager/{recovery/restart.rs::wait_generation,coordinator/recovery.rs::redownload,host.rs::accept_worker_event}、daemon/src/actor.rs::next_worker_event` | `joined_writer_cannot_be_reinstalled_or_withdrawn_as_unstarted`、`redownload_requires_permission_and_a_committed_deletion` |
+| `H03` | `engine/src/download_manager/{host.rs::pause_all_downloads,batch.rs::batch_pause_all}` | `pause_target_read_failure_keeps_the_waiting_queue` |
+| `H04` | `engine/src/download_manager/{scan.rs::still_missing,coordinator/retention.rs::missing,removal.rs::delete_retained}` | `cleanup_requires_an_unchanged_missing_record_and_no_new_owner`、`missing_scan_only_drops_idle_records_and_never_unlinks_partials` |
+| `H05` | `engine/src/download_manager/{lifecycle.rs::expire_move_pause,coordinator/relocation.rs::{validate_wait,resume_paused},bt_storage_ops.rs::begin_bt_move}、daemon/src/actor.rs::start_bt_move` | `move_resume_belongs_to_the_paused_generation_only`、`retry_without_its_move_pause_cannot_interrupt_a_new_writer`、`move_storage_relocates_completed_non_bt_task` |
+| `H06` | `cli/src/local.rs::{run_add_local,add_and_wait,wait_for_attempts}` | `interrupted_and_closed_receivers_never_report_success` |
+| `H07` | `engine/src/{task_effects/transfer.rs,db.rs::{record_dash_failure,reset_incomplete_tasks_to_paused,reset_missing_task_for_restart}}` | `lifecycle_sqlite_transactions`、`lifecycle_postgres_transactions`、`rejected_failure_write_does_not_publish_a_terminal_frame` |
+| `H08` | `daemon/src/actor.rs::run_actor、engine/src/download_manager/lifecycle/shutdown.rs::finish` | `shutdown_bounds_each_journal_even_if_the_first_fails`、`all_writers_receive_shutdown_before_the_first_join`、`closing_resolve_does_not_drop_or_spin_on_plugin_retries`、`shutdown_cancels_no_deadline_bt_selection_instead_of_defaulting` |
+| `H09` | `engine/src/{download_manager/lifecycle.rs::TaskRegistry,task_jobs.rs,task_receipt.rs}` | `joined_writer_cannot_be_reinstalled_or_withdrawn_as_unstarted`、`simultaneous_session_exits_do_not_retire_the_other_writer`、`marking_retains_the_writers_time_policy_across_setting_changes` |

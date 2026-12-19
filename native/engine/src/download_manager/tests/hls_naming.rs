@@ -103,8 +103,8 @@ enum Start {
 }
 
 async fn check_download(path: &str, name: &str, start: Start, expected: &str) {
-    let dir = FiletrackTestDir::new("hls_name");
-    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let (_root, db, output) = Db::isolated_output().await;
+    let dir = FiletrackTestDir(output);
     let mut manager = sched_manager(&db, 1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

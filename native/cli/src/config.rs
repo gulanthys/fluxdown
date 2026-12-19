@@ -31,7 +31,11 @@
 //! 被设为 `0600`（仅属主可读写）；Windows 依赖用户目录的 ACL 继承。
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fluxdown_storage_guard::{Registry, Role, ScopeLease};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -161,8 +165,11 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
 impl CliConfig {
     /// 从磁盘加载配置。文件不存在时返回空配置（不是错误）。
     pub fn load() -> Result<Self, ConfigError> {
-        let path = config_path()?;
-        let text = match fs::read_to_string(&path) {
+        Self::load_at(&config_path()?)
+    }
+
+    fn load_at(path: &Path) -> Result<Self, ConfigError> {
+        let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(source) => {
@@ -178,22 +185,33 @@ impl CliConfig {
         })
     }
 
-    /// 将配置写入磁盘（创建父目录；Unix 上设 `0600` 权限）。
-    pub fn save(&self) -> Result<(), ConfigError> {
+    /// 修改单个配置项。先取得配置写权再读取，避免旧快照覆盖另一条命令。
+    ///
+    /// ```no_run
+    /// fluxdown_cli::config::CliConfig::update("timeout", Some("45"))?;
+    /// # Ok::<(), fluxdown_cli::config::ConfigError>(())
+    /// ```
+    pub fn update(key: &str, value: Option<&str>) -> Result<(), ConfigError> {
+        let change = |cfg: &mut Self| match value {
+            Some(value) => cfg.set(key, value),
+            None => cfg.unset(key),
+        };
+        // Reject invalid input even when no deployment has been configured.
+        change(&mut Self::default())?;
         let path = config_path()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-                path: parent.display().to_string(),
-                source,
-            })?;
-        }
-        let text = toml::to_string_pretty(self).map_err(ConfigError::Serialize)?;
-        fs::write(&path, &text).map_err(|source| ConfigError::Io {
+        let parent = path.parent().ok_or(ConfigError::NoConfigDir)?;
+        let io_error = |source| ConfigError::Io {
             path: path.display().to_string(),
             source,
-        })?;
-        restrict_permissions(&path)?;
-        Ok(())
+        };
+        let lease = Registry::managed()
+            .and_then(|index| index.acquire(parent, Role::CliConfig))
+            .map_err(io_error)?;
+        check_target(&path).map_err(io_error)?;
+        let mut cfg = Self::load_at(&path)?;
+        change(&mut cfg)?;
+        let text = toml::to_string_pretty(&cfg).map_err(ConfigError::Serialize)?;
+        publish_config(&lease, &path, text.as_bytes()).map_err(io_error)
     }
 
     /// 按 key 读取单个值（渲染为字符串）。未知 key → 错误；未设置 → `None`。
@@ -253,20 +271,41 @@ impl CliConfig {
     }
 }
 
-/// Unix：将配置文件权限收紧为 `0600`（仅属主可读写），保护明文 token。
-#[cfg(unix)]
-fn restrict_permissions(path: &std::path::Path) -> Result<(), ConfigError> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    fs::set_permissions(path, perms).map_err(|source| ConfigError::Io {
-        path: path.display().to_string(),
-        source,
-    })
+fn check_target(path: &Path) -> io::Result<()> {
+    match fluxdown_storage_guard::open_regular(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
-/// 非 Unix（Windows）：无 POSIX 权限位，依赖用户配置目录的 ACL 继承。
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &std::path::Path) -> Result<(), ConfigError> {
+fn publish_config(lease: &ScopeLease, path: &Path, text: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    lease.verify()?;
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{CONFIG_FILE}.{}.{seq}.tmp", std::process::id()));
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        file.write_all(text)?;
+        file.sync_all()?;
+        lease.verify()?;
+        fluxdown_storage_guard::verify_lock(&file, &temp)?;
+        check_target(path)?;
+        fs::rename(&temp, path)
+    })();
+    if let Err(error) = result {
+        lease.verify()?;
+        fluxdown_storage_guard::verify_lock(&file, &temp)?;
+        fs::remove_file(temp)?;
+        return Err(error);
+    }
     Ok(())
 }
 

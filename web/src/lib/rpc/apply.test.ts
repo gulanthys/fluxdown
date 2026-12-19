@@ -221,9 +221,10 @@ describe('apply daemon events', () => {
     expect(Object.keys(next.daemon.taskRuntime).length).toBe(0)
   })
 
+  const delivery = (deliveryId: string, timestampMs: number, success = true) =>
+    ({ deliveryId, timestampMs, success }) as unknown as WebhookDeliveryDto
+
   test('webhooksChanged 按 deliveryId 合并、按时间降序、封顶；空增量保留历史，webhooksCleared 才清空', () => {
-    const delivery = (deliveryId: string, timestampMs: number, success = true) =>
-      ({ deliveryId, timestampMs, success }) as unknown as WebhookDeliveryDto
     let snap = { ...daemon([]), webhookDeliveries: [] } as DaemonSnapshot
     snap = applyDaemonEvent(snap, { type: 'webhooksChanged', data: [delivery('b', 20), delivery('a', 10)] })
     snap = applyDaemonEvent(snap, { type: 'webhooksChanged', data: [delivery('a', 30, false), delivery('c', 15)] })
@@ -234,12 +235,42 @@ describe('apply daemon events', () => {
     expect(kept.webhookDeliveries).toBe(snap.webhookDeliveries)
     const keptEngine = applyDaemonEvent(snap, { type: 'engine', data: { type: 'webhookDeliveriesChanged', deliveries: [] } })
     expect(keptEngine.webhookDeliveries).toBe(snap.webhookDeliveries)
-    expect(applyDaemonEvent(snap, { type: 'webhooksCleared' }).webhookDeliveries).toEqual([])
+    const cleared = applyDaemonEvent(snap, { type: 'webhooksCleared' })
+    expect(cleared.webhookDeliveries).toEqual([])
+    const later = delivery('later', 40)
+    expect(applyDaemonEvent(cleared, { type: 'webhooksChanged', data: [later] }).webhookDeliveries).toEqual([later])
 
     const flood = Array.from({ length: WEBHOOK_DELIVERY_LIMIT + 5 }, (_, n) => delivery(`d${n}`, n)).reverse()
     const capped = applyDaemonEvent(snap, { type: 'webhooksChanged', data: flood })
     expect(capped.webhookDeliveries.length).toBe(WEBHOOK_DELIVERY_LIMIT)
     expect(capped.webhookDeliveries[0]?.timestampMs).toBe(WEBHOOK_DELIVERY_LIMIT + 4)
+  })
+
+  test('两种投递增量同批末条胜出，同毫秒按 Rust 的 ID 降序截断', () => {
+    const direct = (data: WebhookDeliveryDto[]): DaemonEvent => ({ type: 'webhooksChanged', data })
+    const engine = (deliveries: WebhookDeliveryDto[]): DaemonEvent =>
+      ({ type: 'engine', data: { type: 'webhookDeliveriesChanged', deliveries } })
+    const initial = Array.from({ length: 1000 }, (_, i) => delivery(`d${String(i).padStart(4, '0')}`, 42))
+    const last = delivery('z', 42, false)
+    const delta = [delivery('z', 60), delivery('late', 41), last]
+    for (const [first, second] of [[direct, engine], [engine, direct]] as const) {
+      const before = applyDaemonEvent({ ...daemon([]), webhookDeliveries: [] }, first(initial))
+      const after = applyDaemonEvent(before, second(delta))
+      expect(after.webhookDeliveries).toEqual([last, ...initial.slice(1).reverse()])
+      expect(before.webhookDeliveries[0]?.deliveryId).toBe('d0999')
+    }
+  })
+
+  test('重复 ID 可被较旧的末条覆盖；同毫秒按原始 Unicode 标量比较大小写、前缀和补充平面', () => {
+    const previous = delivery('a', 80)
+    const last = delivery('a', 42, false)
+    const result = applyDaemonEvent({ ...daemon([]), webhookDeliveries: [previous] }, {
+      type: 'webhooksChanged',
+      data: [delivery('a', 90), ...['A', 'aa', '\uE000', '\u{10000}'].map((id) => delivery(id, 42)), last],
+    })
+    expect(result.webhookDeliveries).toEqual([
+      delivery('\u{10000}', 42), delivery('\uE000', 42), delivery('aa', 42), last, delivery('A', 42),
+    ])
   })
 })
 

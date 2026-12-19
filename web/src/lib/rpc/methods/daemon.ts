@@ -428,7 +428,6 @@ const selection = {
 
 const webhook = {
   get: () => call<WebhookDeliveriesResponse>(METHOD.DAEMON_WEBHOOK_GET),
-  clearDeliveries: () => call<OkResult>(METHOD.DAEMON_WEBHOOK_CLEAR_DELIVERIES),
   simulate: () => call<WebhookSimulateResponse>(METHOD.DAEMON_WEBHOOK_SIMULATE),
   test: (params: WebhookEndpointDraft) =>
     call<WebhookTestResponse>(METHOD.DAEMON_WEBHOOK_TEST, params),

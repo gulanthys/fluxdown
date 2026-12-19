@@ -2,7 +2,7 @@
 //!
 //! [`download_block_from_peer`] 完成一次单块下载：握手 → 设置请求文件 →
 //! 查对端是否持块 → （多块时）拉取并**自验** hashset → 分片请求循环 →
-//! 增量落盘 → 整块 MD4。成功返回 `(PeerAddr, md4)`；任何失败返回
+//! 整块 MD4。成功按值交还已校验的块，由任务写端落盘；任何失败返回
 //! [`Ed2kBlockError`]（携带 peer 身份）。
 //!
 //! **完整性/防御**（每条对应 §4 测试）：hashset 投毒（收到即对 root 自验）、
@@ -11,11 +11,10 @@
 //! → 调度层拉黑；纯网络失败 [`DownloadError::Ed2k`] → 退避。
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +50,7 @@ const MAX_PEER_FRAME: u32 = (BLOCK_SIZE as u32) + 1024;
 /// 对端在 FILESTATUS 位图里声明不持有目标块时的错误文案；调度层据此只对
 /// （源, 块）退避，而不是把整个源拉入退避。
 pub(crate) const PEER_LACKS_BLOCK: &str = "peer does not hold requested block";
+pub(super) const BAD_BLOCK: &str = "block hash mismatch";
 
 /// 位图（LSB 优先）里是否持有第 `block` 块。空位图 = 持有整文件（`part_count==0`）。
 fn peer_has_block(bitfield: &[u8], block: u64) -> bool {
@@ -66,7 +66,7 @@ fn peer_has_block(bitfield: &[u8], block: u64) -> bool {
 ///
 /// - `hashset_cache`：多块文件共享，首个成功拉取并自验的任务填充；后续任务
 ///   直接复用，`OnceCell::get_or_try_init` 天然处理首次请求去重。
-/// - `progress`：`block_index → 已落盘字节`，供编排层旁路任务周期上报。
+/// - `progress`：`block_index → 已接收字节`，只用于实况，不是断点。
 ///
 /// # Errors
 ///
@@ -81,12 +81,11 @@ pub async fn download_block_from_peer(
     total_bytes: u64,
     part_size: u64,
     large_file: bool,
-    dest: &Path,
     cancel: &CancellationToken,
     limiter: &SpeedLimiter,
     hashset_cache: Arc<OnceCell<Vec<[u8; 16]>>>,
     progress: Arc<StdMutex<HashMap<u64, i64>>>,
-) -> Result<(PeerAddr, [u8; 16]), Ed2kBlockError> {
+) -> Result<(PeerAddr, Vec<u8>), Ed2kBlockError> {
     let err = |e: DownloadError| Ed2kBlockError { peer, source: e };
 
     let result = download_block_inner(
@@ -96,14 +95,13 @@ pub async fn download_block_from_peer(
         total_bytes,
         part_size,
         large_file,
-        dest,
         cancel,
         limiter,
         &hashset_cache,
         &progress,
     )
     .await;
-    result.map(|md4| (peer, md4)).map_err(err)
+    result.map(|bytes| (peer, bytes)).map_err(err)
 }
 
 /// 单块下载的实际实现，错误不带 peer（由外层 [`download_block_from_peer`] 包裹）。
@@ -117,12 +115,11 @@ async fn download_block_inner(
     total_bytes: u64,
     part_size: u64,
     large_file: bool,
-    dest: &Path,
     cancel: &CancellationToken,
     limiter: &SpeedLimiter,
     hashset_cache: &Arc<OnceCell<Vec<[u8; 16]>>>,
     progress: &Arc<StdMutex<HashMap<u64, i64>>>,
-) -> Result<[u8; 16], DownloadError> {
+) -> Result<Vec<u8>, DownloadError> {
     let stream = TcpStream::connect((peer.ip, peer.port))
         .await
         .map_err(DownloadError::Io)?;
@@ -134,7 +131,6 @@ async fn download_block_inner(
         total_bytes,
         part_size,
         large_file,
-        dest,
         cancel,
         limiter,
         hashset_cache,
@@ -153,13 +149,12 @@ pub(crate) async fn download_block_on_stream(
     total_bytes: u64,
     part_size: u64,
     large_file: bool,
-    dest: &Path,
     cancel: &CancellationToken,
     limiter: &SpeedLimiter,
     hashset_cache: &Arc<OnceCell<Vec<[u8; 16]>>>,
     progress: &Arc<StdMutex<HashMap<u64, i64>>>,
     tracker: &TransferTracker,
-) -> Result<[u8; 16], DownloadError> {
+) -> Result<Vec<u8>, DownloadError> {
     let mut session = PeerSession::open(stream, file_hash, cancel, Arc::default())
         .await
         .map_err(|error| error.source)?;
@@ -170,7 +165,6 @@ pub(crate) async fn download_block_on_stream(
             total_bytes,
             part_size,
             large_file,
-            dest,
             cancel,
             limiter,
             hashset_cache,
@@ -261,19 +255,24 @@ impl PeerSession {
         total_bytes: u64,
         part_size: u64,
         large_file: bool,
-        dest: &Path,
         cancel: &CancellationToken,
         limiter: &SpeedLimiter,
         hashset_cache: &Arc<OnceCell<Vec<[u8; 16]>>>,
         progress: &Arc<StdMutex<HashMap<u64, i64>>>,
         tracker: &TransferTracker,
-    ) -> Result<[u8; 16], DownloadError> {
+    ) -> Result<Vec<u8>, DownloadError> {
+        if part_size == 0 || block_index >= hash::part_count(total_bytes, part_size) {
+            return Err(DownloadError::Ed2k("invalid requested block".into()));
+        }
         if !peer_has_block(&self.bitfield, block_index) {
             return Err(DownloadError::Ed2k(PEER_LACKS_BLOCK.into()));
         }
         let stream = &mut self.stream;
         let (block_start, block_end) = hash::part_span(block_index, total_bytes, part_size);
         let block_len = block_end - block_start;
+        if block_len == 0 || block_len > hash::PART_SIZE {
+            return Err(DownloadError::Ed2k("invalid request length".into()));
+        }
 
         // --- 多块：确保 hashset 已获取并自验（槽位已开，peer 照答 HashSetRequest）---
         if !hash::is_single_block(total_bytes, part_size) {
@@ -288,15 +287,7 @@ impl PeerSession {
             .await?;
         }
 
-        // --- 打开目标文件，seek 到块起点 ---
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(dest)
-            .await
-            .map_err(DownloadError::Io)?;
-
-        // --- 分片请求循环 ---
-        // received：已收且落盘的区间（相对块起点，半开），合并去重。
+        // received：已收区间（相对块起点，半开），合并去重。
         let mut received: Vec<(u64, u64)> = Vec::new();
         // inflight：已请求未收全的区间（绝对偏移，半开）。
         let mut inflight: Vec<PartRange> = Vec::new();
@@ -342,13 +333,13 @@ impl PeerSession {
 
             match proto::dispatch(proto_byte, opcode, &payload, large_file)? {
                 Ed2kMessage::SendingPart {
+                    file_hash: reported,
                     start,
                     end_exclusive,
                     data,
-                    ..
                 } => {
+                    check_file_hash(&reported, file_hash)?;
                     accept_part(
-                        &mut file,
                         block_start,
                         block_end,
                         total_bytes,
@@ -365,12 +356,18 @@ impl PeerSession {
                         p.insert(block_index, received_total(&received) as i64);
                     }
                 }
-                Ed2kMessage::CompressedPart { start, packed, .. } => {
-                    // 字段级 zlib 解压，上限 = 单块请求粒度 + slack（防炸弹）。
-                    let data = proto::decompress_bounded(&packed, BLOCK_SIZE as usize + 1024)?;
-                    let end_exclusive = start + data.len() as u64;
+                Ed2kMessage::CompressedPart {
+                    file_hash: reported,
+                    start,
+                    packed,
+                } => {
+                    check_file_hash(&reported, file_hash)?;
+                    let data = proto::decompress_bounded(&packed, BLOCK_SIZE as usize)
+                        .map_err(|error| DownloadError::Ed2kIntegrity(error.to_string()))?;
+                    let end_exclusive = start.checked_add(data.len() as u64).ok_or_else(|| {
+                        DownloadError::Ed2kIntegrity("compressed part offset overflow".into())
+                    })?;
                     accept_part(
-                        &mut file,
                         block_start,
                         block_end,
                         total_bytes,
@@ -415,14 +412,33 @@ impl PeerSession {
             }
         }
 
-        // --- 落盘 flush + 整块 MD4 ---
-        file.flush().await.map_err(DownloadError::Io)?;
-        let buf = std::mem::take(&mut hasher_buf);
-        let md4 = tokio::task::spawn_blocking(move || hash::hash_part(&buf))
-            .await
-            .map_err(|e| DownloadError::Ed2k(format!("md4 join error: {e}")))?;
-        Ok(md4)
+        let expected = if hash::is_single_block(total_bytes, part_size) {
+            *file_hash
+        } else {
+            hashset_cache
+                .get()
+                .and_then(|hashes| hashes.get(block_index as usize))
+                .copied()
+                .ok_or_else(|| DownloadError::Ed2k("missing block hash".into()))?
+        };
+        tokio::task::spawn_blocking(move || {
+            if hash::hash_part(&hasher_buf) != expected {
+                return Err(DownloadError::Ed2kIntegrity(BAD_BLOCK.into()));
+            }
+            Ok(hasher_buf)
+        })
+        .await
+        .map_err(|e| DownloadError::Ed2k(format!("md4 join error: {e}")))?
     }
+}
+
+fn check_file_hash(payload: &[u8], expected: &[u8; 16]) -> Result<(), DownloadError> {
+    if payload.get(..16) != Some(expected.as_slice()) {
+        return Err(DownloadError::Ed2kIntegrity(
+            "peer replied for a different file".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `CT_EMULE_MISCOPTIONS2` tag 名。
@@ -530,6 +546,26 @@ fn parse_hello_answer(payload: &[u8]) -> PeerInfo {
         client: client_software(emule_version),
         nickname,
     }
+}
+
+/// LowID numbers are local to one server. Do not treat the last six bytes of a
+/// truncated tag list, or an omitted/unknown endpoint, as server evidence.
+pub(super) fn callback_identity(payload: &[u8]) -> Option<(u32, std::net::SocketAddr)> {
+    if payload.first() != Some(&16) {
+        return None;
+    }
+    let id = u32::from_le_bytes(payload.get(17..21)?.try_into().ok()?);
+    let tags = u32::from_le_bytes(payload.get(23..27)?.try_into().ok()?);
+    if id == 0 || id >= proto::LOWID_THRESHOLD || tags > MAX_HELLO_TAGS {
+        return None;
+    }
+    let mut offset = 27;
+    for _ in 0..tags {
+        offset = read_hello_tag(payload, offset)?.2;
+    }
+    let ip: [u8; 4] = payload.get(offset..offset + 4)?.try_into().ok()?;
+    let port = u16::from_le_bytes(payload.get(offset + 4..offset + 6)?.try_into().ok()?);
+    (port != 0 && ip != [0; 4]).then_some((id, (ip, port).into()))
 }
 
 enum HelloTagValue<'a> {
@@ -681,6 +717,7 @@ async fn negotiate_upload_slot(
         .map_err(|_| DownloadError::Ed2k("upload negotiation stalled".into()))??;
         match opcode {
             OP_FILEREQANSWER if !sent_status => {
+                check_file_hash(&payload, file_hash)?;
                 // 对端持有文件 → 发 FileStatusRequest（SETREQFILEID 0x4F）。
                 let fsr = proto::frame(OP_SETREQFILEID, file_hash);
                 stream.write_all(&fsr).await.map_err(DownloadError::Io)?;
@@ -691,6 +728,7 @@ async fn negotiate_upload_slot(
                 return Err(DownloadError::Ed2k("peer does not have this file".into()));
             }
             OP_FILESTATUS if !sent_start => {
+                check_file_hash(&payload, file_hash)?;
                 if let Ed2kMessage::FileStatus { bitfield: held, .. } =
                     proto::dispatch(proto_byte, opcode, &payload, false)?
                 {
@@ -760,6 +798,7 @@ async fn ensure_hashset(
         if let Ed2kMessage::HashSetAnswer { part_hashes } =
             proto::dispatch(proto_byte, opcode, &payload, false)?
         {
+            check_file_hash(&payload, file_hash)?;
             // 投毒防御：用它校验任何块前先对 link root 自验；存储为 part_count 项。
             let Some(normalized) =
                 hash::normalize_hashset(&part_hashes, file_hash, total_bytes, part_size)
@@ -796,10 +835,9 @@ async fn send_request_parts(
     stream.write_all(&frame).await.map_err(DownloadError::Io)
 }
 
-/// 接收一个分片：越界/未请求校验 → 限速 → seek+write 落盘 → 更新区间。
+/// 接收一个分片：越界/未请求校验 → 限速 → 填充块缓冲 → 更新区间。
 #[allow(clippy::too_many_arguments)]
 async fn accept_part(
-    file: &mut tokio::fs::File,
     block_start: u64,
     block_end: u64,
     total_bytes: u64,
@@ -848,12 +886,6 @@ async fn accept_part(
             break;
         }
     }
-
-    // seek + write 落盘（绝对偏移）。
-    file.seek(std::io::SeekFrom::Start(start))
-        .await
-        .map_err(DownloadError::Io)?;
-    file.write_all(data).await.map_err(DownloadError::Io)?;
 
     // 写入块内缓冲（用于整块 MD4）。相对块起点。
     let rel = (start - block_start) as usize;

@@ -37,11 +37,12 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use chrono::Local;
 use fluxdown_logfile::Level;
+use fluxdown_storage_guard::{identity, open_directory, open_regular, verify_lock};
 use thiserror::Error;
 use tracing::{Instrument, Metadata};
 use tracing_subscriber::fmt::MakeWriter;
@@ -49,7 +50,47 @@ use uuid::Uuid;
 
 pub use fluxdown_logfile::startup;
 
-static LOGGER: OnceLock<Arc<AppLogger>> = OnceLock::new();
+static SESSIONS: Mutex<Vec<Weak<AppLogger>>> = Mutex::new(Vec::new());
+static SUBSCRIBER: OnceLock<()> = OnceLock::new();
+
+fn current_logger() -> Option<Arc<AppLogger>> {
+    let sessions = SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A process-wide event cannot be attributed safely when hosts overlap.
+    match sessions.as_slice() {
+        [only] => only.upgrade(),
+        _ => None,
+    }
+}
+
+/// Hold for the host lifetime. Dropping the session drains the current write and
+/// revokes even writers already handed out by the process-wide subscriber.
+///
+/// ```no_run
+/// # fn stop(session: fluxdown_engine::logger::LogSession) {
+/// drop(session);
+/// # }
+/// ```
+#[must_use]
+pub struct LogSession(Arc<AppLogger>);
+
+impl Drop for LogSession {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.0.retired.store(true, Ordering::Release);
+        state.file = None;
+        let retiring = Arc::downgrade(&self.0);
+        SESSIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|entry| !entry.ptr_eq(&retiring));
+    }
+}
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 
 /// 日志保留天数
@@ -84,7 +125,7 @@ pub enum LoggerInitError {
 }
 
 impl LoggerInitError {
-    /// 同进程二次 isolate / 热重启：subscriber 与 LOGGER 已由上次 runtime 装好。
+    /// 同进程二次 isolate / 热重启：subscriber 已由上次 runtime 装好。
     pub fn is_already_initialized(&self) -> bool {
         matches!(self, Self::AlreadyInitialized | Self::InstallSubscriber(_))
     }
@@ -107,9 +148,37 @@ struct LogState {
     size: u64,
 }
 
+type CheckOwner = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
+struct LogDirectory {
+    path: PathBuf,
+    directory: File,
+}
+
+impl LogDirectory {
+    fn pin(path: PathBuf) -> io::Result<Self> {
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let directory = open_directory(&path)?;
+        Ok(Self { path, directory })
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        if identity(&self.directory)? != identity(&open_directory(&self.path)?)? {
+            return Err(io::Error::other("log directory changed"));
+        }
+        Ok(())
+    }
+}
+
 struct AppLogger {
-    log_dir: PathBuf,
-    fallback_dir: Option<PathBuf>,
+    log_dir: LogDirectory,
+    fallback_dir: Option<LogDirectory>,
+    check_owner: CheckOwner,
+    retired: AtomicBool,
     using_fallback: AtomicBool,
     max_total_bytes: AtomicU64,
     degraded: AtomicBool,
@@ -119,14 +188,24 @@ struct AppLogger {
 }
 
 impl AppLogger {
-    fn new(log_dir: PathBuf) -> Result<Self, LoggerInitError> {
-        fs::create_dir_all(&log_dir).map_err(|source| LoggerInitError::CreateDirectory {
-            path: log_dir.clone(),
-            source,
-        })?;
+    #[cfg(test)]
+    fn new(log_dir: PathBuf) -> io::Result<Self> {
+        Self::open(log_dir, None, Arc::new(|| Ok(())))
+    }
+
+    fn open(
+        log_dir: PathBuf,
+        fallback_dir: Option<LogDirectory>,
+        check_owner: CheckOwner,
+    ) -> io::Result<Self> {
+        check_owner()?;
+        let log_dir = LogDirectory::pin(log_dir)?;
+        check_owner()?;
         Ok(Self {
             log_dir,
-            fallback_dir: None,
+            fallback_dir,
+            check_owner,
+            retired: AtomicBool::new(false),
             using_fallback: AtomicBool::new(false),
             max_total_bytes: AtomicU64::new(DEFAULT_MAX_TOTAL_BYTES),
             degraded: AtomicBool::new(false),
@@ -141,13 +220,25 @@ impl AppLogger {
         })
     }
 
-    fn active_dir(&self) -> &Path {
+    fn directory(&self) -> &LogDirectory {
         if self.using_fallback.load(Ordering::Acquire)
             && let Some(dir) = &self.fallback_dir
         {
             return dir;
         }
         &self.log_dir
+    }
+
+    fn active_dir(&self) -> &Path {
+        &self.directory().path
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(io::Error::other("log session ended"));
+        }
+        (self.check_owner)()?;
+        self.directory().verify()
     }
 
     // ── 内部写入 ──
@@ -187,7 +278,7 @@ impl AppLogger {
                     return Err(error);
                 };
                 self.record_failure("external write, switching to private storage", &error);
-                fs::create_dir_all(dir)?;
+                dir.verify()?;
                 state.file = None;
                 self.using_fallback.store(true, Ordering::Release);
                 self.append_line(&mut state, &date_tag, line.as_bytes(), flush)
@@ -231,22 +322,54 @@ impl AppLogger {
 
     /// 确保日志文件已打开且日期匹配，否则切换到新文件。
     fn ensure_file(&self, state: &mut LogState, date_tag: &str) -> io::Result<()> {
-        if state.date_tag == date_tag && state.file.is_some() {
-            return Ok(());
+        self.verify()?;
+        if state.date_tag == date_tag
+            && let Some(file) = &state.file
+        {
+            return verify_lock(file, &self.file_path(date_tag, state.part));
         }
         if let Some(ref mut old) = state.file {
             old.flush()?;
         }
         state.file = None;
         state.date_tag = date_tag.to_string();
-        state.part = self.scan_active_part(date_tag);
+        state.part = self.scan_active_part(date_tag)?;
         self.open_current_file(state)
     }
 
     /// 打开 (date_tag, part) 对应的日志文件（append 模式），并 stat 初始化大小。
     fn open_current_file(&self, state: &mut LogState) -> io::Result<()> {
         let path = self.file_path(&state.date_tag, state.part);
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        self.verify()?;
+        let mut options = OpenOptions::new();
+        options.append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let file = match open_regular(&path) {
+            Ok(previous) => {
+                let file = options.open(&path)?;
+                verify_lock(&previous, &path)?;
+                file
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                options.create_new(true).open(&path)?
+            }
+            Err(error) => return Err(error),
+        };
+        self.verify()?;
+        verify_lock(&file, &path)?;
         state.size = file.metadata()?.len();
         state.file = Some(file);
         Ok(())
@@ -263,29 +386,28 @@ impl AppLogger {
 
     /// 找到 `date_tag` 当天已有的最大分卷序号；若该分卷已写满则返回下一个序号。
     /// 其他写入端可能已创建更高序号的分卷，通过该扫描收敛到同一文件。
-    fn scan_active_part(&self, date_tag: &str) -> u32 {
+    fn scan_active_part(&self, date_tag: &str) -> io::Result<u32> {
+        self.verify()?;
         let mut max_part: Option<u32> = None;
-        if let Ok(entries) = fs::read_dir(self.active_dir()) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_str().unwrap_or("");
-                if let Some((d, part)) = parse_log_name(name)
-                    && d == date_tag
-                {
-                    max_part = Some(max_part.map_or(part, |m| m.max(part)));
-                }
+        for entry in fs::read_dir(self.active_dir())? {
+            let name = entry?.file_name();
+            if let Some((date, part)) = name.to_str().and_then(parse_log_name)
+                && date == date_tag
+            {
+                max_part = Some(max_part.map_or(part, |m| m.max(part)));
             }
         }
-        let Some(max_part) = max_part else {
-            return 0;
+        let Some(part) = max_part else {
+            return Ok(0);
         };
-        let size = fs::metadata(self.file_path(date_tag, max_part))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let size = open_regular(&self.file_path(date_tag, part))?
+            .metadata()?
+            .len();
         if size >= MAX_FILE_BYTES {
-            max_part + 1
+            part.checked_add(1)
+                .ok_or_else(|| io::Error::other("log part exhausted"))
         } else {
-            max_part
+            Ok(part)
         }
     }
 
@@ -308,8 +430,13 @@ impl AppLogger {
         }
         state.file = None;
         // 防御：保证分卷序号单调递增，避免重新打开已写满的文件
-        let next = self.scan_active_part(&state.date_tag);
-        state.part = next.max(state.part + 1);
+        let next = self.scan_active_part(&state.date_tag)?;
+        state.part = next.max(
+            state
+                .part
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("log part exhausted"))?,
+        );
         self.open_current_file(state)?;
         self.enforce_total_size(state)
     }
@@ -331,18 +458,12 @@ impl AppLogger {
             Err(poisoned) => poisoned.into_inner(),
         };
         let date_tag = now.format("%Y-%m-%d").to_string();
-        self.ensure_file(&mut state, &date_tag)?;
-        let file = state
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "log file is not open"))?;
-        file.write_all(header.as_bytes())?;
-        file.flush()?;
-        self.maybe_roll_by_size(&mut state)
+        self.append_line(&mut state, &date_tag, header.as_bytes(), true)
     }
 
     /// 清理超过 `max_days` 天的 `fluxdown_*.log` 文件。
     fn cleanup_old_logs(&self, max_days: u64) -> io::Result<()> {
+        self.verify()?;
         let cutoff = SystemTime::now() - Duration::from_secs(max_days * 86400);
         for entry in fs::read_dir(self.active_dir())? {
             let entry = entry?;
@@ -351,11 +472,13 @@ impl AppLogger {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            if !name.starts_with("fluxdown_") || !name.ends_with(".log") {
+            if parse_log_name(name).is_none() {
                 continue;
             }
-            let metadata = fs::metadata(&path)?;
-            if metadata.modified()? < cutoff {
+            let file = open_regular(&path)?;
+            if file.metadata()?.modified()? < cutoff {
+                self.verify()?;
+                verify_lock(&file, &path)?;
                 fs::remove_file(path)?;
             }
         }
@@ -366,7 +489,8 @@ impl AppLogger {
     /// 直到总大小回到上限内。当前活跃文件不删除。
     fn enforce_total_size(&self, state: &LogState) -> io::Result<()> {
         let max_total = self.max_total_bytes.load(Ordering::Relaxed);
-        let mut files: Vec<(String, u32, PathBuf, u64)> = Vec::new();
+        self.verify()?;
+        let mut files = Vec::new();
         let mut total = 0_u64;
         for entry in fs::read_dir(self.active_dir())? {
             let entry = entry?;
@@ -378,9 +502,10 @@ impl AppLogger {
             let Some((date, part)) = parse_log_name(name) else {
                 continue;
             };
-            let size = entry.metadata()?.len();
+            let file = open_regular(&path)?;
+            let size = file.metadata()?.len();
             total = total.saturating_add(size);
-            files.push((date.to_string(), part, path, size));
+            files.push((date.to_string(), part, path, size, identity(&file)?));
         }
         if total <= max_total {
             return Ok(());
@@ -388,13 +513,19 @@ impl AppLogger {
 
         files.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         let active = self.file_path(&state.date_tag, state.part);
-        for (_, _, path, size) in files {
+        for (_, _, path, size, expected) in files {
             if total <= max_total {
                 break;
             }
             if path == active {
                 continue;
             }
+            self.verify()?;
+            let file = open_regular(&path)?;
+            if identity(&file)? != expected || file.metadata()?.len() != size {
+                return Err(io::Error::other("log changed before retirement"));
+            }
+            verify_lock(&file, &path)?;
             fs::remove_file(path)?;
             total = total.saturating_sub(size);
         }
@@ -403,12 +534,10 @@ impl AppLogger {
 }
 
 #[derive(Clone)]
-struct AppLogWriterFactory {
-    logger: Arc<AppLogger>,
-}
+struct AppLogWriterFactory<F>(F);
 
 struct AppLogWriter {
-    logger: Arc<AppLogger>,
+    logger: Option<Arc<AppLogger>>,
     bytes: Vec<u8>,
     flush: bool,
 }
@@ -426,19 +555,20 @@ impl Write for AppLogWriter {
 
 impl Drop for AppLogWriter {
     fn drop(&mut self) {
+        let Some(logger) = &self.logger else { return };
         let message = String::from_utf8_lossy(&self.bytes);
         for line in message.lines().filter(|line| !line.is_empty()) {
-            self.logger.write_impl(line, self.flush, None);
+            logger.write_impl(line, self.flush, None);
         }
     }
 }
 
-impl<'writer> MakeWriter<'writer> for AppLogWriterFactory {
+impl<'writer, F: Fn() -> Option<Arc<AppLogger>>> MakeWriter<'writer> for AppLogWriterFactory<F> {
     type Writer = AppLogWriter;
 
     fn make_writer(&'writer self) -> Self::Writer {
         AppLogWriter {
-            logger: self.logger.clone(),
+            logger: (self.0)(),
             bytes: Vec::with_capacity(256),
             flush: false,
         }
@@ -446,7 +576,7 @@ impl<'writer> MakeWriter<'writer> for AppLogWriterFactory {
 
     fn make_writer_for(&'writer self, metadata: &Metadata<'_>) -> Self::Writer {
         AppLogWriter {
-            logger: self.logger.clone(),
+            logger: (self.0)(),
             bytes: Vec::with_capacity(256),
             flush: *metadata.level() == tracing::Level::ERROR,
         }
@@ -534,20 +664,84 @@ pub fn init() -> Result<(), LoggerInitError> {
 /// 随之落到同一（可能是挂载卷的）目录，而非平台默认的 HOME 路径。Docker
 /// 部署（`FLUXDOWN_DATA_DIR=/data`）下日志因此持久化到 `/data/logs`。
 pub fn init_with_dir(data_dir: &Path) -> Result<(), LoggerInitError> {
-    init_at(data_dir, data_dir.join("logs"), None)
+    static STANDALONE: OnceLock<LogSession> = OnceLock::new();
+    if let Some(session) = STANDALONE.get() {
+        if session.0.active_dir() != data_dir.join("logs") {
+            return Err(LoggerInitError::AlreadyInitialized);
+        }
+        return session
+            .0
+            .verify()
+            .map_err(|source| LoggerInitError::InitializeFile {
+                path: session.0.active_dir().to_owned(),
+                source,
+            });
+    }
+    let root = LogDirectory {
+        path: data_dir.to_owned(),
+        directory: open_directory(data_dir).map_err(|source| LoggerInitError::CreateDirectory {
+            path: data_dir.to_owned(),
+            source,
+        })?,
+    };
+    let session = init_guarded(data_dir, move || root.verify())?;
+    STANDALONE
+        .set(session)
+        .map_err(|_| LoggerInitError::AlreadyInitialized)
 }
 
-/// Initialize Android logs at the host's external path, falling back to private storage.
+/// Attach diagnostics to one live host, not to the lifetime of the process.
+///
+/// ```no_run
+/// # fn start(dir: &std::path::Path, verify: impl Fn() -> std::io::Result<()> + Send + Sync + 'static) -> Result<(), fluxdown_engine::logger::LoggerInitError> {
+/// let _session = fluxdown_engine::logger::init_guarded(dir, verify)?;
+/// # Ok(()) }
+/// ```
+pub fn init_guarded(
+    data_dir: &Path,
+    verify: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> Result<LogSession, LoggerInitError> {
+    init_at(data_dir, data_dir.join("logs"), None, Arc::new(verify))
+}
+
+/// Pin both Android destinations before publishing the session.
+///
+/// ```no_run
+/// # fn start(dir: &std::path::Path, verify: impl Fn() -> std::io::Result<()> + Send + Sync + 'static) -> Result<(), fluxdown_engine::logger::LoggerInitError> {
+/// let _session = fluxdown_engine::logger::init_android(dir, None, verify)?;
+/// # Ok(()) }
+/// ```
 #[cfg(target_os = "android")]
-pub fn init_android(data_dir: &Path, preferred: Option<&Path>) -> Result<(), LoggerInitError> {
-    let private = data_dir.join("diagnostic-logs/engine");
+pub fn init_android(
+    data_dir: &Path,
+    preferred: Option<&Path>,
+    verify: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> Result<LogSession, LoggerInitError> {
+    let parent = data_dir.join("diagnostic-logs");
+    let private_root = verify()
+        .and_then(|()| LogDirectory::pin(parent.clone()))
+        .map_err(|source| LoggerInitError::CreateDirectory {
+            path: parent.clone(),
+            source,
+        })?;
+    let check: CheckOwner = Arc::new(move || {
+        verify()?;
+        private_root.verify()
+    });
+    let private = parent.join("engine");
     if let Some(dir) = preferred {
-        match init_at(data_dir, dir.to_path_buf(), Some(private.clone())) {
-            Ok(()) => return Ok(()),
+        let fallback = check()
+            .and_then(|()| LogDirectory::pin(private.clone()))
+            .map_err(|source| LoggerInitError::CreateDirectory {
+                path: private.clone(),
+                source,
+            })?;
+        match init_at(data_dir, dir.to_path_buf(), Some(fallback), check.clone()) {
+            Ok(session) => return Ok(session),
             Err(error) => tracing::warn!(%error, "external engine log initialization failed"),
         }
     }
-    init_at(data_dir, private, None)
+    init_at(data_dir, private, None, check)
 }
 
 fn startup_filter(data_dir: &Path) -> (tracing_subscriber::EnvFilter, &'static str) {
@@ -646,15 +840,17 @@ fn add_noisy_target_suppression(
 fn init_at(
     data_dir: &Path,
     log_dir: PathBuf,
-    fallback_dir: Option<PathBuf>,
-) -> Result<(), LoggerInitError> {
-    if let Some(existing) = LOGGER.get() {
-        existing.write_impl("[logger] init skipped (already initialized)", false, None);
-        return Ok(());
-    }
-    let mut logger = AppLogger::new(log_dir.clone())?;
-    logger.fallback_dir = fallback_dir;
-    let logger = Arc::new(logger);
+    fallback_dir: Option<LogDirectory>,
+    check: CheckOwner,
+) -> Result<LogSession, LoggerInitError> {
+    let logger = Arc::new(
+        AppLogger::open(log_dir.clone(), fallback_dir, check).map_err(|source| {
+            LoggerInitError::CreateDirectory {
+                path: log_dir.clone(),
+                source,
+            }
+        })?,
+    );
     logger
         .write_session_header()
         .map_err(|source| LoggerInitError::InitializeFile {
@@ -674,6 +870,15 @@ fn init_at(
         }
     }
 
+    SUBSCRIBER.get_or_init(|| install_subscriber(data_dir, &logger));
+    SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Arc::downgrade(&logger));
+    Ok(LogSession(logger))
+}
+
+fn install_subscriber(data_dir: &Path, logger: &AppLogger) {
     let (filter, source) = startup_filter(data_dir);
     logger.write_impl(
         &format!("[logger] diagnostic filter source: {source}"),
@@ -683,9 +888,7 @@ fn init_at(
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(AppLogWriterFactory {
-            logger: logger.clone(),
-        })
+        .with_writer(AppLogWriterFactory(current_logger))
         .with_ansi(false)
         .with_target(true)
         .with_file(true)
@@ -694,40 +897,16 @@ fn init_at(
         .compact()
         .with_filter(filter);
     let subscriber = tracing_subscriber::registry().with(fmt_layer);
-    if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
-        // subscriber 已被上次 runtime 装上。把本次 logger 挂上（或接受
-        // 竞态下别人先挂上的），不要当成致命错误掐死 actor。
-        if LOGGER.set(logger.clone()).is_ok() {
-            install_panic_hook();
-            logger.write_impl(
-                "[logger] tracing subscriber already installed; reused existing",
-                false,
-                None,
-            );
-            return Ok(());
-        }
-        if LOGGER.get().is_some() {
-            return Ok(());
-        }
-        logger.write_impl(
-            &format!("[logger] failed to install tracing subscriber: {error}"),
-            true,
-            None,
-        );
-        return Err(LoggerInitError::InstallSubscriber(error));
-    }
-    if LOGGER.set(logger).is_err() {
-        return Ok(());
+    if tracing::subscriber::set_global_default(subscriber).is_err() {
+        logger.write_impl("[logger] reusing host tracing subscriber", false, None);
     }
     install_panic_hook();
-    tracing::info!("[logger] tracing subscriber initialized");
-    Ok(())
 }
 
 /// 设置日志目录总大小上限（字节），由设置项 `log_max_size_mb` 驱动。
 /// 立即执行一次超量清理。低于 1MB 的值会被忽略。
 pub fn set_max_total_bytes(bytes: u64) {
-    let Some(logger) = LOGGER.get() else {
+    let Some(logger) = current_logger() else {
         return;
     };
     if bytes < 1024 * 1024 {
@@ -744,7 +923,7 @@ pub fn set_max_total_bytes(bytes: u64) {
 }
 
 pub fn health() -> LoggerHealth {
-    let Some(logger) = LOGGER.get() else {
+    let Some(logger) = current_logger() else {
         return LoggerHealth::default();
     };
     let last_error = match logger.last_error.lock() {
@@ -761,7 +940,7 @@ pub fn health() -> LoggerHealth {
 
 /// 直接写入一条普通日志。新代码优先使用 [`log_info!`] 或 `tracing`。
 pub fn write(message: &str) {
-    if let Some(logger) = LOGGER.get() {
+    if let Some(logger) = current_logger() {
         logger.write_impl(message, false, None);
     } else {
         eprintln!(
@@ -774,7 +953,7 @@ pub fn write(message: &str) {
 /// Accept a formatted tracing event from the embedded Android subscriber.
 #[cfg(target_os = "android")]
 pub fn write_embedded_event(level: fluxdown_logfile::Level, message: &str) -> bool {
-    let Some(logger) = LOGGER.get() else {
+    let Some(logger) = current_logger() else {
         return false;
     };
     let flush = level == fluxdown_logfile::Level::Error;
@@ -881,23 +1060,31 @@ pub struct LogFileMeta {
 
 /// 当前日志目录的绝对路径。初始化后返回真实目录，否则回退平台解析。
 pub fn log_dir() -> PathBuf {
-    LOGGER
-        .get()
+    current_logger()
         .map(|l| l.active_dir().to_path_buf())
         .unwrap_or_else(resolve_log_dir)
 }
 
 /// Android publisher must not read the legacy/default directory before initialization.
 #[cfg(target_os = "android")]
-pub fn active_android_log_dir() -> Option<&'static Path> {
-    LOGGER.get().map(|logger| logger.active_dir())
+pub fn active_android_log_dir() -> Option<PathBuf> {
+    let logger = current_logger()?;
+    logger.verify().ok()?;
+    Some(logger.active_dir().to_owned())
 }
 
 /// 列举日志目录下全部日志文件，按文件名升序（即日期 + 分卷序）。
 ///
 /// 只识别 `fluxdown_YYYY-MM-DD[.N].log` 命名的文件，忽略目录内其它内容。
 pub fn list_log_files() -> Vec<LogFileMeta> {
-    list_log_files_in(&log_dir())
+    let Some(logger) = current_logger() else {
+        return Vec::new();
+    };
+    if let Err(error) = logger.verify() {
+        logger.record_failure("list", &error);
+        return Vec::new();
+    }
+    list_log_files_in(logger.active_dir())
 }
 
 /// [`list_log_files`] 的纯实现，目录显式传入以便测试。
@@ -911,7 +1098,10 @@ fn list_log_files_in(dir: &std::path::Path) -> Vec<LogFileMeta> {
         if parse_log_name(&name).is_none() {
             continue;
         }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(meta) = open_regular(&entry.path()).and_then(|file| file.metadata()) else {
+            continue;
+        };
+        let size = meta.len();
         files.push(LogFileMeta { name, size });
     }
     files.sort_by(|a, b| a.name.cmp(&b.name));
@@ -963,7 +1153,9 @@ pub fn sanitize_log_bytes(data: &[u8]) -> Vec<u8> {
 /// 清理的单个文件会被跳过，不使整个导出失败。
 #[cfg(any(feature = "components", feature = "plugins"))]
 pub fn export_logs_zip() -> Result<Vec<u8>, String> {
-    export_logs_zip_from(&log_dir())
+    let logger = current_logger().ok_or_else(|| "no active log session".to_owned())?;
+    logger.verify().map_err(|error| error.to_string())?;
+    export_logs_zip_from(logger.active_dir())
 }
 
 /// [`export_logs_zip`] 的纯实现，目录显式传入以便测试。
@@ -975,9 +1167,13 @@ fn export_logs_zip_from(dir: &std::path::Path) -> Result<Vec<u8>, String> {
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     for meta in list_log_files_in(dir) {
-        let Ok(data) = fs::read(dir.join(&meta.name)) else {
-            continue;
-        };
+        use std::io::Read as _;
+        let path = dir.join(&meta.name);
+        let mut file = open_regular(&path).map_err(|error| error.to_string())?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|error| error.to_string())?;
+        verify_lock(&file, &path).map_err(|error| error.to_string())?;
         zw.start_file(meta.name.as_str(), opts)
             .map_err(|e| e.to_string())?;
         zw.write_all(&sanitize_log_bytes(&data))
@@ -1123,7 +1319,7 @@ mod tests {
         let private = dir.join("private");
         let result = (|| {
             let mut logger = AppLogger::new(dir.join("external")).map_err(std::io::Error::other)?;
-            logger.fallback_dir = Some(private.clone());
+            logger.fallback_dir = Some(super::LogDirectory::pin(private.clone())?);
             logger.write_session_header()?;
             {
                 let mut state = logger
@@ -1145,6 +1341,64 @@ mod tests {
         let (path, text) = result?;
         assert_eq!(path.parent(), Some(private.as_path()));
         assert!(text.contains("crash diagnostic"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn retired_or_replaced_session_cannot_append_rotate_or_prune() -> std::io::Result<()> {
+        use std::fs;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir()?;
+        let logs = temp.path().join("logs");
+        let live = Arc::new(AtomicBool::new(true));
+        let owner = live.clone();
+        let logger = Arc::new(AppLogger::open(
+            logs.clone(),
+            None,
+            Arc::new(move || {
+                if owner.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("lost lock"))
+                }
+            }),
+        )?);
+        logger.write_session_header()?;
+        let path = logs.join(&list_log_files_in(&logs)[0].name);
+        let original = fs::read(&path)?;
+        let alias = temp.path().join("alias");
+        fs::hard_link(&path, &alias)?;
+        assert!(logger.write_line("alias", true, None).is_err());
+        fs::remove_file(&alias)?;
+        let old = logs.join("fluxdown_2000-01-01.log");
+        fs::write(&old, b"keep")?;
+        live.store(false, Ordering::Release);
+        assert!(logger.write_line("lost", true, None).is_err());
+        assert!(logger.cleanup_old_logs(0).is_err());
+        logger.max_total_bytes.store(1, Ordering::Relaxed);
+        assert!(
+            logger
+                .enforce_total_size(&logger.state.lock().unwrap())
+                .is_err()
+        );
+        assert_eq!(fs::read(old)?, b"keep");
+        live.store(true, Ordering::Release);
+        fs::rename(&path, &alias)?;
+        fs::write(&path, b"replacement")?;
+        assert!(logger.write_line("changed", true, None).is_err());
+        assert_eq!(fs::read(&alias)?, original);
+        assert_eq!(fs::read(&path)?, b"replacement");
+        drop(super::LogSession(logger.clone()));
+        assert!(logger.write_line("late", true, None).is_err());
+        let next = AppLogger::new(logs.clone())?;
+        next.write_line("next", true, None)?;
+        assert!(fs::read_to_string(&path)?.contains("next"));
+        drop(next);
+        let previous = AppLogger::new(logs.clone())?;
+        fs::rename(&logs, temp.path().join("old"))?;
+        fs::create_dir(&logs)?;
+        assert!(previous.write_session_header().is_err());
+        assert!(logs.read_dir()?.next().is_none());
         Ok(())
     }
 
@@ -1331,7 +1585,7 @@ mod tests {
         let dir = temp_dir("tracing");
         let logger = Arc::new(AppLogger::new(dir.clone()).unwrap());
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(AppLogWriterFactory { logger })
+            .with_writer(AppLogWriterFactory(move || Some(logger.clone())))
             .with_ansi(false)
             .with_target(false)
             .without_time()
@@ -1368,7 +1622,7 @@ mod tests {
         let dir = temp_dir("background_error");
         let logger = Arc::new(AppLogger::new(dir.clone()).unwrap());
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(AppLogWriterFactory { logger })
+            .with_writer(AppLogWriterFactory(move || Some(logger.clone())))
             .with_ansi(false)
             .with_target(false)
             .without_time()
@@ -1414,7 +1668,7 @@ mod tests {
         let dir = temp_dir("panic");
         let logger = Arc::new(AppLogger::new(dir.clone()).unwrap());
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(AppLogWriterFactory { logger })
+            .with_writer(AppLogWriterFactory(move || Some(logger.clone())))
             .with_ansi(false)
             .with_target(false)
             .without_time()

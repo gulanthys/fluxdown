@@ -599,7 +599,7 @@ fn unmatched_plugin_results_leave_the_source_and_context_alone() {
 }
 
 #[test]
-fn matched_plugin_results_replace_the_source_and_overlay_the_context() {
+fn matched_plugin_results_replace_the_source_without_restoring_removed_headers() {
     let mut context = SourceContext::from_form(None);
     context.cookies = "mine=1".to_owned();
     context.referrer = "https://form.example/".to_owned();
@@ -632,14 +632,18 @@ fn matched_plugin_results_replace_the_source_and_overlay_the_context() {
     assert_eq!(context.referrer, "https://site.example/p");
     assert_eq!(context.user_agent, "PluginUA");
     // 插件的 Cookie 取代表单的 Cookie 头；同名头（不分大小写）被替换而不是并存。
-    assert_eq!(context.headers.len(), 2, "{:?}", context.headers.keys());
-    assert_eq!(context.headers.get("X-Keep").map(String::as_str), Some("k"));
+    assert_eq!(context.headers.len(), 1, "{:?}", context.headers.keys());
+    assert!(!context.headers.contains_key("X-Keep"));
     assert_eq!(
         context.headers.get("X-Token").map(String::as_str),
         Some("t")
     );
-    // 不属于解析结果的字段保持不变。
-    assert_eq!(context.http_user, "user");
+    assert!(context.http_user.is_empty());
+    assert!(
+        !super::request::prepare(context, "")
+            .unwrap()
+            .needs_site_auth
+    );
 }
 
 #[test]

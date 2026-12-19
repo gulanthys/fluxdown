@@ -138,7 +138,12 @@ impl GatewayControl {
         let mut active = start_listener(listener, &app, &mut tasks)?;
         // 本机 IPC 与 TCP 并行服务同一 router；它不参与端口切换，停止也不算网关故障。
         let ipc_task = ipc.map(|ipc| {
-            let app = app.clone();
+            // Only the IPC acceptor has verified the peer. A loopback SocketAddr
+            // or a request header must never acquire this extension.
+            let app = match super::webhook_ipc::local_user() {
+                Some(user) => app.clone().layer(axum::Extension(user)),
+                None => app.clone(),
+            };
             let shutdown = cancel.clone();
             tasks
                 .spawn(async move {

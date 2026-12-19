@@ -206,9 +206,16 @@ impl Dirs {
     }
 
     fn config(&self) -> LocalHostConfig {
+        std::fs::create_dir_all(self.data()).unwrap();
+        let dir = fluxdown_storage_guard::open_directory(&self.data()).unwrap();
+        let (data_device, data_object) = fluxdown_storage_guard::identity(&dir).unwrap();
         LocalHostConfig {
             data_dir: self.data().display().to_string(),
+            data_device,
+            data_object,
             external_log_dir: None,
+            external_log_device: None,
+            external_log_object: None,
             save_dir: self.save().display().to_string(),
             platform: "test".to_owned(),
             device_name: None,
@@ -363,6 +370,83 @@ fn assert_file(path: &Path, expected: &[u8]) {
     );
 }
 
+async fn pause_slow_download(
+    session: &HostSession,
+    server: &HttpServer,
+    dirs: &Dirs,
+) -> (String, PathBuf) {
+    let slow_id = session
+        .create_task(create_request(server.url("slow.bin")))
+        .await
+        .expect("create slow task");
+    let running = wait_task(
+        session,
+        &slow_id,
+        "slow task to start downloading",
+        |seen| seen.status == STATUS_DOWNLOADING && seen.downloaded > 0,
+    )
+    .await;
+    assert!(running.downloaded < i64::try_from(SLOW_LEN).expect("len"));
+
+    session.pause(slow_id.clone()).await.expect("pause");
+    wait_task(session, &slow_id, "slow task to pause", |seen| {
+        seen.status == STATUS_PAUSED
+    })
+    .await;
+
+    let private_partial = std::fs::read_dir(dirs.data().join("transfer-work"))
+        .expect("private workspace")
+        .map(|entry| {
+            entry
+                .expect("task directory")
+                .path()
+                .join("slow.bin.fdownloading")
+        })
+        .find(|path| path.is_file())
+        .expect("paused task retains its private checkpoint");
+    assert!(!dirs.save().join("slow.bin.fdownloading").exists());
+    (slow_id, private_partial)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_host_deleting_paused_download_preserves_foreign_public_files() {
+    let dirs = Dirs::new("paused_delete");
+    let server = HttpServer::start().await;
+    let core = FluxCore::new().expect("core");
+    let session = core.open_local(dirs.config()).await.expect("open local");
+    first_snapshot(&session).await;
+    let (id, private_partial) = pause_slow_download(&session, &server, &dirs).await;
+
+    // 暂停后才出现的同名文件均不属于任务，包括看似临时文件的那个。
+    std::fs::create_dir_all(dirs.save()).expect("public save directory");
+    let public = dirs.save().join("slow.bin");
+    let public_partial = dirs.save().join("slow.bin.fdownloading");
+    assert!(!public.exists());
+    std::fs::write(&public, b"foreign file").expect("write foreign file");
+    std::fs::write(&public_partial, b"foreign partial").expect("write foreign partial");
+
+    session
+        .delete(id.clone(), true)
+        .await
+        .expect("delete paused task and its private checkpoint");
+    let json = session
+        .call("daemon.task.list".to_owned(), None)
+        .await
+        .expect("list tasks");
+    let tasks = serde_json::from_str::<Vec<fluxdown_protocol::TaskDto>>(&json).expect("tasks");
+    assert!(tasks.iter().all(|task| task.task_id != id));
+    assert!(
+        !private_partial
+            .try_exists()
+            .expect("check private checkpoint")
+    );
+    assert_file(&public, b"foreign file");
+    assert_file(&public_partial, b"foreign partial");
+
+    session.disconnect();
+    core.shutdown_local().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_host_downloads_then_pauses_resumes_and_deletes() {
     let dirs = Dirs::new("flow");
@@ -402,25 +486,21 @@ async fn local_host_downloads_then_pauses_resumes_and_deletes() {
     assert_file(&dirs.save().join("fast.bin"), &body(FAST_LEN));
 
     // 慢任务：下载中 → 暂停 → 恢复 → 删除（连同文件）。
-    let slow_id = session
-        .create_task(create_request(server.url("slow.bin")))
+    let (slow_id, private_partial) = pause_slow_download(&session, &server, &dirs).await;
+    session.disconnect();
+    core.shutdown_local().await;
+    let session = core
+        .open_local(dirs.config())
         .await
-        .expect("create slow task");
-    let running = wait_task(
-        &session,
-        &slow_id,
-        "slow task to start downloading",
-        |seen| seen.status == STATUS_DOWNLOADING && seen.downloaded > 0,
-    )
-    .await;
-    assert!(running.downloaded < i64::try_from(SLOW_LEN).expect("len"));
-
-    session.pause(slow_id.clone()).await.expect("pause");
-    wait_task(&session, &slow_id, "slow task to pause", |seen| {
-        seen.status == STATUS_PAUSED
-    })
-    .await;
-
+        .expect("reopen paused task");
+    let snapshot = first_snapshot(&session).await;
+    assert!(
+        snapshot
+            .tasks
+            .iter()
+            .any(|task| task.task_id == slow_id && task.status == STATUS_PAUSED)
+    );
+    assert!(private_partial.is_file());
     session.resume(slow_id.clone()).await.expect("resume");
     wait_task(&session, &slow_id, "slow task to resume", |seen| {
         seen.status == STATUS_DOWNLOADING
@@ -460,6 +540,7 @@ async fn local_host_downloads_then_pauses_resumes_and_deletes() {
     })
     .await
     .expect("timed out waiting for the slow task to be deleted");
+    assert!(!private_partial.exists());
 
     // 配置写入：乐观并发。正确的 revision 生效并回推；过期的 revision → Conflict。
     let patch = HashMap::from([("max_auto_retries".to_owned(), "5".to_owned())]);
@@ -526,6 +607,108 @@ async fn local_host_downloads_then_pauses_resumes_and_deletes() {
     assert_file(&dirs.save().join("fast.bin"), &body(FAST_LEN));
 
     reopened.disconnect();
+    core.shutdown_local().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_host_protects_published_files_but_allows_record_only_deletion() {
+    fn assert_authority_required(error: FluxError) {
+        match error {
+            FluxError::Rpc { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("productAuthorityRequired"));
+            }
+            other => panic!("expected a product authority rejection, got {other:?}"),
+        }
+    }
+
+    let dirs = Dirs::new("published");
+    let server = HttpServer::start().await;
+    let core = FluxCore::new().expect("core");
+    let session = core.open_local(dirs.config()).await.expect("open local");
+    first_snapshot(&session).await;
+    let id = session
+        .create_task(create_request(server.url("fast.bin")))
+        .await
+        .expect("create public download");
+    wait_task(&session, &id, "public download completion", |seen| {
+        seen.status == STATUS_COMPLETED
+    })
+    .await;
+    let path = dirs.save().join("fast.bin");
+    let expected = body(FAST_LEN);
+    assert_file(&path, &expected);
+
+    // 直接查询 daemon，避免把删除前排队的事件当作记录仍在的证据。
+    let list_tasks = || async {
+        let json = session
+            .call("daemon.task.list".to_owned(), None)
+            .await
+            .expect("list tasks");
+        serde_json::from_str::<Vec<fluxdown_protocol::TaskDto>>(&json).expect("tasks")
+    };
+    let assert_retained = |tasks: &[fluxdown_protocol::TaskDto]| {
+        let task = tasks
+            .iter()
+            .find(|task| task.task_id == id)
+            .expect("rejected deletion must keep the published task");
+        assert_eq!(task.status, STATUS_COMPLETED);
+        assert_file(&path, &expected);
+    };
+
+    assert_authority_required(
+        session
+            .rename(id.clone(), "changed.bin".into())
+            .await
+            .expect_err("public rename"),
+    );
+    let moved = dirs.root.join("moved");
+    assert_authority_required(
+        session
+            .call(
+                "daemon.task.moveStorage".into(),
+                Some(serde_json::json!({"taskId": id, "saveDir": moved}).to_string()),
+            )
+            .await
+            .expect_err("public move"),
+    );
+    assert!(!moved.join("fast.bin").exists());
+    assert!(!dirs.save().join("changed.bin").exists());
+    assert_retained(&list_tasks().await);
+
+    assert_authority_required(
+        session
+            .delete(id.clone(), true)
+            .await
+            .expect_err("must refuse deletion of the public file"),
+    );
+    assert_retained(&list_tasks().await);
+
+    let mut pending = create_request(server.url("slow.bin"));
+    pending.start_paused = true;
+    let pending_id = session
+        .create_task(pending)
+        .await
+        .expect("create paused task");
+    wait_task(&session, &pending_id, "paused batch member", |seen| {
+        seen.status == STATUS_PAUSED
+    })
+    .await;
+    assert_authority_required(
+        session
+            .delete_many(vec![pending_id, id.clone()], true)
+            .await
+            .expect_err("a mixed batch must report the protected member"),
+    );
+    assert_retained(&list_tasks().await);
+
+    session
+        .delete(id.clone(), false)
+        .await
+        .expect("delete only the task record");
+    assert!(list_tasks().await.iter().all(|task| task.task_id != id));
+    assert_file(&path, &expected);
+
+    session.disconnect();
     core.shutdown_local().await;
 }
 
@@ -690,6 +873,10 @@ async fn shutdown_local_releases_the_data_dir_for_another_core() {
     let session = first.open_local(dirs.config()).await.expect("open local");
     assert!(first_snapshot(&session).await.daemon_connected);
 
+    let mut stale = dirs.config();
+    stale.data_object ^= 1;
+    assert!(first.open_local(stale).await.is_err());
+
     // 同一数据目录被占用时，另一个核心必须报错，而不是共享 / 破坏数据库。
     match second.open_local(dirs.config()).await {
         Err(FluxError::Transport { detail }) => {
@@ -735,7 +922,11 @@ async fn open_local_rejects_an_empty_data_dir() {
     let result = core
         .open_local(LocalHostConfig {
             data_dir: "   ".to_owned(),
+            data_device: 0,
+            data_object: 0,
             external_log_dir: None,
+            external_log_device: None,
+            external_log_object: None,
             save_dir: String::new(),
             platform: "test".to_owned(),
             device_name: None,

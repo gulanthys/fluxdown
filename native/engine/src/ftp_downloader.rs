@@ -11,21 +11,24 @@
 //! - CancellationToken for pause/cancel
 
 use std::io::Read;
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use tokio::fs::File;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
+use crate::download_manager::Received;
 use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::{
-    BUF_WRITER_CAPACITY, DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, FileInfo,
-    ProgressUpdate, SegmentProgressInfo, TEMP_EXT,
+    BUF_WRITER_CAPACITY, DownloadError, DownloadParams, FileInfo, ProgressUpdate,
+    SegmentProgressInfo, TEMP_EXT,
 };
 use crate::events::EventSink;
 use crate::logger::log_info;
@@ -33,7 +36,45 @@ use crate::naming::{extract_from_url, sanitize_filename};
 use crate::output;
 use crate::proxy_config::{self, ProxyConfig, host_matches_no_proxy};
 use crate::speed_limiter::SpeedLimiter;
+use crate::temp_file_guard::{TempFileGuard, WriteMode};
 use crate::transfer_activity::{TaskRuntime, TaskSegment, TransferTracker};
+
+fn ftp_progress(db: &Db, task_id: &str, downloaded_bytes: i64, total_bytes: i64) -> ProgressUpdate {
+    let meter = db.received_meter();
+    ProgressUpdate {
+        task_id: task_id.to_owned(),
+        downloaded_bytes,
+        total_bytes,
+        status: 1,
+        transfer_bytes: meter.map(Received::total),
+        receipt: meter.map(Received::sample),
+        ..Default::default()
+    }
+}
+
+// The blocking reader owns all received bytes, including rejected, discarded
+// and quarantined input. Only the first two variants consume bandwidth tokens.
+enum FtpChunk {
+    Stream(Vec<u8>),
+    Account(usize),
+    Verified(Vec<u8>),
+}
+
+fn queue_chunk(
+    tx: &mpsc::Sender<FtpChunk>,
+    meter: Option<&Received>,
+    chunk: FtpChunk,
+) -> Result<(), DownloadError> {
+    if let Some(meter) = meter {
+        match &chunk {
+            FtpChunk::Stream(bytes) => meter.record(bytes.len()),
+            FtpChunk::Account(n) => meter.record(*n),
+            FtpChunk::Verified(_) => {}
+        }
+    }
+    tx.blocking_send(chunk)
+        .map_err(|_| DownloadError::Cancelled)
+}
 
 fn ftp_runtime(
     task_id: &str,
@@ -220,6 +261,74 @@ fn set_control_timeouts(tcp: &std::net::TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
+// A cancelled future must not leave a live blocking reader behind. Keep handles
+// to both sockets, including the replacement control connection on EPSV retry.
+#[derive(Clone, Default)]
+struct FtpInterrupt {
+    token: CancellationToken,
+    sockets: Arc<StdMutex<[Option<TcpStream>; 2]>>,
+}
+
+impl FtpInterrupt {
+    fn check(&self) -> Result<(), DownloadError> {
+        if self.token.is_cancelled() {
+            Err(DownloadError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn watch(&self, slot: usize, socket: &TcpStream) -> Result<(), DownloadError> {
+        let mut sockets = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        self.check()?;
+        sockets[slot] = Some(socket.try_clone()?);
+        Ok(())
+    }
+
+    fn finish_data(&self) {
+        self.sockets.lock().unwrap_or_else(|e| e.into_inner())[1] = None;
+    }
+
+    fn interrupt(&self) {
+        let sockets = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        for socket in sockets.iter().flatten() {
+            if let Err(error) = socket.shutdown(Shutdown::Both)
+                && error.kind() != std::io::ErrorKind::NotConnected
+            {
+                tracing::debug!(%error, "FTP socket shutdown failed");
+            }
+        }
+    }
+}
+
+async fn ftp_blocking<T: Send + 'static>(
+    token: &CancellationToken,
+    run: impl FnOnce(&FtpInterrupt) -> Result<T, DownloadError> + Send + 'static,
+) -> Result<T, DownloadError> {
+    let stop = FtpInterrupt {
+        token: token.clone(),
+        ..Default::default()
+    };
+    stop.check()?;
+    let interrupt = stop.clone();
+    let mut worker = tokio::task::spawn_blocking(move || run(&interrupt));
+    let result = tokio::select! {
+        result = &mut worker => result,
+        _ = token.cancelled() => {
+            stop.interrupt();
+            worker.await
+        }
+    }
+    .map_err(|error| DownloadError::Other(format!("FTP reader join failed: {error}")))?;
+    if token.is_cancelled() {
+        if let Err(error) = result {
+            tracing::debug!(%error, "FTP reader stopped after cancellation");
+        }
+        return Err(DownloadError::Cancelled);
+    }
+    result
+}
+
 /// Connect to an FTP server, optionally through a proxy.
 ///
 /// Proxy modes:
@@ -231,8 +340,9 @@ fn set_control_timeouts(tcp: &std::net::TcpStream) -> std::io::Result<()> {
 fn ftp_connect_sync_with_proxy(
     ftp_url: &FtpUrl,
     proxy: Option<&ProxyConfig>,
+    stop: &FtpInterrupt,
 ) -> Result<FtpStream, DownloadError> {
-    ftp_connect_sync(ftp_url, proxy, false)
+    ftp_connect_sync(ftp_url, proxy, false, stop)
 }
 
 /// 本次连接是否经代理隧道（命中 no_proxy 的主机直连，不算）。
@@ -253,7 +363,9 @@ fn ftp_connect_sync(
     ftp_url: &FtpUrl,
     proxy: Option<&ProxyConfig>,
     prefer_epsv: bool,
+    stop: &FtpInterrupt,
 ) -> Result<FtpStream, DownloadError> {
+    stop.check()?;
     let timeout = Duration::from_secs(30);
 
     // 与 HTTP 路径一致：命中 no_proxy 的主机直连。
@@ -274,6 +386,7 @@ fn ftp_connect_sync(
         // Establish a TCP connection through the proxy
         let tcp = proxy_config::proxy_connect_sync(proxy, &ftp_url.host, ftp_url.port, timeout)?;
         // 代理握手完成后超时会被清除，这里重新设置，保证欢迎语/登录可超时。
+        stop.watch(0, &tcp)?;
         set_control_timeouts(&tcp)?;
 
         // Build FtpStream from the pre-established (proxied) TCP connection
@@ -322,6 +435,7 @@ fn ftp_connect_sync(
         let mut last_err = None;
         let mut tcp = None;
         for sock_addr in addrs {
+            stop.check()?;
             match std::net::TcpStream::connect_timeout(&sock_addr, timeout) {
                 Ok(s) => {
                     tcp = Some(s);
@@ -336,6 +450,7 @@ fn ftp_connect_sync(
                 last_err.map(|e| e.to_string()).unwrap_or_default()
             ))
         })?;
+        stop.watch(0, &tcp)?;
         set_control_timeouts(&tcp)?;
         let mut ftp = FtpStream::connect_with_stream(tcp)
             .map_err(|e| DownloadError::Other(format!("FTP connect error: {}", e)))?;
@@ -400,6 +515,7 @@ fn open_data_with_epsv_fallback<R>(
     ftp_url: &FtpUrl,
     proxy: Option<&ProxyConfig>,
     rest_offset: Option<usize>,
+    stop: &FtpInterrupt,
     open: impl Fn(&mut FtpStream) -> suppaftp::FtpResult<R>,
 ) -> suppaftp::FtpResult<R> {
     let first = match open(ftp) {
@@ -418,7 +534,7 @@ fn open_data_with_epsv_fallback<R>(
         "[ftp-connect] PASV data channel failed ({}), retrying with EPSV on a fresh control connection",
         first
     );
-    let mut fresh = match ftp_connect_sync(ftp_url, proxy, true) {
+    let mut fresh = match ftp_connect_sync(ftp_url, proxy, true, stop) {
         Ok(f) => f,
         Err(e) => {
             log_info!("[ftp-connect] EPSV reconnect failed: {}", e);
@@ -447,19 +563,28 @@ pub async fn resolve_ftp_file_info(
     proxy: &ProxyConfig,
     query_mtime: bool,
 ) -> Result<FileInfo, DownloadError> {
-    let ftp_url = parse_ftp_url(url)?;
+    resolve_ftp_with_cancel(url, proxy, query_mtime, &CancellationToken::new()).await
+}
 
+async fn resolve_ftp_with_cancel(
+    url: &str,
+    proxy: &ProxyConfig,
+    query_mtime: bool,
+    cancel: &CancellationToken,
+) -> Result<FileInfo, DownloadError> {
+    let ftp_url = parse_ftp_url(url)?;
     let mut last_err = None;
     for attempt in 0..PROBE_MAX_RETRIES {
         let fu = ftp_url.clone();
         let px = proxy.clone();
-        let result =
-            tokio::task::spawn_blocking(move || resolve_ftp_info_sync(&fu, &px, query_mtime))
-                .await
-                .map_err(|e| DownloadError::Other(format!("spawn_blocking join error: {}", e)))?;
+        let result = ftp_blocking(cancel, move |stop| {
+            resolve_ftp_info_sync(&fu, &px, query_mtime, stop)
+        })
+        .await;
 
         match result {
             Ok(info) => return Ok(info),
+            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
             Err(e) => {
                 log_info!(
                     "[ftp-resolve] attempt {}/{} failed: {}",
@@ -470,7 +595,10 @@ pub async fn resolve_ftp_file_info(
                 last_err = Some(e);
                 if attempt + 1 < PROBE_MAX_RETRIES {
                     let delay = PROBE_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt);
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
             }
         }
@@ -482,12 +610,13 @@ fn resolve_ftp_info_sync(
     ftp_url: &FtpUrl,
     proxy: &ProxyConfig,
     query_mtime: bool,
+    stop: &FtpInterrupt,
 ) -> Result<FileInfo, DownloadError> {
     let proxy_opt = if proxy.is_active() { Some(proxy) } else { None };
-    let mut ftp = ftp_connect_sync_with_proxy(ftp_url, proxy_opt)?;
+    let mut ftp = ftp_connect_sync_with_proxy(ftp_url, proxy_opt, stop)?;
 
     let total_bytes = match ftp.size(&ftp_url.path) {
-        Ok(size) => size as i64,
+        Ok(size) => i64::try_from(size).map_err(std::io::Error::other)?,
         Err(e) => {
             log_info!("[ftp-resolve] SIZE failed: {}, assuming unknown", e);
             0
@@ -552,272 +681,124 @@ pub async fn probe_ftp_bandwidth(
     cancel_token: &CancellationToken,
     proxy: &ProxyConfig,
 ) -> Option<f64> {
-    const PROBE_BYTES: u64 = 512 * 1024;
+    sample_ftp_bandwidth(url, cancel_token, proxy, None).await
+}
 
-    let ftp_url = match parse_ftp_url(url) {
-        Ok(u) => u,
-        Err(_) => return None,
-    };
-
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancelled_clone = cancelled.clone();
-
-    // Watch for cancellation in the background.
-    let cancel_watcher = {
-        let token = cancel_token.clone();
-        let flag = cancelled.clone();
-        tokio::spawn(async move {
-            token.cancelled().await;
-            flag.store(true, Ordering::SeqCst);
-        })
-    };
-
-    let proxy_clone = proxy.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let proxy_opt = if proxy_clone.is_active() {
-            Some(&proxy_clone)
-        } else {
-            None
-        };
-        let mut ftp = match ftp_connect_sync_with_proxy(&ftp_url, proxy_opt) {
-            Ok(f) => f,
-            Err(error) => {
-                crate::logger::report_warning("ftp-probe", "connect for bandwidth sample", &error);
-                return None;
-            }
-        };
-
+async fn sample_ftp_bandwidth(
+    url: &str,
+    cancel_token: &CancellationToken,
+    proxy: &ProxyConfig,
+    meter: Option<Received>,
+) -> Option<f64> {
+    const PROBE_BYTES: usize = 512 * 1024;
+    let ftp_url = parse_ftp_url(url).ok()?;
+    let proxy = proxy.clone();
+    let result = ftp_blocking(cancel_token, move |stop| {
+        let proxy = proxy.is_active().then_some(&proxy);
+        let mut ftp = ftp_connect_sync_with_proxy(&ftp_url, proxy, stop)?;
         let start = std::time::Instant::now();
-
-        let mut data_stream =
-            match open_data_with_epsv_fallback(&mut ftp, &ftp_url, proxy_opt, None, |f| {
-                f.retr_as_stream(&ftp_url.path)
-            }) {
-                Ok(s) => s,
-                Err(error) => {
-                    crate::logger::report_warning("ftp-probe", "open bandwidth data connection", &error);
-                    if let Err(error) = ftp.quit() {
-                        tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                    }
-                    return None;
-                }
-            };
-
-        // Set read timeout on data connection to prevent indefinite blocking.
-        if let Err(error) = data_stream
-            .get_ref()
-            .set_read_timeout(Some(FTP_DATA_READ_TIMEOUT)) {
-            crate::logger::report_warning("ftp-probe", "set data read timeout", &error);
-            return None;
-        }
-
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total: u64 = 0;
-
-        loop {
-            if cancelled_clone.load(Ordering::SeqCst) {
+        let mut data = open_data_with_epsv_fallback(&mut ftp, &ftp_url, proxy, None, stop, |f| {
+            f.retr_as_stream(&ftp_url.path)
+        })
+        .map_err(|error| DownloadError::Other(format!("FTP bandwidth RETR: {error}")))?;
+        stop.watch(1, data.get_ref())?;
+        data.get_ref()
+            .set_read_timeout(Some(FTP_DATA_READ_TIMEOUT))?;
+        let mut buf = [0; 64 * 1024];
+        let mut total = 0;
+        while total < PROBE_BYTES {
+            stop.check()?;
+            let limit = buf.len().min(PROBE_BYTES - total);
+            let n = data.read(&mut buf[..limit])?;
+            if n == 0 {
                 break;
             }
-            match data_stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total += n as u64;
-                    if total >= PROBE_BYTES {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "FTP bandwidth sample ended after read error");
-                    break;
-                }
+            if let Some(meter) = &meter {
+                meter.record(n);
             }
+            total += n;
         }
-
-        // On cancel or early break, drop data_stream first to close the data
-        // connection, then try to clean up.  finalize_retr_stream may block
-        // waiting for a 226 response that never comes if we aborted early.
-        if cancelled_clone.load(Ordering::SeqCst) {
-            drop(data_stream);
-            if let Err(error) = ftp.quit() {
-                tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-            }
-        } else {
-            if let Err(error) = ftp.finalize_retr_stream(data_stream) {
-                crate::logger::report_warning("ftp-download", "finalize known-size transfer", &error);
-            }
-            if let Err(error) = ftp.quit() {
-                tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-            }
-        }
-
+        // This intentionally short sample never authorizes a file write.
+        // Close both sockets rather than awaiting a reply to an aborted RETR.
         let elapsed = start.elapsed();
-        if elapsed.as_millis() < 50 || total < 1024 {
-            return None;
-        }
-
-        Some(total as f64 / elapsed.as_secs_f64())
+        Ok((elapsed.as_millis() >= 50 && total >= 1024)
+            .then(|| total as f64 / elapsed.as_secs_f64()))
     })
-    .await
-    .unwrap_or_else(|error| {
-        if error.is_cancelled() { tracing::debug!("FTP bandwidth reader cancelled"); }
-        else { crate::logger::report_warning("ftp-probe", "join bandwidth reader", &error); }
-        None
-    });
-
-    cancel_watcher.abort();
-    if let Err(error) = cancel_watcher.await
-        && !error.is_cancelled()
-    {
-        crate::logger::report_warning("ftp-probe", "join bandwidth cancellation watcher", &error);
+    .await;
+    match result {
+        Ok(sample) => sample,
+        Err(error) => {
+            tracing::debug!(%error, "FTP bandwidth sample unavailable");
+            None
+        }
     }
-    result
 }
 
 // ---------------------------------------------------------------------------
 // REST honouring verification (guards multi-segment correctness)
 // ---------------------------------------------------------------------------
 
-/// 多段下载前对服务器是否真正执行 REST 偏移做一次内容无关的探测。
-///
-/// 背景：HTTP 多段路径通过 `206 Partial Content` 显式校验 Range 是否被执行；
-/// FTP 没有等价机制——`ftp_do_segment` 先 `resume_transfer(actual_start)`（发
-/// REST）再 `retr_as_stream`，然后把从数据流读到的字节写到文件偏移
-/// `actual_start`。若服务器对 REST 返回 350 却仍从文件头开始发送数据（部分老旧
-/// /代理 FTP 服务器行为），每个段都会把“文件头部内容”写到各自的目标偏移，导致
-/// 最终文件字节数正确但内容整体错位的静默数据损坏。
-///
-/// 探测原理（无需任何文件内容知识）：REST 到 `total_bytes - 1`，RETR：
-/// - 合规服务器：该范围恰好 1 字节，读到 1 字节后即 EOF。
-/// - 忽略 REST 的服务器：从字节 0 开始发送整文件，会在 1 字节之后继续送达。
-///
-/// 因此只要读到的字节数 > 1，即可断定 REST 被忽略 → 返回 `Some(false)`，调用方
-/// 应降级为单流（单流起始全新下载不依赖 REST 写偏移）。读到 ≤1 字节即 EOF 视为
-/// REST 被执行，返回 `Some(true)`。
-///
-/// 为避免对合规服务器的误降级（rule: 不得误降级合规服务器多段下载），任何探测
-/// 过程中的网络/协议错误（连接失败、REST 返回非 350、RETR 失败、读超时等）一律
-/// 视为“不确定”，返回 `None`，调用方应信任 REST 并继续多段——错误更可能是瞬时
-/// 故障而非 REST 失效，不能据此剥夺合规服务器的多段能力。
+/// Only an exact one-byte suffix, EOF and a positive completion reply prove
+/// the probe. They do not authorize a different RETR. A failed probe may
+/// disable segmentation on a new output, never erase an existing checkpoint.
 fn verify_ftp_rest_honoured_sync(
     ftp_url: &FtpUrl,
     proxy: Option<&ProxyConfig>,
     total_bytes: i64,
-) -> Option<bool> {
-    // 仅对可定位、且至少 2 字节的文件有意义（多段门槛 >1MB，必然满足）。
+    stop: &FtpInterrupt,
+    meter: Option<&Received>,
+) -> Result<bool, DownloadError> {
     if total_bytes < 2 {
-        return None;
+        return Ok(false);
     }
-    let probe_offset = (total_bytes - 1) as usize;
-
-    let mut ftp = match ftp_connect_sync_with_proxy(ftp_url, proxy) {
-        Ok(ftp) => ftp,
-        Err(error) => {
-            crate::logger::report_warning("ftp-probe", "connect for REST verification", &error);
-            return None;
+    let offset = usize::try_from(total_bytes - 1).map_err(std::io::Error::other)?;
+    let mut ftp = ftp_connect_sync_with_proxy(ftp_url, proxy, stop)?;
+    ftp.resume_transfer(offset)
+        .map_err(|error| DownloadError::Other(format!("FTP REST probe: {error}")))?;
+    let mut data =
+        open_data_with_epsv_fallback(&mut ftp, ftp_url, proxy, Some(offset), stop, |f| {
+            f.retr_as_stream(&ftp_url.path)
+        })
+        .map_err(|error| DownloadError::Other(format!("FTP RETR probe: {error}")))?;
+    stop.watch(1, data.get_ref())?;
+    data.get_ref()
+        .set_read_timeout(Some(FTP_DATA_READ_TIMEOUT))?;
+    let mut buf = [0; 2];
+    let mut got = 0;
+    while got < buf.len() {
+        stop.check()?;
+        let n = data.read(&mut buf[got..])?;
+        if n == 0 {
+            break;
         }
-    };
-
-    if let Err(e) = ftp.resume_transfer(probe_offset) {
-        if let Err(error) = ftp.quit() {
-            tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
+        if let Some(meter) = meter {
+            meter.record(n);
         }
-        // 500–504（命令未实现/参数错误）是服务器对 REST 的确定性拒绝：多段每段都要
-        // REST，必败，降级单流。其它错误（网络、421 等）可能是瞬时故障，不确定。
-        return match e {
-            suppaftp::FtpError::UnexpectedResponse(ref r)
-                if (500..=504).contains(&r.status.code()) =>
-            {
-                Some(false)
-            }
-            _ => None,
-        };
+        got += n;
     }
-
-    let mut data_stream = match open_data_with_epsv_fallback(
-        &mut ftp,
-        ftp_url,
-        proxy,
-        Some(probe_offset),
-        |f| f.retr_as_stream(&ftp_url.path),
-    ) {
-        Ok(s) => s,
-        Err(error) => {
-            crate::logger::report_warning(
-                "ftp-probe",
-                "open REST verification data connection",
-                &error,
-            );
-            if let Err(error) = ftp.quit() {
-                tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-            }
-            return None;
-        }
-    };
-
-    if let Err(error) = data_stream
-        .get_ref()
-        .set_read_timeout(Some(FTP_DATA_READ_TIMEOUT))
-    {
-        crate::logger::report_warning("ftp-probe", "set data read timeout", &error);
-        return None;
+    if got != 1 {
+        return Ok(false);
     }
-
-    // 读取至多 2 字节即可判别：合规服务器只会送 1 字节。
-    let mut buf = [0u8; 2];
-    let mut got: usize = 0;
-    let honoured = loop {
-        match data_stream.read(&mut buf[got..]) {
-            Ok(0) => break got <= 1, // EOF：≤1 字节 → REST 被执行
-            Ok(n) => {
-                got += n;
-                if got > 1 {
-                    break false; // 1 字节之后仍有数据 → REST 被忽略
-                }
-            }
-            // 读错误（含超时）：不确定，不降级。
-            Err(error) => {
-                tracing::debug!(%error, "FTP REST verification inconclusive after read error");
-                drop(data_stream);
-                if let Err(error) = ftp.quit() {
-                    tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                }
-                return None;
-            }
-        }
-    };
-
-    // 提前中止传输：直接关闭数据连接，不调用 finalize_retr_stream（会阻塞等 226）。
-    drop(data_stream);
-    if let Err(error) = ftp.quit() {
-        tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-    }
-    Some(honoured)
+    stop.finish_data();
+    ftp.finalize_retr_stream(data)
+        .map_err(|error| DownloadError::Other(format!("FTP REST probe completion: {error}")))?;
+    Ok(true)
 }
 
-/// 异步包装：在 blocking 线程内执行 REST 探测，避免阻塞单线程 runtime。
 async fn verify_ftp_rest_honoured(
     ftp_url: &FtpUrl,
     proxy: &ProxyConfig,
     total_bytes: i64,
-) -> Option<bool> {
-    let fu = ftp_url.clone();
-    let px = proxy.clone();
-    match tokio::task::spawn_blocking(move || {
-        let proxy_opt = if px.is_active() { Some(&px) } else { None };
-        verify_ftp_rest_honoured_sync(&fu, proxy_opt, total_bytes)
+    cancel: &CancellationToken,
+    meter: Option<Received>,
+) -> Result<bool, DownloadError> {
+    let url = ftp_url.clone();
+    let proxy = proxy.clone();
+    ftp_blocking(cancel, move |stop| {
+        let proxy = proxy.is_active().then_some(&proxy);
+        verify_ftp_rest_honoured_sync(&url, proxy, total_bytes, stop, meter.as_ref())
     })
     .await
-    {
-        Ok(result) => result,
-        Err(error) if error.is_cancelled() => {
-            tracing::debug!("FTP REST verification reader cancelled");
-            None
-        }
-        Err(error) => {
-            crate::logger::report_warning("ftp-probe", "join REST verification reader", &error);
-            None
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -827,11 +808,12 @@ async fn verify_ftp_rest_honoured(
 pub async fn run_ftp_download(params: DownloadParams) {
     let task_id_log = params.task_id.clone();
     let result = match run_ftp_download_inner(&params).await {
-        Ok((total, file_name, landed)) => {
-            match crate::downloader::finalize_output(
+        Ok((total, file_name, landed, version)) => {
+            match crate::downloader::finalize_landed(
                 &params,
                 crate::intercept::ProtocolKind::Ftp,
                 Some(landed),
+                Some(version),
             )
             .await
             {
@@ -839,9 +821,9 @@ pub async fn run_ftp_download(params: DownloadParams) {
                     let (file_name, total) = replaced.unwrap_or((file_name, total));
                     params
                         .db
-                        .update_task_status(&params.task_id, 3, "")
+                        .complete_transfer(&params.task_id, total)
                         .await
-                        .map(|()| (total, file_name))
+                        .map(|bytes| (bytes, file_name))
                         .map_err(DownloadError::Db)
                 }
                 Err(e) => Err(e),
@@ -887,6 +869,7 @@ pub async fn run_ftp_download(params: DownloadParams) {
                     "persist terminal error status",
                     &db_error,
                 );
+                return;
             }
 
             // Preserve actual progress from DB so the UI doesn't jump back to 0%.
@@ -939,7 +922,14 @@ async fn compute_ftp_segments(p: &DownloadParams, info: &FileInfo) -> i32 {
     );
 
     let result = if static_advice.segments > 1 {
-        match probe_ftp_bandwidth(&p.url, &p.cancel_token, &p.proxy_config).await {
+        match sample_ftp_bandwidth(
+            &p.url,
+            &p.cancel_token,
+            &p.proxy_config,
+            p.db.received_meter().cloned(),
+        )
+        .await
+        {
             Some(bw) => {
                 let bw_advice = advise_with_bandwidth(&advisor_input, bw);
                 log_info!(
@@ -974,9 +964,185 @@ async fn compute_ftp_segments(p: &DownloadParams, info: &FileInfo) -> i32 {
     result
 }
 
+async fn ftp_stage_len(path: &Path) -> std::io::Result<Option<i64>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_file() => Ok(Some(
+            i64::try_from(metadata.len()).map_err(std::io::Error::other)?,
+        )),
+        Ok(_) => Err(std::io::Error::other("FTP stage is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+struct FtpPrior {
+    downloaded: i64,
+    segments: usize,
+    single: bool,
+    complete_layout: bool,
+}
+
+struct FtpStage {
+    path: PathBuf,
+    guard: TempFileGuard,
+}
+
+impl FtpStage {
+    async fn acquire(path: PathBuf, task: &str) -> Result<Self, DownloadError> {
+        let guard = TempFileGuard::acquire(&path, task).await?;
+        Ok(Self { path, guard })
+    }
+
+    async fn independent(base: &Path, task: &str) -> Result<Self, DownloadError> {
+        let name = format!(".ftp-{}{TEMP_EXT}", uuid::Uuid::new_v4());
+        Self::acquire(base.with_file_name(name), task).await
+    }
+}
+
+type FtpIdentity = (u64, u64);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FtpReceipt {
+    base: String,
+    member: String,
+    directory: FtpIdentity,
+    object: FtpIdentity,
+    total: i64,
+    committed: i64,
+    digest: [u8; 32],
+}
+
+impl FtpReceipt {
+    async fn load(
+        db: &Db,
+        task: &str,
+        base: &Path,
+        total: i64,
+        committed: i64,
+    ) -> Result<Option<Self>, DownloadError> {
+        let Some(raw) = db.ftp_checkpoint(task).await? else {
+            return Ok(None);
+        };
+        let receipt: Self = raw
+            .strip_prefix("ftp-v1:")
+            .and_then(|json| serde_json::from_str(json).ok())
+            .ok_or(DownloadError::UnverifiedSource)?;
+        if receipt.base != output::file_name(base)?
+            || receipt.total != total
+            || receipt.committed != committed
+            || !(1..=total).contains(&committed)
+            || (receipt.member != receipt.base
+                && !receipt
+                    .member
+                    .strip_prefix(".ftp-")
+                    .and_then(|s| s.strip_suffix(TEMP_EXT))
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()))
+        {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        Ok(Some(receipt))
+    }
+
+    fn identity(path: &Path, file: &std::fs::File) -> std::io::Result<(FtpIdentity, FtpIdentity)> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = fluxdown_storage_guard::open_directory(parent)?;
+        Ok((
+            fluxdown_storage_guard::identity(&dir)?,
+            fluxdown_storage_guard::single_identity(file)?,
+        ))
+    }
+
+    fn matches(&self, path: &Path, file: &std::fs::File) -> Result<(), DownloadError> {
+        if Self::identity(path, file)? != (self.directory, self.object) {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        Ok(())
+    }
+}
+
+async fn ftp_member(
+    db: &Db,
+    task: &str,
+    base: &Path,
+    total: i64,
+    committed: i64,
+) -> Result<(PathBuf, Option<i64>, Option<FtpReceipt>), DownloadError> {
+    let receipt = FtpReceipt::load(db, task, base, total, committed).await?;
+    let path = match &receipt {
+        Some(proof) => base.with_file_name(&proof.member),
+        None => base.to_owned(),
+    };
+    let len = ftp_stage_len(&path).await?;
+    if receipt.is_some() && len.is_none_or(|n| n < committed) {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    Ok((path, len, receipt))
+}
+
+// SIZE and MDTM are not representation identifiers. Check before replacing
+// the old total or choosing a mode, including on a restart without is_resume.
+async fn ftp_prior(
+    db: &Db,
+    task_id: &str,
+    stage: &Path,
+    total: i64,
+) -> Result<FtpPrior, DownloadError> {
+    let changed = db.task_source_changed(task_id).await?;
+    let task = db
+        .load_task_by_id(task_id)
+        .await?
+        .ok_or(DownloadError::UnverifiedSource)?;
+    let segments = db.load_segments(task_id).await?;
+    let (_, len, receipt) = ftp_member(db, task_id, stage, total, task.downloaded_bytes).await?;
+    if db.staging().is_some()
+        && len.is_none()
+        && (task.downloaded_bytes != 0 || !segments.is_empty())
+    {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    if changed {
+        if len.is_some() || task.downloaded_bytes != 0 || !segments.is_empty() {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        db.accept_fresh_ftp_source(task_id, total).await?;
+    } else if (len.is_some() || !segments.is_empty()) && (total <= 0 || task.total_bytes != total) {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    let single = len.is_some() && segments.is_empty();
+    if single
+        && receipt.is_none()
+        && (task.downloaded_bytes <= 0 || len != Some(task.downloaded_bytes))
+    {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    Ok(FtpPrior {
+        downloaded: task.downloaded_bytes,
+        segments: segments.len(),
+        single,
+        complete_layout: !segments.is_empty()
+            && segments.iter().all(|s| {
+                s.end_byte
+                    .checked_sub(s.start_byte)
+                    .and_then(|n| n.checked_add(1))
+                    == Some(s.downloaded_bytes)
+            }),
+    })
+}
+
 async fn run_ftp_download_inner(
     p: &DownloadParams,
-) -> Result<(i64, String, Arc<Path>), DownloadError> {
+) -> Result<
+    (
+        i64,
+        String,
+        Arc<Path>,
+        crate::file_hash::PersistentFileVersion,
+    ),
+    DownloadError,
+> {
     log_info!("[ftp-download] task {} starting", p.task_id);
 
     // Transition to status=5 (preparing) — probing FTP server, resolving file info
@@ -998,11 +1164,8 @@ async fn run_ftp_download_inner(
         tracing::debug!("FTP progress receiver closed");
     }
 
-    // 探测期间的暂停/删除要立即生效，不能等阻塞线程里的握手超时。
-    let info = tokio::select! {
-        _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
-        r = resolve_ftp_file_info(&p.url, &p.proxy_config, p.use_server_time) => r?,
-    };
+    let info = resolve_ftp_with_cancel(&p.url, &p.proxy_config, p.use_server_time, &p.cancel_token)
+        .await?;
     log_info!(
         "[ftp-download] task {} resolved: name={}, size={}, range={}",
         p.task_id,
@@ -1058,29 +1221,15 @@ async fn run_ftp_download_inner(
     // p.file_name 即可，仅当为空时（兜底）使用 probe 结果。
     let actual_name = auto_name.clone();
 
-    // FTP 换源须先比对大小，再覆盖 total_bytes。
-    // 新链接大小与旧总大小不一致 = 换成了另一个文件，清空进度并删除旧临时文件。
-    if p.is_resume
-        && p.db
-            .settle_ftp_source_change(&p.task_id, info.total_bytes)
-            .await?
-    {
-        log_info!(
-            "[ftp-download] task {} 换源后大小与原文件不一致（新={}），丢弃已下进度从头下载",
-            p.task_id,
-            info.total_bytes
-        );
-        let stale = PathBuf::from(format!(
-            "{}{}",
-            save_dir.join(&actual_name).display(),
-            TEMP_EXT
-        ));
-        match tokio::fs::remove_file(&stale).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
     }
+    let dest_path = save_dir.join(&actual_name);
+    let temp_path = p.db.stage_path(
+        &p.task_id,
+        PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT)),
+    )?;
+    let prior = ftp_prior(&p.db, &p.task_id, &temp_path, info.total_bytes).await?;
 
     p.db.update_task_file_info(&p.task_id, &actual_name, info.total_bytes)
         .await?;
@@ -1096,25 +1245,16 @@ async fn run_ftp_download_inner(
     // For resume tasks, send persisted downloaded bytes as baseline so speed
     // smoothing won't misinterpret resumed bytes as fresh transfer rate.
     let initial_downloaded = if p.is_resume {
-        p.db.load_task_by_id(&p.task_id)
-            .await?
-            .map(|t| t.downloaded_bytes.max(0))
-            .unwrap_or(0)
+        prior.downloaded.max(0)
     } else {
         0
     };
 
     if p.progress_tx
         .send(ProgressUpdate {
-            task_id: p.task_id.clone(),
-            downloaded_bytes: initial_downloaded,
             download_baseline: Some(initial_downloaded),
-            total_bytes: info.total_bytes,
-            status: 1,
-            error_message: String::new(),
             file_name: actual_name.clone(),
-            segment_details: None,
-            ..Default::default()
+            ..ftp_progress(&p.db, &p.task_id, initial_downloaded, info.total_bytes)
         })
         .await
         .is_err()
@@ -1122,64 +1262,50 @@ async fn run_ftp_download_inner(
         tracing::debug!("FTP progress receiver closed");
     }
 
-    let dest_path = save_dir.join(&actual_name);
-    let temp_path = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
-
-    // Dynamic segment calculation
-    let segments = if requested_segments <= 0 {
-        if p.is_resume {
-            let existing = p.db.load_segments(&p.task_id).await?;
-            if !existing.is_empty() {
-                existing.len() as i32
-            } else {
-                compute_ftp_segments(p, &info).await
-            }
-        } else {
+    // A connection cap changes concurrency, not ownership of a saved layout.
+    let parallelism =
+        crate::intercept::cap_connections(MAX_CONCURRENT_FTP_CONNECTIONS, connection_cap);
+    let segments = if prior.segments > 0 {
+        i32::try_from(prior.segments).map_err(std::io::Error::other)?
+    } else if prior.single || info.total_bytes > MAX_FTP_RESTART_WINDOW * parallelism as i64 {
+        1
+    } else {
+        let requested = if requested_segments <= 0 {
             compute_ftp_segments(p, &info).await
-        }
-    } else {
-        requested_segments
+        } else {
+            requested_segments
+        };
+        fresh_ftp_segments(info.total_bytes, requested, parallelism)
     };
-    let segments = if connection_cap > 0 {
-        segments.min(connection_cap)
-    } else {
-        segments
-    };
-
-    let mut use_segments = info.supports_range && info.total_bytes > 1_048_576 && segments > 1;
-
-    // F022 防护：多段下载把每段数据写到各自的文件偏移，完全依赖服务器正确执行
-    // REST 偏移。若服务器对 REST 返回 350 却仍从字节 0 发送，多段会产生“字节数
-    // 正确但内容整体错位”的静默损坏（最终 DB 求和与磁盘大小核对都无法发现）。
-    // 因此在启用多段前先做一次内容无关的 REST 探测；仅当探测明确判定 REST 被
-    // 忽略（Some(false)）时降级为单流。探测出错/不确定（None）不降级，避免误伤
-    // 合规服务器。
-    if use_segments {
-        match verify_ftp_rest_honoured(&parse_ftp_url(&p.url)?, &p.proxy_config, info.total_bytes)
-            .await
-        {
-            Some(false) => {
-                log_info!(
-                    "[ftp-download] task {} server ignores REST offset; \
-                     falling back to single-stream to avoid content misplacement",
-                    p.task_id
-                );
-                use_segments = false;
-                // 降级单流时清除可能残留的旧多段记录,维持"不使用分段则 DB 无段行"
-                // 的不变式;否则下次续传 load_segments 命中残留行会误入多段,而这些段
-                // 的内容实际由单流写入,造成内容空洞(与 HTTP RangeNotSupported 回退一致)。
-                p.db.delete_segments(&p.task_id).await?;
+    let ftp_url = parse_ftp_url(&p.url)?;
+    let mut use_segments =
+        prior.segments > 0 || (info.supports_range && info.total_bytes > 1_048_576 && segments > 1);
+    let needs_restart = prior.single
+        && prior.downloaded < info.total_bytes
+        && info.total_bytes - prior.downloaded <= MAX_FTP_RESTART_WINDOW;
+    let merged = prior.segments > 0 && info.total_bytes > MAX_FTP_RESTART_WINDOW;
+    if (use_segments && !merged && !prior.complete_layout) || needs_restart {
+        let verified = verify_ftp_rest_honoured(
+            &ftp_url,
+            &p.proxy_config,
+            info.total_bytes,
+            &p.cancel_token,
+            p.db.received_meter().cloned(),
+        )
+        .await;
+        let honoured = match verified {
+            Ok(honoured) => honoured,
+            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(error) => {
+                tracing::debug!(%error, "FTP REST verification unavailable");
+                false
             }
-            Some(true) => {
-                log_info!("[ftp-download] task {} REST offset verified", p.task_id);
+        };
+        if !honoured {
+            if prior.single || prior.segments > 0 {
+                return Err(DownloadError::UnverifiedSource);
             }
-            None => {
-                log_info!(
-                    "[ftp-download] task {} REST verification inconclusive; \
-                     proceeding with multi-segment",
-                    p.task_id
-                );
-            }
+            use_segments = false;
         }
     }
 
@@ -1194,10 +1320,9 @@ async fn run_ftp_download_inner(
         segments,
     );
 
-    let ftp_url = parse_ftp_url(&p.url)?;
     let tracker = TransferTracker::new();
 
-    if use_segments {
+    let writer = if use_segments {
         let outcome = ftp_download_multi_segment(
             &p.task_id,
             &ftp_url,
@@ -1212,7 +1337,7 @@ async fn run_ftp_download_inner(
             &tracker,
             &p.sink,
             p.spawn_gen,
-            crate::intercept::cap_connections(MAX_CONCURRENT_FTP_CONNECTIONS, connection_cap),
+            parallelism,
         )
         .await;
         // 暂停终态帧读 tasks.downloaded_bytes：退出前按已落库分段对齐（同 HTTP 多段）。
@@ -1223,11 +1348,9 @@ async fn run_ftp_download_inner(
         {
             crate::logger::report_warning("ftp-download", "sync paused progress", &error);
         }
-        outcome?;
+        outcome?
     } else {
-        // Retry wrapper for single-thread FTP download.
-        // ftp_download_single supports resume (checks existing file length),
-        // so retrying after a transient failure is safe.
+        // A retry must reacquire the same persisted boundary, never file length.
         let mut attempts = 0u32;
         loop {
             match ftp_download_single(
@@ -1235,7 +1358,7 @@ async fn run_ftp_download_inner(
                 &ftp_url,
                 &temp_path,
                 info.total_bytes,
-                info.supports_range,
+                prior.single,
                 &p.db,
                 &p.progress_tx,
                 &p.cancel_token,
@@ -1245,8 +1368,12 @@ async fn run_ftp_download_inner(
             )
             .await
             {
-                Ok(()) => break,
-                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                Ok(guard) => break guard,
+                Err(
+                    error @ (DownloadError::Cancelled
+                    | DownloadError::UnverifiedSource
+                    | DownloadError::Db(_)),
+                ) => return Err(error),
                 Err(e) => {
                     attempts += 1;
                     if attempts >= MAX_RETRIES {
@@ -1282,9 +1409,16 @@ async fn run_ftp_download_inner(
                 }
             }
         }
-    }
+    };
 
-    // Integrity check
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    // Keep the actual writer reservation through publication. Identity failure
+    // here must not be retried as a new transfer against the replacement.
+    let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
+    let stage = pin_ftp_stage(&writer.guard, &writer.path).await?;
+    let actual_total = i64::try_from(stage.len()).map_err(std::io::Error::other)?;
     if info.total_bytes > 0 {
         if use_segments {
             let segs = p.db.load_segments(&p.task_id).await?;
@@ -1295,122 +1429,54 @@ async fn run_ftp_download_inner(
                     seg_total, info.total_bytes
                 )));
             }
-            // 磁盘大小核对：注意多段路径在下载前已用 set_len(total_bytes) 预分配
-            // （见 ftp_download_multi_segment 的预分配块），因此正常情况下
-            // file_len 恒等于 total_bytes，此处的 `file_len < total_bytes` 仅能
-            // 捕获“临时文件被外部删除/截断”这类极端情形，**无法**检测预分配区域
-            // 内的内容空洞（稀疏空洞读为 0 但 len 不变）。真正的内容完整性依赖上面
-            // 的 DB 求和核对，以及多段启用前的 REST 偏移探测（verify_ftp_rest_*）。
-            // 此处保留为对“文件被外部删除/截断”的最后一道防线。
-            let file_len = tokio::fs::metadata(&temp_path)
-                .await
-                .map(|m| m.len() as i64)
-                .unwrap_or(0);
-            if file_len < info.total_bytes {
-                return Err(DownloadError::Other(format!(
-                    "FTP file integrity failed: disk size={} bytes, expected {} bytes",
-                    file_len, info.total_bytes
-                )));
-            }
-        } else {
-            let meta = tokio::fs::metadata(&temp_path).await?;
-            let disk_len = meta.len() as i64;
-            if disk_len != info.total_bytes {
-                // 文件比期望更大：几乎必然是服务器接受 REST(350) 却从字节 0 开始
-                // 发送（REST 被忽略），导致整文件被追加到旧分片之后。保留这种
-                // oversized 临时文件毫无意义——下次续传会从更大的 existing_len
-                // 继续，陷入永久失败且每次浪费整文件流量。这里主动删除损坏文件，
-                // 让下次重试从零开始。
-                if disk_len > info.total_bytes {
-                    log_info!(
-                        "[ftp-download] task {} temp file oversized ({} > {} bytes), \
-                         REST may have been ignored by server; removing corrupted temp file",
-                        p.task_id,
-                        disk_len,
-                        info.total_bytes
-                    );
-                    if let Err(error) = tokio::fs::remove_file(&temp_path).await
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        crate::logger::report_warning(
-                            "ftp-download",
-                            "remove invalid partial file",
-                            &error,
-                        );
-                    }
-                }
-                return Err(DownloadError::Other(format!(
-                    "FTP size mismatch: expected {} bytes, got {} bytes",
-                    info.total_bytes, disk_len
-                )));
-            }
+        }
+        if actual_total != info.total_bytes {
+            return Err(DownloadError::Other(format!(
+                "FTP size mismatch: expected {} bytes, got {} bytes",
+                info.total_bytes, actual_total
+            )));
         }
     }
 
-    // When total_bytes is unknown (server didn't report size), read actual file
-    // size so the completion signal carries accurate byte counts.
-    let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
-
-    let actual_total = if info.total_bytes > 0 {
-        info.total_bytes
-    } else {
-        match tokio::fs::metadata(&temp_path).await {
-            Ok(m) => m.len() as i64,
-            Err(e) => {
-                log_info!(
-                    "[ftp-download] task {} warning: cannot read temp file size: {}",
-                    p.task_id,
-                    e
-                );
-                0
-            }
-        }
-    };
-
-    let avoid =
-        p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
-            .await?
-            .into_iter()
-            .map(|name| name.to_lowercase())
-            .collect();
     let publication = ReusePublication::lock(&p.db).await;
-    let chosen = crate::downloader::claim_output_name_locked(
+    let (chosen, version) = crate::downloader::install_output(
+        p,
         &publication,
-        &temp_path,
-        &save_dir,
-        &actual_name,
-        &p.overwrite,
-        &avoid,
-        false,
+        &writer.path,
+        (&actual_name, &actual_name),
+        stage,
+        p.use_server_time.then_some(info.last_modified.as_str()),
+        (false, None),
     )
     .await?;
-    let landed = save_dir.join(&chosen);
-    if chosen != actual_name
-        && let Err(error) = p.db.set_task_file_name(&p.task_id, &chosen).await
-    {
-        if let Err(rollback) = crate::downloader::claim_rename(&landed, &temp_path).await {
-            crate::logger::report_error("ftp-download", "roll back output publication", &rollback);
-        }
-        return Err(error.into());
-    }
-    let landed = publication.protect_intermediate(landed);
-    drop(publication);
-
-    if p.use_server_time {
-        crate::downloader::apply_server_mtime(&landed, &info.last_modified, &p.task_id).await;
-    }
-
-    Ok((actual_total, chosen, landed))
+    let landed = publication.protect_intermediate(save_dir.join(&chosen));
+    Ok((actual_total, chosen, landed, version))
 }
 
 // ---------------------------------------------------------------------------
 // Single-thread FTP download
 // ---------------------------------------------------------------------------
 
+async fn pin_ftp_stage(
+    writer: &TempFileGuard,
+    path: &Path,
+) -> std::io::Result<crate::file_hash::VerifiedFile> {
+    let writer = writer.clone();
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let stage =
+            crate::file_hash::VerifiedFile::capture(&path).map_err(std::io::Error::other)?;
+        writer.verify_file(&path, stage.handle())?;
+        Ok(stage)
+    })
+    .await?
+}
+
 const MAX_RETRIES: u32 = 3;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
-/// 服务器明确拒绝 REST 时 reader 返回的错误前缀，写端据此清空临时文件从头重下。
-const REST_REJECTED_MSG: &str = "FTP REST rejected by server";
+// Nonzero REST has no equivalent of Content-Range. Quarantine no more than
+// this per connection; larger windows count from byte zero instead.
+const MAX_FTP_RESTART_WINDOW: i64 = 8 * 1024 * 1024;
 
 /// Maximum consecutive read timeouts before aborting the FTP reader.
 /// Prevents infinite retry loops when set_read_timeout silently fails
@@ -1422,18 +1488,496 @@ const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 /// connection refusals and potential IP bans.
 const MAX_CONCURRENT_FTP_CONNECTIONS: usize = 4;
 
-async fn persist_ftp_single_checkpoint(
-    file: Option<&mut tokio::io::BufWriter<File>>,
-    db: &Db,
-    task_id: &str,
-    downloaded: i64,
-) -> Result<(), DownloadError> {
-    if let Some(file) = file {
-        file.flush().await?;
-        file.get_ref().sync_data().await?;
+// An unbounded restart would have to count from zero. Never create a layout
+// that turns one large download into several full reads of the same object.
+fn fresh_ftp_segments(total: i64, requested: i32, parallelism: usize) -> i32 {
+    let count = i64::from(requested).clamp(
+        1,
+        total
+            .max(1)
+            .min(parallelism.clamp(1, MAX_CONCURRENT_FTP_CONNECTIONS) as i64),
+    );
+    let largest_window = total / count + total % count;
+    if largest_window > MAX_FTP_RESTART_WINDOW {
+        1
+    } else {
+        count as i32
     }
-    db.update_task_progress(task_id, downloaded).await?;
+}
+
+#[derive(Clone, Copy)]
+struct FtpWindow {
+    index: i32,
+    start: i64,
+    end: i64, // exclusive; end == total == 0 only for unknown-size single streams
+    total: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ftp_window(
+    url: &FtpUrl,
+    proxy: &ProxyConfig,
+    window: FtpWindow,
+    tracker: &TransferTracker,
+    meter: Option<&Received>,
+    tx: &mpsc::Sender<FtpChunk>,
+    stop: &FtpInterrupt,
+) -> Result<(), DownloadError> {
+    let FtpWindow {
+        index,
+        start,
+        end,
+        total,
+    } = window;
+    if start < 0 || end > total || (start >= end && (start != 0 || total != 0)) {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    let proxy = proxy.is_active().then_some(proxy);
+    let mut ftp = ftp_connect_sync_with_proxy(url, proxy, stop)?;
+    let restart = start != 0 && end - start <= MAX_FTP_RESTART_WINDOW;
+    let offset = if restart {
+        let offset = usize::try_from(start).map_err(std::io::Error::other)?;
+        stop.check()?;
+        match ftp.resume_transfer(offset) {
+            Ok(()) => Some(offset),
+            Err(suppaftp::FtpError::UnexpectedResponse(reply))
+                if (500..=504).contains(&reply.status.code()) =>
+            {
+                return Err(DownloadError::UnverifiedSource);
+            }
+            Err(error) => return Err(DownloadError::Other(format!("FTP REST error: {error}"))),
+        }
+    } else {
+        None
+    };
+    stop.check()?;
+    let mut data = open_data_with_epsv_fallback(&mut ftp, url, proxy, offset, stop, |f| {
+        f.retr_as_stream(&url.path)
+    })
+    .map_err(|error| DownloadError::Other(format!("FTP RETR error: {error}")))?;
+    stop.watch(1, data.get_ref())?;
+    data.get_ref()
+        .set_read_timeout(Some(FTP_DATA_READ_TIMEOUT))?;
+
+    let mut held = restart.then(|| Vec::with_capacity((end - start) as usize));
+    let mut at = if restart { start } else { 0 };
+    let mut buf = [0; 64 * 1024];
+    let mut timeouts = 0;
+    loop {
+        stop.check()?;
+        // Split reads at every window boundary. A REST for a middle member
+        // still owes the *whole suffix*, followed by EOF, not just this span.
+        let remaining = if total == 0 {
+            buf.len() as i64
+        } else if at < start {
+            start - at
+        } else if at < end {
+            end - at
+        } else {
+            (total - at).max(1)
+        };
+        let limit = remaining.min(buf.len() as i64) as usize;
+        let read = {
+            let _transfer = tracker.start(index);
+            data.read(&mut buf[..limit])
+        };
+        let n = match read {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                timeouts += 1;
+                if timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
+                    return Err(error.into());
+                }
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        timeouts = 0;
+        let chunk = if at < start || (total != 0 && at >= end) {
+            FtpChunk::Account(n)
+        } else if let Some(held) = &mut held {
+            held.extend_from_slice(&buf[..n]);
+            FtpChunk::Account(n)
+        } else {
+            FtpChunk::Stream(buf[..n].to_vec())
+        };
+        queue_chunk(tx, meter, chunk)?;
+        if total != 0 && at == total {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        at = at
+            .checked_add(n as i64)
+            .ok_or(DownloadError::UnverifiedSource)?;
+    }
+    stop.check()?;
+    if total != 0 && at != total {
+        return Err(DownloadError::Other(if at == 0 {
+            format!("FTP server sent no data for a file declared as {total} bytes")
+        } else {
+            format!("FTP RETR ended at {at}, expected EOF at {total}")
+        }));
+    }
+    stop.finish_data();
+    ftp.finalize_retr_stream(data).map_err(|error| {
+        DownloadError::Other(format!("FTP transfer did not complete cleanly: {error}"))
+    })?;
+    stop.check()?;
+    if let Some(bytes) = held {
+        queue_chunk(tx, meter, FtpChunk::Verified(bytes))?;
+    }
     Ok(())
+}
+
+async fn send_ftp_progress(
+    tx: &mpsc::Sender<ProgressUpdate>,
+    cancel: &CancellationToken,
+    update: ProgressUpdate,
+) -> Result<(), DownloadError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(DownloadError::Cancelled),
+        sent = tx.send(update) => sent.map_err(|_| DownloadError::Cancelled),
+    }
+}
+
+type FtpRow = (i32, i64, i64, i64); // index, first, last, committed
+
+struct FtpPrefix<'a> {
+    db: &'a Db,
+    task: &'a str,
+    base: &'a Path,
+    total: i64,
+    committed: i64,
+    hash: Sha256,
+}
+
+impl FtpPrefix<'_> {
+    async fn persist(
+        &mut self,
+        writer: &mut BufWriter<File>,
+        guard: &TempFileGuard,
+        path: &Path,
+        downloaded: i64,
+        layout: Option<(i64, &[FtpRow])>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), DownloadError> {
+        sync_ftp_writer(writer, guard, path, downloaded).await?;
+        if self.total == 0 {
+            self.db.update_task_progress(self.task, downloaded).await?;
+            return Ok(());
+        }
+        let pinned = pin_ftp_stage(guard, path).await?;
+        if pinned.len() != downloaded as u64 {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        let (directory, object) = FtpReceipt::identity(path, pinned.handle())?;
+        let proof = FtpReceipt {
+            base: output::file_name(self.base)?.to_owned(),
+            member: output::file_name(path)?.to_owned(),
+            directory,
+            object,
+            total: self.total,
+            committed: downloaded,
+            digest: self.hash.clone().finalize().into(),
+        };
+        let json = serde_json::to_string(&proof).map_err(std::io::Error::other)?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DownloadError::Cancelled);
+        }
+        self.db
+            .commit_ftp_checkpoint(
+                self.task,
+                downloaded,
+                self.total,
+                &format!("ftp-v1:{json}"),
+                layout,
+            )
+            .await?;
+        self.committed = downloaded;
+        Ok(())
+    }
+}
+
+// The legacy member is read-only. Overlay each of its committed intervals
+// onto the incoming block; only holes in the new member take network bytes.
+struct FtpMerge<'a> {
+    rows: &'a [FtpRow],
+    row: usize,
+    source: Option<File>,
+    source_at: i64,
+    added: i64,
+}
+
+impl FtpMerge<'_> {
+    async fn overlay(&mut self, at: i64, bytes: &mut [u8]) -> Result<(), DownloadError> {
+        use tokio::io::AsyncReadExt;
+        let until = at + bytes.len() as i64;
+        self.added += bytes.len() as i64;
+        while let Some(&(_, start, end, saved)) = self.rows.get(self.row) {
+            let left = at.max(start);
+            let right = until.min(start + saved);
+            if left < right {
+                let source = self
+                    .source
+                    .as_mut()
+                    .ok_or(DownloadError::UnverifiedSource)?;
+                if self.source_at != left {
+                    source.seek(std::io::SeekFrom::Start(left as u64)).await?;
+                }
+                source
+                    .read_exact(&mut bytes[(left - at) as usize..(right - at) as usize])
+                    .await?;
+                self.source_at = right;
+                self.added -= right - left;
+            }
+            if end >= until {
+                break;
+            }
+            self.row += 1;
+        }
+        Ok(())
+    }
+}
+
+// Every exit closes the bounded queue and joins the real reader. Only the
+// counted-from-zero single stream may commit strict prefixes before the join.
+#[allow(clippy::too_many_arguments)]
+async fn receive_ftp_window(
+    guard: &TempFileGuard,
+    dest: &Path,
+    file: &mut Option<BufWriter<File>>,
+    written: &mut i64,
+    mut prefix: Option<&mut FtpPrefix<'_>>,
+    mut merge: Option<&mut FtpMerge<'_>>,
+    window: FtpWindow,
+    url: &FtpUrl,
+    proxy: &ProxyConfig,
+    tracker: &TransferTracker,
+    meter: Option<Received>,
+    limiter: &SpeedLimiter,
+    cancel: &CancellationToken,
+    progress_tx: &mpsc::Sender<ProgressUpdate>,
+    mut progress: impl FnMut(i64) -> ProgressUpdate,
+) -> Result<(), DownloadError> {
+    let (tx, mut rx) = mpsc::channel(4);
+    let reader_stop = cancel.child_token();
+    let url = url.clone();
+    let proxy = proxy.clone();
+    let tracker = tracker.clone();
+    let reader = ftp_blocking(&reader_stop, move |stop| {
+        read_ftp_window(&url, &proxy, window, &tracker, meter.as_ref(), &tx, stop)
+    });
+    let writer = async {
+        let mut last_report = std::time::Instant::now();
+        let mut last_sync = tokio::time::Instant::now();
+        let result = async {
+            loop {
+                let downloaded = window.start + *written;
+                let dirty = prefix.as_ref().is_some_and(|p| {
+                    merge.is_none() && downloaded > p.committed && downloaded < p.total
+                });
+                let deadline = last_sync + Duration::from_secs(2);
+                let chunk = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                    _ = tokio::time::sleep_until(deadline), if dirty => {
+                        let state = prefix.as_deref_mut().ok_or(DownloadError::UnverifiedSource)?;
+                        let writer = file.as_mut().ok_or(DownloadError::UnverifiedSource)?;
+                        state.persist(writer, guard, dest, downloaded, None, Some(cancel)).await?;
+                        last_sync = tokio::time::Instant::now();
+                        continue;
+                    }
+                    chunk = rx.recv() => match chunk { Some(chunk) => chunk, None => break },
+                };
+                let (bytes, mut charge) = match chunk {
+                    FtpChunk::Account(n) => (None, n as u64),
+                    FtpChunk::Stream(bytes) => {
+                        let n = bytes.len();
+                        (Some(bytes), n as u64)
+                    }
+                    FtpChunk::Verified(bytes) => (Some(bytes), 0),
+                };
+                while charge != 0 {
+                    charge -= tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                        allowed = limiter.consume(charge) => allowed,
+                    };
+                }
+                if let Some(mut bytes) = bytes {
+                    if let Some(layout) = merge.as_deref_mut() {
+                        layout.overlay(*written, &mut bytes).await?;
+                    }
+                    let writer = match file {
+                        Some(writer) => writer,
+                        None => file.insert(BufWriter::with_capacity(
+                            BUF_WRITER_CAPACITY,
+                            guard.open_writer(dest, WriteMode::Create).await?,
+                        )),
+                    };
+                    writer.write_all(&bytes).await?;
+                    *written += bytes.len() as i64;
+                    if let Some(state) = prefix.as_deref_mut() {
+                        state.hash.update(&bytes);
+                        let downloaded = window.start + *written;
+                        if merge.is_none()
+                            && downloaded < state.total
+                            && downloaded - state.committed >= 1024 * 1024
+                        {
+                            state
+                                .persist(writer, guard, dest, downloaded, None, Some(cancel))
+                                .await?;
+                            last_sync = tokio::time::Instant::now();
+                        }
+                    }
+                }
+                if last_report.elapsed().as_millis() >= 200 {
+                    let added = merge.as_ref().map_or(*written, |layout| layout.added);
+                    send_ftp_progress(progress_tx, cancel, progress(added)).await?;
+                    last_report = std::time::Instant::now();
+                }
+            }
+            Ok::<(), DownloadError>(())
+        }
+        .await;
+        rx.close();
+        if result.is_err() {
+            reader_stop.cancel();
+        }
+        result
+    };
+    let (reader, writer) = tokio::join!(reader, writer);
+    if let Err(error) = writer {
+        if let Err(reader_error) = reader
+            && !matches!(reader_error, DownloadError::Cancelled)
+        {
+            crate::logger::report_warning(
+                "ftp-download",
+                "stop reader after writer failure",
+                &reader_error,
+            );
+        }
+        return Err(error);
+    }
+    reader?;
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    if window.total != 0 && *written != window.end - window.start {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    Ok(())
+}
+
+async fn sync_ftp_writer(
+    writer: &mut BufWriter<File>,
+    guard: &TempFileGuard,
+    path: &Path,
+    expected_len: i64,
+) -> Result<(), DownloadError> {
+    writer.flush().await?;
+    writer.get_ref().sync_data().await?;
+    // Siblings may still be writing disjoint ranges. Recheck the guarded
+    // object and length here; pin its immutable version only after all exit.
+    let current = guard.open_writer(path, WriteMode::Existing).await?;
+    if current.metadata().await?.len() != expected_len as u64 {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    Ok(())
+}
+
+async fn resume_ftp_prefix(
+    stage: FtpStage,
+    prefix: &mut FtpPrefix<'_>,
+    proof: Option<&FtpReceipt>,
+    cancel: &CancellationToken,
+) -> Result<(FtpStage, BufWriter<File>), DownloadError> {
+    use tokio::io::AsyncReadExt;
+    let pinned = pin_ftp_stage(&stage.guard, &stage.path).await?;
+    let n = prefix.committed as u64;
+    if let Some(receipt) = proof {
+        receipt.matches(&stage.path, pinned.handle())?;
+    } else if pinned.len() != n {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    fluxdown_storage_guard::single_identity(pinned.handle())?;
+    let mut source = File::from_std(pinned.handle().try_clone()?);
+    let mut buf = vec![0; 128 * 1024];
+    let mut remaining = n;
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        let count = remaining.min(buf.len() as u64) as usize;
+        source.read_exact(&mut buf[..count]).await?;
+        prefix.hash.update(&buf[..count]);
+        remaining -= count as u64;
+    }
+    if let Some(receipt) = proof
+        && receipt.digest != <[u8; 32]>::from(prefix.hash.clone().finalize())
+    {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    pinned.recheck_stage(&stage.path)?;
+    if pinned.len() == n {
+        let mut existing = stage
+            .guard
+            .open_writer(&stage.path, WriteMode::Existing)
+            .await?;
+        existing.seek(std::io::SeekFrom::Start(n)).await?;
+        pinned.recheck_stage(&stage.path)?;
+        let mut writer = BufWriter::with_capacity(BUF_WRITER_CAPACITY, existing);
+        if proof.is_none() && prefix.committed < prefix.total {
+            prefix
+                .persist(
+                    &mut writer,
+                    &stage.guard,
+                    &stage.path,
+                    prefix.committed,
+                    None,
+                    Some(cancel),
+                )
+                .await?;
+        }
+        return Ok((stage, writer));
+    }
+
+    // The receipt authenticates only the prefix, never ownership of a crash
+    // tail. Switch to a separately created member without mutating the old one.
+    let next = FtpStage::independent(prefix.base, prefix.task).await?;
+    let raw = next
+        .guard
+        .open_writer(&next.path, WriteMode::Create)
+        .await?;
+    let mut writer = BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw);
+    source.seek(std::io::SeekFrom::Start(0)).await?;
+    let mut limited = source.take(n);
+    let copied = tokio::select! {
+        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+        result = tokio::io::copy(&mut limited, &mut writer) => result?,
+    };
+    if copied != n {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    pinned.recheck_stage(&stage.path)?;
+    prefix
+        .persist(
+            &mut writer,
+            &next.guard,
+            &next.path,
+            prefix.committed,
+            None,
+            Some(cancel),
+        )
+        .await?;
+    Ok((next, writer))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1449,369 +1993,156 @@ async fn ftp_download_single(
     speed_limiter: &SpeedLimiter,
     proxy_config: &ProxyConfig,
     tracker: &TransferTracker,
-) -> Result<(), DownloadError> {
+) -> Result<FtpStage, DownloadError> {
     output::ensure_parent(dest).await?;
-
-    let existing_size = match tokio::fs::metadata(dest).await {
-        Ok(m) => Some(m.len() as i64),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let existing_len = existing_size.unwrap_or(0);
-
-    let resume =
-        supports_range && existing_len > 0 && (total_bytes == 0 || existing_len < total_bytes);
-
-    // Reset DB progress if starting fresh
-    if !resume {
-        // 单流新起时一并清除可能残留的多段记录(上次多段失败/降级遗留),保证
-        // "不使用分段则 DB 无段行"不变式,防止后续续传被 load_segments 误判为多段。
-        db.delete_segments(task_id).await?;
-        db.update_task_progress(task_id, 0).await?;
+    if cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
     }
-
-    let ftp_url = ftp_url.clone();
-    let dest = dest.to_path_buf();
-    let task_id = task_id.to_string();
-    let db = db.clone();
-    let progress_tx = progress_tx.clone();
-    let cancel_token = cancel_token.clone();
-    let speed_limiter = speed_limiter.clone();
-    let tracker = tracker.clone();
-
-    // The blocking thread reads FTP data and sends chunks via channel
-    // to the async side which handles file I/O and progress reporting.
-    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(32);
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancelled_writer = cancelled.clone();
-
-    // Cancel watcher
-    let cancel_watcher = {
-        let token = cancel_token.clone();
-        let flag = cancelled.clone();
-        tokio::spawn(async move {
-            token.cancelled().await;
-            flag.store(true, Ordering::SeqCst);
-        })
+    if !db.load_segments(task_id).await?.is_empty() {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    let task = db
+        .load_task_by_id(task_id)
+        .await?
+        .ok_or(DownloadError::UnverifiedSource)?;
+    if db.task_source_changed(task_id).await? {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    let (path, len, receipt) =
+        ftp_member(db, task_id, dest, total_bytes, task.downloaded_bytes).await?;
+    let stage = FtpStage::acquire(path, task_id).await?;
+    let mut prefix = FtpPrefix {
+        db,
+        task: task_id,
+        base: dest,
+        total: total_bytes,
+        committed: task.downloaded_bytes,
+        hash: Sha256::new(),
     };
-
-    // Blocking FTP reader thread
-    let ftp_reader = {
-        let ftp_url = ftp_url.clone();
-        let cancelled = cancelled.clone();
-        let resume_offset = if resume { existing_len } else { 0 };
-        let proxy = proxy_config.clone();
-        let tracker_reader = tracker.clone();
-        let size_known = total_bytes > 0;
-
-        tokio::task::spawn_blocking(move || -> Result<(), DownloadError> {
-            let proxy_opt = if proxy.is_active() {
-                Some(&proxy)
-            } else {
-                None
-            };
-            let mut ftp = ftp_connect_sync_with_proxy(&ftp_url, proxy_opt)?;
-
-            if resume_offset > 0 {
-                ftp.resume_transfer(resume_offset as usize).map_err(|e| {
-                    if let suppaftp::FtpError::UnexpectedResponse(r) = &e
-                        && (500..=504).contains(&r.status.code())
-                    {
-                        DownloadError::Other(format!("{REST_REJECTED_MSG}: {e}"))
-                    } else {
-                        DownloadError::Other(format!("FTP REST error: {}", e))
-                    }
-                })?;
+    let (stage, mut file) = match len {
+        Some(_) => {
+            if (!supports_range && receipt.is_none())
+                || !(1..=total_bytes).contains(&prefix.committed)
+                || task.total_bytes != total_bytes
+            {
+                return Err(DownloadError::UnverifiedSource);
             }
-
-            let mut data_stream = open_data_with_epsv_fallback(
-                &mut ftp,
-                &ftp_url,
-                proxy_opt,
-                (resume_offset > 0).then_some(resume_offset as usize),
-                |f| f.retr_as_stream(&ftp_url.path),
-            )
-            .map_err(|e| DownloadError::Other(format!("FTP RETR error: {}", e)))?;
-
-            // Set read timeout so cancellation eventually unblocks this thread.
-            data_stream
-                .get_ref()
-                .set_read_timeout(Some(FTP_DATA_READ_TIMEOUT))?;
-
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut consecutive_timeouts: u32 = 0;
-
-            loop {
-                if cancelled.load(Ordering::SeqCst) {
-                    break;
+            let (stage, writer) =
+                resume_ftp_prefix(stage, &mut prefix, receipt.as_ref(), cancel_token).await?;
+            (stage, Some(writer))
+        }
+        None => {
+            if task.downloaded_bytes != 0 {
+                if db.staging().is_some() {
+                    return Err(DownloadError::UnverifiedSource);
                 }
-                let read = {
-                    let _transfer = tracker_reader.start(0);
-                    data_stream.read(&mut buf)
-                };
-                match read {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        consecutive_timeouts = 0;
-                        if chunk_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break; // receiver dropped
-                        }
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::TimedOut
-                            || e.kind() == std::io::ErrorKind::WouldBlock =>
-                    {
-                        consecutive_timeouts += 1;
-                        if cancelled.load(Ordering::SeqCst)
-                            || consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS
-                        {
-                            if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
-                                drop(data_stream);
-                                if let Err(error) = ftp.quit() {
-                                    tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                                }
-                                return Err(DownloadError::Other(format!(
-                                    "FTP read timed out {} consecutive times",
-                                    consecutive_timeouts
-                                )));
-                            }
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        drop(data_stream);
-                        if let Err(error) = ftp.quit() {
-                            tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                        }
-                        return Err(DownloadError::Io(e));
-                    }
-                }
+                db.update_task_progress(task_id, 0).await?;
+                prefix.committed = 0;
             }
-
-            // On cancel, skip finalize_retr_stream (it blocks waiting for 226).
-            if cancelled.load(Ordering::SeqCst) {
-                drop(data_stream);
-            } else {
-                // BUG-FTP-CONTROL-IDLE-421 修复：读取 226 前给控制连接设超时，
-                // 防止服务器 421 断开后 finalize_retr_stream 无限阻塞。
-                // 无法设置超时就停止本次传输，不能让 blocking reader 无界挂起。
-                set_control_timeouts(ftp.get_ref())?;
-                match ftp.finalize_retr_stream(data_stream) {
-                    Ok(()) => {}
-                    // 大小未知时没有任何其它完整性核对手段，收尾应答异常（426/451、
-                    // 超时等）意味着传输可能被截断，必须作为失败重试。
-                    Err(e) if !size_known => {
-                        if let Err(error) = ftp.quit() {
-                            tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                        }
-                        return Err(DownloadError::Other(format!(
-                            "FTP transfer did not complete cleanly: {e}"
-                        )));
-                    }
-                    Err(error) => {
-                        crate::logger::report_warning(
-                            "ftp-download",
-                            "finalize known-size transfer",
-                            &error,
-                        );
-                    }
-                }
-            }
-            if let Err(error) = ftp.quit() {
-                tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-            }
-            Ok(())
-        })
+            (stage, None)
+        }
     };
-
-    let open_from_zero = async || {
-        OpenOptions::new()
-            .write(true)
-            .create_new(existing_size.is_none())
-            .truncate(existing_size.is_some())
-            .open(&dest)
-            .await
-    };
-    // Every writer exit closes the channel and joins the blocking reader below.
-    let writer_result = async {
-        let mut downloaded = if resume { existing_len } else { 0 };
-        let start_offset = downloaded;
-        // A fresh output file is created on the first received byte, so a refused
-        // or empty RETR leaves no temp file and never truncates a file this attempt
-        // did not write. Resume reopens the partial that already exists.
-        let mut file: Option<tokio::io::BufWriter<File>> = if resume {
-            let f = OpenOptions::new().write(true).open(&dest).await?;
-            let mut f = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, f);
-            f.seek(std::io::SeekFrom::End(0)).await?;
-            Some(f)
-        } else {
-            None
-        };
-        // The actual file offset can differ from tasks.downloaded_bytes, and
-        // REST fallback retries may have truncated it since the outer probe.
-        // Establish this attempt's starting point before consuming body data.
-        if progress_tx
-            .send(ProgressUpdate {
-                task_id: task_id.clone(),
+    let start = prefix.committed;
+    send_ftp_progress(
+        progress_tx,
+        cancel_token,
+        ProgressUpdate {
+            download_baseline: Some(start),
+            ..ftp_progress(db, task_id, start, total_bytes)
+        },
+    )
+    .await?;
+    if start > 0 && start == total_bytes {
+        return Ok(stage);
+    }
+    let guard = &stage.guard;
+    let dest = &stage.path;
+    let mut written = 0;
+    let result = receive_ftp_window(
+        guard,
+        dest,
+        &mut file,
+        &mut written,
+        Some(&mut prefix),
+        None,
+        FtpWindow {
+            index: 0,
+            start,
+            end: total_bytes,
+            total: total_bytes,
+        },
+        ftp_url,
+        proxy_config,
+        tracker,
+        db.received_meter().cloned(),
+        speed_limiter,
+        cancel_token,
+        progress_tx,
+        |received| {
+            let downloaded = start + received;
+            let segment = SegmentProgressInfo {
+                index: 0,
+                start_byte: 0,
+                end_byte: (total_bytes - 1).max(0),
                 downloaded_bytes: downloaded,
-                download_baseline: Some(downloaded),
-                total_bytes,
-                status: 1,
-                ..Default::default()
-            })
-            .await
-            .is_err()
-        {
-            tracing::debug!("FTP progress receiver closed");
-            return Err(DownloadError::Cancelled);
-        }
-        let mut last_report = std::time::Instant::now();
-        let mut last_db_save = std::time::Instant::now();
-        loop {
-            let bytes = tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
-                    return Err(DownloadError::Cancelled);
-                }
-                chunk = chunk_rx.recv() => match chunk { Some(bytes) => bytes, None => break },
+                active: Some(tracker.is_active(0)),
             };
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let allowed = tokio::select! {
-                    _ = cancel_token.cancelled() => {
-                        persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
-                        return Err(DownloadError::Cancelled);
-                    }
-                    allowed = speed_limiter.consume((bytes.len() - offset) as u64) => allowed,
-                };
-                let end = offset + allowed as usize;
-                let writer = match file.as_mut() {
-                    Some(writer) => writer,
-                    None => file.insert(tokio::io::BufWriter::with_capacity(
-                        BUF_WRITER_CAPACITY,
-                        open_from_zero().await?,
-                    )),
-                };
-                writer.write_all(&bytes[offset..end]).await?;
-                downloaded += (end - offset) as i64;
-                offset = end;
-            }
-            if last_report.elapsed().as_millis() >= 200 && !progress_tx.is_closed() {
-                let segment = SegmentProgressInfo {
-                    index: 0,
-                    start_byte: 0,
-                    end_byte: if total_bytes > 0 { total_bytes - 1 } else { 0 },
-                    downloaded_bytes: downloaded,
-                    active: Some(tracker.is_active(0)),
-                };
-                let runtime = ftp_runtime(
-                    &task_id,
-                    total_bytes,
-                    1,
-                    &tracker,
-                    std::slice::from_ref(&segment),
-                    crate::transfer_activity::next_sample_sequence(),
-                );
-                if progress_tx
-                    .send(ProgressUpdate {
-                        task_id: task_id.clone(),
-                        downloaded_bytes: downloaded,
-                        total_bytes,
-                        status: 1,
-                        segment_details: Some(vec![segment]),
-                        runtime: Some(runtime),
-                        ..Default::default()
-                    })
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!("FTP progress receiver closed");
-                }
-                last_report = std::time::Instant::now();
-            }
-            if last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
-                persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
-                last_db_save = std::time::Instant::now();
-            }
-        }
-        persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
-        Ok(downloaded - start_offset)
-    }
-    .await;
-    if writer_result.is_err() {
-        cancelled_writer.store(true, Ordering::SeqCst);
-    }
-    chunk_rx.close();
-    cancel_watcher.abort();
-    let watcher_error = match cancel_watcher.await {
-        Ok(()) => None,
-        Err(error) if error.is_cancelled() => None,
-        Err(error) => Some(DownloadError::Other(format!(
-            "FTP cancellation watcher join failed: {error}"
-        ))),
-    };
-    let reader_result = ftp_reader
-        .await
-        .map_err(|e| DownloadError::Other(format!("FTP reader join error: {e}")))
-        .and_then(|result| result);
-    let received = match writer_result {
-        Ok(received) => received,
-        Err(error) => {
-            if let Some(watcher_error) = watcher_error {
-                crate::logger::report_warning(
-                    "ftp-download",
-                    "stop cancellation watcher after writer failure",
-                    &watcher_error,
-                );
-            }
-            if let Err(reader_error) = reader_result {
-                crate::logger::report_warning(
-                    "ftp-download",
-                    "stop reader after writer failure",
-                    &reader_error,
-                );
-            }
-            return Err(error);
-        }
-    };
-    if let Some(error) = watcher_error {
-        if let Err(reader_error) = reader_result {
-            crate::logger::report_warning(
-                "ftp-download",
-                "stop reader after watcher failure",
-                &reader_error,
+            let runtime = ftp_runtime(
+                task_id,
+                total_bytes,
+                1,
+                tracker,
+                std::slice::from_ref(&segment),
+                crate::transfer_activity::next_sample_sequence(),
             );
+            ProgressUpdate {
+                segment_details: Some(vec![segment]),
+                runtime: Some(runtime),
+                ..ftp_progress(db, task_id, downloaded, total_bytes)
+            }
+        },
+    )
+    .await;
+    if let Err(error) = result {
+        if let Some(mut writer) = file {
+            let downloaded = start + written;
+            if matches!(error, DownloadError::Cancelled)
+                && downloaded > prefix.committed
+                && downloaded < total_bytes
+            {
+                prefix
+                    .persist(&mut writer, guard, dest, downloaded, None, None)
+                    .await?;
+            } else {
+                // Never truncate an unproved tail, or remove the member of
+                // a possibly committed transaction after a lost DB reply.
+                let mut raw = writer.into_inner();
+                raw.flush().await?;
+                drop(raw);
+                if prefix.committed == 0 && !matches!(error, DownloadError::Db(_)) {
+                    let pinned = pin_ftp_stage(guard, dest).await?;
+                    crate::download_manager::content_reuse::remove_staged_file(dest, pinned)
+                        .await?;
+                }
+            }
         }
         return Err(error);
     }
-    match reader_result {
-        Err(DownloadError::Other(m)) if m.starts_with(REST_REJECTED_MSG) => {
-            // A rejected REST cannot resume; reset only after the reader has exited.
-            tokio::fs::remove_file(&dest).await?;
-            db.update_task_progress(&task_id, 0).await?;
-            Err(DownloadError::Other(m))
-        }
-        // A clean end without a single byte. A cancelled reader also ends cleanly,
-        // so cancellation must not be mistaken for an empty remote file.
-        Ok(()) if received == 0 => {
-            if cancel_token.is_cancelled() {
-                return Err(DownloadError::Cancelled);
-            }
-            if total_bytes > 0 {
-                return Err(DownloadError::Other(format!(
-                    "FTP server sent no data for a file declared as {total_bytes} bytes"
-                )));
-            }
-            // Legitimately empty remote file: materialise the (empty) output.
-            // A resumed partial already exists and is left as is.
-            if !resume {
-                open_from_zero().await?.sync_data().await?;
-            }
-            Ok(())
-        }
-        other => other,
-    }
+    let mut writer = match file {
+        Some(writer) => writer,
+        None => BufWriter::new(guard.open_writer(dest, WriteMode::Create).await?),
+    };
+    prefix
+        .persist(
+            &mut writer,
+            guard,
+            dest,
+            start + written,
+            None,
+            Some(cancel_token),
+        )
+        .await?;
+    Ok(stage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1834,230 +2165,320 @@ async fn ftp_download_multi_segment(
     sink: &Arc<dyn EventSink>,
     spawn_gen: i64,
     max_connections: usize,
-) -> Result<(), DownloadError> {
+) -> Result<FtpStage, DownloadError> {
     output::ensure_parent(dest).await?;
-
-    // Claim the layout epoch before loading rows or launching any writer.
-    db.set_segments_epoch(task_id, spawn_gen).await?;
-
-    // Load or create segment definitions
-    let mut existing_segments = db.load_segments(task_id).await?;
-
-    if !existing_segments.is_empty() {
-        let db_downloaded: i64 = existing_segments.iter().map(|s| s.downloaded_bytes).sum();
-        let file_len = match tokio::fs::metadata(dest).await {
-            Ok(m) => m.len() as i64,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-
-        // 注意（best-effort）：本检查只能检测“临时文件被删除/整体截断”
-        // （file_len==0 或明显小于 DB 记账量）。由于本函数随后会用
-        // set_len(total_bytes) 稀疏预分配，多段乱序写入下 file_len 反映的是
-        // “最高已写偏移”而非“实际已写内容总量”——即使中间段全是空洞（读为 0），
-        // 只要末段写过一点 file_len 就会接近 total_bytes，使
-        // `file_len < db_downloaded` 多为假，**无法**检测中间内容空洞。真正的
-        // 内容正确性依赖多段启用前的 REST 偏移探测（verify_ftp_rest_*）与每段
-        // 短读校验，不能依赖此处的 file_len 断言。
-        if db_downloaded > 0 && (file_len == 0 || file_len < db_downloaded) {
-            db.reset_segments_progress(task_id).await?;
-            existing_segments = db.load_segments(task_id).await?;
-        }
-
-        if !existing_segments.is_empty() && total_bytes > 0 {
-            let last_seg = existing_segments.iter().max_by_key(|s| s.index);
-            if let Some(last) = last_seg
-                && last.end_byte != total_bytes - 1
-            {
-                db.delete_segments(task_id).await?;
-                existing_segments = Vec::new();
-            }
-        }
-    }
-
-    let seg_defs: Vec<(i32, i64, i64, i64)> = if existing_segments.is_empty() {
-        // 防御:用户手动把分段数设得比文件总字节数还大时,chunk_size = total/count
-        // 会变 0,导致非末段 end_byte=-1 被跳过、只下载末段造成不完整传输。夹紧到
-        // [1, total_bytes],保证每段至少 1 字节(自动分段路径永不触发,仅极端手动值)。
-        let segment_count = if (segment_count as i64) > total_bytes {
-            total_bytes.max(1) as i32
-        } else {
-            segment_count.max(1)
-        };
-        let chunk_size = total_bytes / segment_count as i64;
-        let mut defs = Vec::new();
-        for i in 0..segment_count {
-            let start = i as i64 * chunk_size;
-            let end = if i == segment_count - 1 {
-                total_bytes - 1
-            } else {
-                (i as i64 + 1) * chunk_size - 1
-            };
-            defs.push((i, start, end, 0i64));
-        }
-        let db_segs: Vec<(i32, i64, i64)> = defs.iter().map(|(i, s, e, _)| (*i, *s, *e)).collect();
-        db.insert_segments(task_id, &db_segs).await?;
-        defs
-    } else {
-        existing_segments
-            .iter()
-            .map(|s| (s.index, s.start_byte, s.end_byte, s.downloaded_bytes))
-            .collect()
-    };
-
-    let total_downloaded = Arc::new(AtomicI64::new(
-        seg_defs.iter().map(|(_, _, _, d)| d).sum::<i64>(),
-    ));
-
-    let seg_states: Arc<StdMutex<Vec<SegmentProgressInfo>>> = Arc::new(StdMutex::new(
-        seg_defs
-            .iter()
-            .map(|(idx, start, end, dl)| SegmentProgressInfo {
-                index: *idx,
-                start_byte: *start,
-                end_byte: *end,
-                downloaded_bytes: *dl,
-                active: Some(false),
-            })
-            .collect(),
-    ));
-
-    // Pre-allocate file
-    {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dest)
-            .await?;
-        if file.metadata().await?.len() < total_bytes as u64 {
-            file.set_len(total_bytes as u64).await?;
-        }
-    }
-
-    // Use repaired segment checkpoints, not the independently persisted task
-    // counter. No worker has started, so this contains restored bytes only.
-    let baseline = total_downloaded.load(Ordering::Relaxed);
-    if progress_tx
-        .send(ProgressUpdate {
-            task_id: task_id.to_owned(),
-            downloaded_bytes: baseline,
-            download_baseline: Some(baseline),
-            total_bytes,
-            status: 1,
-            ..Default::default()
-        })
-        .await
-        .is_err()
-    {
-        tracing::debug!("FTP progress receiver closed");
+    if cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-
-    // Limit concurrent FTP connections to avoid server-side per-IP limits
-    // (most FTP servers cap at 5-10 simultaneous connections per IP).
-    let ftp_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
-    let mut handles = Vec::new();
-
-    for (idx, start, end, already_downloaded) in &seg_defs {
-        let actual_start = start + already_downloaded;
-        if actual_start > *end {
-            continue;
+    if total_bytes <= 0 {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    db.set_segments_epoch(task_id, spawn_gen).await?;
+    let layout = db.segment_writer(task_id, spawn_gen);
+    let mut rows = db.load_segments(task_id).await?;
+    let merged = !rows.is_empty() && total_bytes > MAX_FTP_RESTART_WINDOW;
+    let task = db
+        .load_task_by_id(task_id)
+        .await?
+        .ok_or(DownloadError::UnverifiedSource)?;
+    let (path, file_len, receipt) =
+        ftp_member(db, task_id, dest, total_bytes, task.downloaded_bytes).await?;
+    if (receipt.is_some() && !merged)
+        || (db.staging().is_some()
+            && file_len.is_none()
+            && (!rows.is_empty() || task.downloaded_bytes != 0))
+        || db.task_source_changed(task_id).await?
+    {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    let stage = FtpStage::acquire(path, task_id).await?;
+    let guard = &stage.guard;
+    let parallelism = max_connections.clamp(1, MAX_CONCURRENT_FTP_CONNECTIONS);
+    let seg_defs: Vec<(i32, i64, i64, i64)> = if rows.is_empty() {
+        if file_len.is_some() {
+            return Err(DownloadError::UnverifiedSource);
         }
-
-        let ftp_url = ftp_url.clone();
-        let dest = dest.to_path_buf();
-        let cancel = cancel_token.clone();
-        let total_dl = total_downloaded.clone();
-        let seg_states = seg_states.clone();
-        let db = db.clone();
-        let task_id = task_id.to_string();
-        let seg_idx = *idx;
-        let seg_start = *start;
-        let seg_end = *end;
-        let progress_tx = progress_tx.clone();
-        let total = total_bytes;
-        let limiter = speed_limiter.clone();
-        let sem = ftp_semaphore.clone();
-        let proxy = proxy_config.clone();
-        let tracker = tracker.clone();
-        let sink = sink.clone();
-        let parallelism = max_connections as u32;
-
-        let handle = tokio::spawn(async move {
-            // 排队中的段遇到取消要立即退出，否则每个排队段都会先完整握手再发现已取消。
-            let _permit = tokio::select! {
-                _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
-                p = sem.acquire() => match p {
-                    Ok(p) => p,
-                    Err(_) => return Err(DownloadError::Cancelled),
-                },
+        // Each RETR must reach the real EOF. Do not multiply that work by
+        // an arbitrary user-supplied segment count or spawn unbounded tasks.
+        let count = fresh_ftp_segments(total_bytes, segment_count, parallelism);
+        let chunk_size = total_bytes / i64::from(count);
+        let mut defs = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let start = i64::from(i) * chunk_size;
+            let end = if i == count - 1 {
+                total_bytes - 1
+            } else {
+                start + chunk_size - 1
             };
-            if cancel.is_cancelled() {
-                return Err(DownloadError::Cancelled);
-            }
-            ftp_do_segment_with_retry(
-                &task_id,
-                seg_idx,
-                &ftp_url,
-                &dest,
-                seg_start,
-                actual_start,
-                seg_end,
-                &cancel,
-                &total_dl,
-                total,
-                &db,
-                &progress_tx,
-                &seg_states,
-                &limiter,
-                &proxy,
-                &tracker,
-                sink.as_ref(),
-                spawn_gen,
-                parallelism,
-            )
-            .await
-        });
-        handles.push(handle);
-    }
-
-    let mut final_error = None;
-    for handle in handles {
-        let result = match handle.await {
-            Ok(result) => result,
-            Err(error) if error.is_cancelled() => {
-                tracing::debug!("FTP worker task cancelled");
-                Err(DownloadError::Cancelled)
-            }
-            Err(error) => Err(DownloadError::Other(format!(
-                "FTP worker join failed: {error}"
-            ))),
-        };
-        if let Err(error) = result {
-            if !matches!(error, DownloadError::Cancelled) {
-                cancel_token.cancel();
-            }
-            if final_error.is_none()
-                || matches!(final_error, Some(DownloadError::Cancelled))
-                    && !matches!(error, DownloadError::Cancelled)
+            defs.push((i, start, end, 0));
+        }
+        let db_segs: Vec<_> = defs
+            .iter()
+            .map(|&(i, start, end, _)| (i, start, end))
+            .collect();
+        layout.initialize(&db_segs).await?;
+        defs
+    } else {
+        // Validate coverage, each durable prefix and its actual high offset.
+        // A sparse allocation's length alone never supplies a checkpoint.
+        rows.sort_unstable_by_key(|row| row.start_byte);
+        let mut next = 0;
+        let mut defs = Vec::with_capacity(rows.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            if row.index as usize != index
+                || row.start_byte != next
+                || row.end_byte < next
+                || row.end_byte >= total_bytes
+                || !(0..=row.end_byte - next + 1).contains(&row.downloaded_bytes)
+                || (row.downloaded_bytes > 0 && file_len.unwrap_or(0) < next + row.downloaded_bytes)
             {
-                final_error = Some(error);
-            } else if !matches!(error, DownloadError::Cancelled) {
-                crate::logger::report_warning(
-                    "ftp-download",
-                    "stop another segment after failure",
-                    &error,
+                return Err(DownloadError::UnverifiedSource);
+            }
+            defs.push((row.index, next, row.end_byte, row.downloaded_bytes));
+            next = row.end_byte + 1;
+        }
+        if next != total_bytes || file_len.is_some_and(|len| len > total_bytes) {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        defs
+    };
+    if merged {
+        let baseline: i64 = seg_defs.iter().map(|row| row.3).sum();
+        send_ftp_progress(
+            progress_tx,
+            cancel_token,
+            ProgressUpdate {
+                download_baseline: Some(baseline),
+                ..ftp_progress(db, task_id, baseline, total_bytes)
+            },
+        )
+        .await?;
+        let mut prefix = FtpPrefix {
+            db,
+            task: task_id,
+            base: dest,
+            total: total_bytes,
+            committed: baseline,
+            hash: Sha256::new(),
+        };
+        if let Some(receipt) = receipt {
+            if receipt.committed != total_bytes || baseline != total_bytes {
+                return Err(DownloadError::UnverifiedSource);
+            }
+            let (ready, _) =
+                resume_ftp_prefix(stage, &mut prefix, Some(&receipt), cancel_token).await?;
+            return Ok(ready);
+        }
+
+        let original = if let Some(len) = file_len {
+            let file = pin_ftp_stage(guard, dest).await?;
+            if file.len() != len as u64 {
+                return Err(DownloadError::UnverifiedSource);
+            }
+            fluxdown_storage_guard::single_identity(file.handle())?;
+            Some(file)
+        } else {
+            None
+        };
+        if baseline == total_bytes {
+            return Ok(stage);
+        }
+        let mut merge = FtpMerge {
+            rows: &seg_defs,
+            row: 0,
+            source: original
+                .as_ref()
+                .map(|p| p.handle().try_clone())
+                .transpose()?
+                .map(File::from_std),
+            source_at: 0,
+            added: 0,
+        };
+        let rebuilt = FtpStage::independent(dest, task_id).await?;
+        let mut file = None;
+        let mut written = 0;
+        let result = receive_ftp_window(
+            &rebuilt.guard,
+            &rebuilt.path,
+            &mut file,
+            &mut written,
+            Some(&mut prefix),
+            Some(&mut merge),
+            FtpWindow {
+                index: 0,
+                start: 0,
+                end: total_bytes,
+                total: total_bytes,
+            },
+            ftp_url,
+            proxy_config,
+            tracker,
+            db.received_meter().cloned(),
+            speed_limiter,
+            cancel_token,
+            progress_tx,
+            |added| {
+                let mut left = added;
+                let mut active = tracker.is_active(0);
+                let snapshot: Vec<_> = seg_defs
+                    .iter()
+                    .map(|&(index, start, end, done)| {
+                        let count = (end - start + 1 - done).min(left);
+                        left -= count;
+                        let here = active && start + done + count <= end;
+                        active &= !here;
+                        SegmentProgressInfo {
+                            index,
+                            start_byte: start,
+                            end_byte: end,
+                            downloaded_bytes: done + count,
+                            active: Some(here),
+                        }
+                    })
+                    .collect();
+                let runtime = ftp_runtime(
+                    task_id,
+                    total_bytes,
+                    1,
+                    tracker,
+                    &snapshot,
+                    crate::transfer_activity::next_sample_sequence(),
                 );
+                ProgressUpdate {
+                    runtime: Some(runtime),
+                    segment_details: Some(snapshot),
+                    ..ftp_progress(db, task_id, baseline + added, total_bytes)
+                }
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            if let Some(writer) = file {
+                let mut raw = writer.into_inner();
+                raw.flush().await?;
+                drop(raw);
+                let pinned = pin_ftp_stage(&rebuilt.guard, &rebuilt.path).await?;
+                crate::download_manager::content_reuse::remove_staged_file(&rebuilt.path, pinned)
+                    .await?;
+            }
+            return Err(error);
+        }
+        if let Some(original) = original {
+            original.recheck_stage(dest)?;
+        }
+        if merge.added != total_bytes - baseline {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        let writer = file.as_mut().ok_or(DownloadError::UnverifiedSource)?;
+        prefix
+            .persist(
+                writer,
+                &rebuilt.guard,
+                &rebuilt.path,
+                total_bytes,
+                Some((spawn_gen, &seg_defs)),
+                Some(cancel_token),
+            )
+            .await?;
+        return Ok(rebuilt);
+    }
+    let mode = if file_len.is_some() {
+        WriteMode::Existing
+    } else {
+        WriteMode::Create
+    };
+    let file = guard.open_writer(dest, mode).await?;
+    if file.metadata().await?.len() != file_len.unwrap_or(0) as u64 {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    if file_len != Some(total_bytes) {
+        file.set_len(total_bytes as u64).await?;
+    }
+    drop(file);
+
+    let states = StdMutex::new(
+        seg_defs
+            .iter()
+            .map(
+                |&(index, start_byte, end_byte, downloaded_bytes)| SegmentProgressInfo {
+                    index,
+                    start_byte,
+                    end_byte,
+                    downloaded_bytes,
+                    active: Some(false),
+                },
+            )
+            .collect::<Vec<_>>(),
+    );
+    let baseline = seg_defs
+        .iter()
+        .map(|&(_, _, _, downloaded)| downloaded)
+        .sum();
+    send_ftp_progress(
+        progress_tx,
+        cancel_token,
+        ProgressUpdate {
+            download_baseline: Some(baseline),
+            ..ftp_progress(db, task_id, baseline, total_bytes)
+        },
+    )
+    .await?;
+
+    let stop = cancel_token.child_token();
+    let mut final_error = None;
+    {
+        // Poll completed members in completion order. A failed later member
+        // immediately wakes its siblings; still drain every real reader.
+        let pending = seg_defs
+            .into_iter()
+            .filter(|&(_, start, end, done)| start + done <= end);
+        let mut workers = futures_util::stream::iter(pending)
+            .map(|(index, start, end, done)| {
+                ftp_do_segment_with_retry(
+                    guard,
+                    task_id,
+                    index,
+                    ftp_url,
+                    dest,
+                    start,
+                    start + done,
+                    end,
+                    &stop,
+                    total_bytes,
+                    db,
+                    progress_tx,
+                    &states,
+                    speed_limiter,
+                    proxy_config,
+                    tracker,
+                    sink.as_ref(),
+                    spawn_gen,
+                    parallelism as u32,
+                )
+            })
+            .buffer_unordered(parallelism);
+        while let Some(result) = workers.next().await {
+            if let Err(error) = result {
+                stop.cancel();
+                if final_error.is_none() || matches!(final_error, Some(DownloadError::Cancelled)) {
+                    final_error = Some(error);
+                } else if !matches!(error, DownloadError::Cancelled) {
+                    crate::logger::report_warning(
+                        "ftp-download",
+                        "stop another segment after failure",
+                        &error,
+                    );
+                }
             }
         }
     }
-
-    if let Some(err) = final_error {
-        return Err(err);
+    if let Some(error) = final_error {
+        return Err(error);
     }
-
-    Ok(())
+    if cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    Ok(stage)
 }
 
 // ---------------------------------------------------------------------------
@@ -2066,19 +2487,19 @@ async fn ftp_download_multi_segment(
 
 #[allow(clippy::too_many_arguments)]
 async fn ftp_do_segment_with_retry(
+    guard: &crate::temp_file_guard::TempFileGuard,
     task_id: &str,
     seg_idx: i32,
     ftp_url: &FtpUrl,
     dest: &Path,
     seg_start: i64,
-    mut actual_start: i64,
+    actual_start: i64,
     seg_end: i64,
     cancel: &CancellationToken,
-    total_downloaded: &AtomicI64,
     total_bytes: i64,
     db: &Db,
     progress_tx: &mpsc::Sender<ProgressUpdate>,
-    seg_states: &Arc<StdMutex<Vec<SegmentProgressInfo>>>,
+    seg_states: &StdMutex<Vec<SegmentProgressInfo>>,
     speed_limiter: &SpeedLimiter,
     proxy_config: &ProxyConfig,
     tracker: &TransferTracker,
@@ -2090,6 +2511,7 @@ async fn ftp_do_segment_with_retry(
 
     loop {
         match ftp_do_segment(
+            guard,
             task_id,
             seg_idx,
             ftp_url,
@@ -2098,7 +2520,6 @@ async fn ftp_do_segment_with_retry(
             actual_start,
             seg_end,
             cancel,
-            total_downloaded,
             total_bytes,
             db,
             progress_tx,
@@ -2112,7 +2533,11 @@ async fn ftp_do_segment_with_retry(
         .await
         {
             Ok(()) => return Ok(()),
-            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(
+                error @ (DownloadError::Cancelled
+                | DownloadError::UnverifiedSource
+                | DownloadError::Db(_)),
+            ) => return Err(error),
             Err(e) => {
                 if cancel.is_cancelled() {
                     return Err(e);
@@ -2121,12 +2546,16 @@ async fn ftp_do_segment_with_retry(
                 if attempts >= MAX_RETRIES {
                     return Err(e);
                 }
+                // A failed RETR never committed a new boundary. A changed
+                // layout belongs to someone else, not to this retry.
                 let segs = db.load_segments(task_id).await?;
-                if let Some(seg) = segs.iter().find(|s| s.index == seg_idx) {
-                    actual_start = seg_start + seg.downloaded_bytes;
-                    if actual_start > seg_end {
-                        return Ok(());
-                    }
+                if !segs.iter().any(|seg| {
+                    seg.index == seg_idx
+                        && seg.start_byte == seg_start
+                        && seg.end_byte == seg_end
+                        && seg.downloaded_bytes == actual_start - seg_start
+                }) {
+                    return Err(DownloadError::UnverifiedSource);
                 }
                 if let Err(journal_error) = crate::task_activity::record(
                     db,
@@ -2160,6 +2589,7 @@ async fn ftp_do_segment_with_retry(
 /// async side handles file seek/write, speed limiting, and progress reporting.
 #[allow(clippy::too_many_arguments)]
 async fn ftp_do_segment(
+    guard: &crate::temp_file_guard::TempFileGuard,
     task_id: &str,
     seg_idx: i32,
     ftp_url: &FtpUrl,
@@ -2168,295 +2598,98 @@ async fn ftp_do_segment(
     actual_start: i64,
     seg_end: i64,
     cancel: &CancellationToken,
-    total_downloaded: &AtomicI64,
     total_bytes: i64,
     db: &Db,
     progress_tx: &mpsc::Sender<ProgressUpdate>,
-    seg_states: &Arc<StdMutex<Vec<SegmentProgressInfo>>>,
+    seg_states: &StdMutex<Vec<SegmentProgressInfo>>,
     speed_limiter: &SpeedLimiter,
     proxy_config: &ProxyConfig,
     tracker: &TransferTracker,
     spawn_gen: i64,
     parallelism: u32,
 ) -> Result<(), DownloadError> {
-    let bytes_needed = (seg_end - actual_start + 1) as u64;
     if cancel.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancelled_writer = cancelled.clone();
-
-    let cancel_watcher = {
-        let token = cancel.clone();
-        let flag = cancelled.clone();
-        tokio::spawn(async move {
-            token.cancelled().await;
-            flag.store(true, Ordering::SeqCst);
-        })
-    };
-
-    // Channel for data chunks from blocking reader to async writer.
-    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(16);
-
-    // Blocking FTP reader
-    let ftp_reader = {
-        let ftp_url = ftp_url.clone();
-        let cancelled = cancelled.clone();
-        let seg_bytes_needed = bytes_needed;
-        let proxy = proxy_config.clone();
-        let tracker_reader = tracker.clone();
-
-        tokio::task::spawn_blocking(move || -> Result<(), DownloadError> {
-            let proxy_opt = if proxy.is_active() {
-                Some(&proxy)
-            } else {
-                None
-            };
-            let mut ftp = ftp_connect_sync_with_proxy(&ftp_url, proxy_opt)?;
-
-            ftp.resume_transfer(actual_start as usize).map_err(|e| {
-                DownloadError::Other(format!("FTP REST error (seg {}): {}", seg_idx, e))
-            })?;
-
-            let mut data_stream = open_data_with_epsv_fallback(
-                &mut ftp,
-                &ftp_url,
-                proxy_opt,
-                Some(actual_start as usize),
-                |f| f.retr_as_stream(&ftp_url.path),
-            )
-            .map_err(|e| {
-                DownloadError::Other(format!("FTP RETR error (seg {}): {}", seg_idx, e))
-            })?;
-
-            // Set read timeout so cancellation eventually unblocks this thread.
-            data_stream
-                .get_ref()
-                .set_read_timeout(Some(FTP_DATA_READ_TIMEOUT))?;
-
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut bytes_read: u64 = 0;
-            let mut consecutive_timeouts: u32 = 0;
-
-            loop {
-                if cancelled.load(Ordering::SeqCst) {
-                    break;
-                }
-                let remaining = seg_bytes_needed - bytes_read;
-                if remaining == 0 {
-                    break;
-                }
-                let to_read = (remaining as usize).min(buf.len());
-
-                let read = {
-                    let _transfer = tracker_reader.start(seg_idx);
-                    data_stream.read(&mut buf[..to_read])
-                };
-                match read {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        consecutive_timeouts = 0;
-                        bytes_read += n as u64;
-                        if chunk_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::TimedOut
-                            || e.kind() == std::io::ErrorKind::WouldBlock =>
-                    {
-                        consecutive_timeouts += 1;
-                        if cancelled.load(Ordering::SeqCst)
-                            || consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS
-                        {
-                            if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
-                                drop(data_stream);
-                                if let Err(error) = ftp.quit() {
-                                    tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                                }
-                                return Err(DownloadError::Other(format!(
-                                    "FTP segment {} read timed out {} consecutive times",
-                                    seg_idx, consecutive_timeouts
-                                )));
-                            }
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        drop(data_stream);
-                        if let Err(error) = ftp.quit() {
-                            tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                        }
-                        return Err(DownloadError::Io(e));
-                    }
-                }
-            }
-
-            // 短读校验：若未被取消却读到的字节数少于本段所需（服务器/网络在
-            // 段中途提前关闭数据连接、chunked 提前 EOF 等），必须报错而非当成
-            // 正常完成——否则该段会留下未下载的尾部（预分配区域恒为 0 字节），
-            // 导致整任务在最终完整性校验处失败且无法重试。以 cancelled 标志作
-            // 守卫：取消导致的提前 break 由 writer 的 cancel 分支单独返回
-            // Cancelled，不应在此误判为错误。
-            //
-            // 此处返回 Err 后，writer 已在 reader_result? 之前完成 flush 与
-            // update_segment_progress 落库，故 DB 偏移准确；
-            // ftp_do_segment_with_retry 会以 seg_start+downloaded 重发 REST 续传
-            // 本段，而不是让整任务失败。
-            if !cancelled.load(Ordering::SeqCst) && bytes_read < seg_bytes_needed {
-                drop(data_stream);
-                if let Err(error) = ftp.quit() {
-                    tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-                }
-                return Err(DownloadError::Other(format!(
-                    "FTP segment {} closed early: got {}/{} bytes",
-                    seg_idx, bytes_read, seg_bytes_needed
-                )));
-            }
-
-            // On cancel, skip finalize_retr_stream (it blocks waiting for 226).
-            if cancelled.load(Ordering::SeqCst) {
-                drop(data_stream);
-            } else {
-                // BUG-FTP-CONTROL-IDLE-421 修复：读取 226 前给控制连接设超时，
-                // 防止服务器 421 断开后 finalize_retr_stream 无限阻塞。
-                // 无法设置超时就停止本次传输，不能让 blocking reader 无界挂起。
-                set_control_timeouts(ftp.get_ref())?;
-                if let Err(error) = ftp.finalize_retr_stream(data_stream) {
-                    crate::logger::report_warning(
-                        "ftp-download",
-                        "finalize known-size transfer",
-                        &error,
-                    );
-                }
-            }
-            if let Err(error) = ftp.quit() {
-                tracing::debug!(%error, "FTP session shutdown did not receive QUIT acknowledgement");
-            }
-            Ok(())
-        })
-    };
-
-    let mut seg_downloaded = actual_start - seg_start;
-    let mut durable_downloaded = seg_downloaded;
-    let writer_result = async {
-        let raw_file = OpenOptions::new().write(true).open(dest).await?;
-        let mut file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
-        file.seek(std::io::SeekFrom::Start(actual_start as u64)).await?;
-        let mut last_report = std::time::Instant::now();
-        let mut last_db_save = std::time::Instant::now();
-        loop {
-            let bytes = tokio::select! {
-                _ = cancel.cancelled() => {
-                    file.flush().await?;
-                    file.get_ref().sync_data().await?;
-                    durable_downloaded = seg_downloaded;
-                    db.update_segment_progress_bounded(task_id, seg_idx, durable_downloaded, seg_start, spawn_gen).await?;
-                    return Err(DownloadError::Cancelled);
-                }
-                chunk = chunk_rx.recv() => match chunk { Some(bytes) => bytes, None => break },
-            };
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let allowed = tokio::select! {
-                    _ = cancel.cancelled() => {
-                        file.flush().await?;
-                        file.get_ref().sync_data().await?;
-                        durable_downloaded = seg_downloaded;
-                        db.update_segment_progress_bounded(task_id, seg_idx, durable_downloaded, seg_start, spawn_gen).await?;
-                        return Err(DownloadError::Cancelled);
-                    }
-                    allowed = speed_limiter.consume((bytes.len() - offset) as u64) => allowed,
-                };
-                let end = offset + allowed as usize;
-                file.write_all(&bytes[offset..end]).await?;
-                let written = (end - offset) as i64;
-                seg_downloaded += written;
-                total_downloaded.fetch_add(written, Ordering::Relaxed);
-                offset = end;
-            }
-            if let Ok(mut states) = seg_states.lock()
-                && let Some(s) = states.iter_mut().find(|s| s.index == seg_idx)
-            { s.downloaded_bytes = seg_downloaded; }
-            if last_report.elapsed().as_millis() >= 200 && !progress_tx.is_closed() {
-                let (mut snapshot, sample_sequence) = {
-                    let states = seg_states.lock().unwrap_or_else(|e| e.into_inner());
-                    (states.clone(), crate::transfer_activity::next_sample_sequence())
-                };
-                let current_total = snapshot.iter().map(|s| s.downloaded_bytes).sum();
-                for segment in &mut snapshot { segment.active = Some(tracker.is_active(segment.index)); }
-                let runtime = ftp_runtime(task_id, total_bytes, parallelism, tracker, &snapshot, sample_sequence);
-                if progress_tx.send(ProgressUpdate {
-                    task_id: task_id.to_owned(), downloaded_bytes: current_total, total_bytes,
-                    status: 1, segment_details: Some(snapshot), runtime: Some(runtime),
-                    ..Default::default()
-                }).await.is_err() { tracing::debug!("FTP progress receiver closed"); }
-                last_report = std::time::Instant::now();
-            }
-            if last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
-                file.flush().await?;
-                file.get_ref().sync_data().await?;
-                durable_downloaded = seg_downloaded;
-                db.update_segment_progress_bounded(task_id, seg_idx, durable_downloaded, seg_start, spawn_gen).await?;
-                last_db_save = std::time::Instant::now();
-            }
-        }
-        file.flush().await?;
-        file.get_ref().sync_data().await?;
-        durable_downloaded = seg_downloaded;
-        db.update_segment_progress_bounded(task_id, seg_idx, durable_downloaded, seg_start, spawn_gen).await?;
-        Ok::<(), DownloadError>(())
-    }.await;
-    if let Ok(mut states) = seg_states.lock()
-        && let Some(s) = states.iter_mut().find(|s| s.index == seg_idx)
+    if seg_start < 0 || actual_start < seg_start || actual_start > seg_end || seg_end >= total_bytes
     {
-        s.downloaded_bytes = durable_downloaded;
+        return Err(DownloadError::UnverifiedSource);
     }
-    if writer_result.is_err() {
-        cancelled_writer.store(true, Ordering::SeqCst);
-    }
-    chunk_rx.close();
-    cancel_watcher.abort();
-    let watcher_error = match cancel_watcher.await {
-        Ok(()) => None,
-        Err(error) if error.is_cancelled() => None,
-        Err(error) => Some(DownloadError::Other(format!(
-            "FTP cancellation watcher join failed: {error}"
-        ))),
+    let mut raw = guard.open_writer(dest, WriteMode::Existing).await?;
+    raw.seek(std::io::SeekFrom::Start(actual_start as u64))
+        .await?;
+    let mut file = Some(BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw));
+    let mut written = 0;
+    let before = actual_start - seg_start;
+    let window = FtpWindow {
+        index: seg_idx,
+        start: actual_start,
+        end: seg_end + 1,
+        total: total_bytes,
     };
-    let reader_result = ftp_reader
-        .await
-        .map_err(|e| DownloadError::Other(format!("FTP segment reader join error: {e}")))
-        .and_then(|result| result);
-    if let Err(error) = writer_result {
-        if let Some(watcher_error) = watcher_error {
-            crate::logger::report_warning(
-                "ftp-download",
-                "stop cancellation watcher after writer failure",
-                &watcher_error,
-            );
+    let result = async {
+        receive_ftp_window(
+            guard,
+            dest,
+            &mut file,
+            &mut written,
+            None,
+            None,
+            window,
+            ftp_url,
+            proxy_config,
+            tracker,
+            db.received_meter().cloned(),
+            speed_limiter,
+            cancel,
+            progress_tx,
+            |received| {
+                let (mut snapshot, sequence) = {
+                    let mut states = seg_states.lock().unwrap_or_else(|e| e.into_inner());
+                    states[seg_idx as usize].downloaded_bytes = before + received;
+                    (
+                        states.clone(),
+                        crate::transfer_activity::next_sample_sequence(),
+                    )
+                };
+                let downloaded = snapshot.iter().map(|s| s.downloaded_bytes).sum();
+                for segment in &mut snapshot {
+                    segment.active = Some(tracker.is_active(segment.index));
+                }
+                let runtime = ftp_runtime(
+                    task_id,
+                    total_bytes,
+                    parallelism,
+                    tracker,
+                    &snapshot,
+                    sequence,
+                );
+                ProgressUpdate {
+                    segment_details: Some(snapshot),
+                    runtime: Some(runtime),
+                    ..ftp_progress(db, task_id, downloaded, total_bytes)
+                }
+            },
+        )
+        .await?;
+        let writer = file.as_mut().ok_or(DownloadError::UnverifiedSource)?;
+        sync_ftp_writer(writer, guard, dest, total_bytes).await?;
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
         }
-        if let Err(reader_error) = reader_result {
-            crate::logger::report_warning(
-                "ftp-download",
-                "stop segment reader after writer failure",
-                &reader_error,
-            );
-        }
-        return Err(error);
+        db.segment_writer(task_id, spawn_gen)
+            .checkpoint(seg_idx, before + written, seg_start, seg_end)
+            .await?;
+        Ok::<(), DownloadError>(())
     }
-    if let Some(error) = watcher_error {
-        if let Err(reader_error) = reader_result {
-            crate::logger::report_warning(
-                "ftp-download",
-                "stop reader after watcher failure",
-                &reader_error,
-            );
-        }
-        return Err(error);
-    }
-    reader_result
+    .await;
+    let mut states = seg_states.lock().unwrap_or_else(|e| e.into_inner());
+    states[seg_idx as usize].downloaded_bytes = if result.is_ok() {
+        before + written
+    } else {
+        before
+    };
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -3182,11 +3415,21 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("fluxdown_ftp_checkpoint_{}", uuid::Uuid::new_v4()));
         tokio::fs::write(&path, b"old").await?;
+        let guard = super::TempFileGuard::acquire(&path, "checkpoint").await?;
         let file = tokio::fs::File::open(&path).await?;
         let mut writer = tokio::io::BufWriter::with_capacity(1024, file);
         writer.write_all(b"new").await?;
         assert!(matches!(
-            super::persist_ftp_single_checkpoint(Some(&mut writer), &db, "checkpoint", 6).await,
+            super::FtpPrefix {
+                db: &db,
+                task: "checkpoint",
+                base: &path,
+                total: 6,
+                committed: 0,
+                hash: Default::default(),
+            }
+            .persist(&mut writer, &guard, &path, 6, None, None)
+            .await,
             Err(super::DownloadError::Io(_))
         ));
         assert_eq!(
@@ -3249,8 +3492,80 @@ mod tests {
             .expect("actual baseline precedes body progress");
         assert_eq!(baseline.download_baseline, Some(0));
         assert_eq!(baseline.downloaded_bytes, 0);
+        assert_eq!(baseline.transfer_bytes, None);
+        assert!(baseline.receipt.is_none());
         assert_eq!(tokio::fs::read(&dest).await?, PAYLOAD);
         remove_test_dir(&dir).await;
+        Ok(())
+    }
+
+    #[test]
+    fn ftp_input_survives_queued_and_rejected_chunks() {
+        let (progress, _rx) = tokio::sync::mpsc::channel(1);
+        let meter = super::Received::new("ftp-queue", progress.downgrade());
+        let (tx, mut writer) = tokio::sync::mpsc::channel(1);
+        super::queue_chunk(
+            &tx,
+            Some(&meter),
+            super::FtpChunk::Stream(b"queued".to_vec()),
+        )
+        .expect("writer open");
+        writer.close();
+        assert!(super::queue_chunk(&tx, Some(&meter), super::FtpChunk::Account(4)).is_err());
+        drop(writer);
+        assert_eq!(meter.total(), 10);
+    }
+
+    #[tokio::test]
+    async fn ftp_resume_meters_only_new_input() -> Result<(), Box<dyn std::error::Error>> {
+        let (port, _, _) = spawn_fake_ftp(false, false, b"-tail")?;
+        let url = fake_ftp_url(port);
+        let sink: Arc<dyn super::EventSink> = Arc::new(crate::NoopSink);
+        for segmented in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let dest = dir.path().join("file.bin.fdownloading");
+            tokio::fs::write(&dest, b"abc").await?;
+            let id = "ftp-meter";
+            let db = single_stream_db(id, 8, 3).await?;
+            let run = db.claim_run(id, 1).await?;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            run.bind_run_progress(tx.downgrade())?;
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let limiter = crate::speed_limiter::SpeedLimiter::new(0);
+            let proxy = crate::proxy_config::ProxyConfig::default();
+            let tracker = crate::transfer_activity::TransferTracker::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                if segmented {
+                    run.set_segments_epoch(id, 1).await?;
+                    let layout = run.segment_writer(id, 1);
+                    layout.initialize(&[(0, 0, 2), (1, 3, 7)]).await?;
+                    layout.checkpoint(0, 3, 0, 2).await?;
+                    super::ftp_download_multi_segment(
+                        id, &url, &dest, 8, 2, &run, &tx, &cancel, &limiter, &proxy, &tracker,
+                        &sink, 1, 2,
+                    )
+                    .await
+                } else {
+                    super::ftp_download_single(
+                        id, &url, &dest, 8, true, &run, &tx, &cancel, &limiter, &proxy, &tracker,
+                    )
+                    .await
+                }
+            })
+            .await??;
+            let baseline = rx.try_recv()?;
+            assert_eq!(baseline.download_baseline, Some(3));
+            assert!(baseline.receipt.is_some());
+            assert_eq!(baseline.transfer_bytes, Some(0));
+            assert_eq!(run.received_meter().ok_or("missing meter")?.total(), 5);
+            assert_eq!(tokio::fs::read(&dest).await?, b"abc-tail");
+            let reporter = tokio::spawn(
+                crate::download_manager::OrderedProgress::new(rx).report(db.clone(), sink.clone()),
+            );
+            run.release_run().await?;
+            drop(tx);
+            reporter.await?;
+        }
         Ok(())
     }
 
@@ -3300,7 +3615,8 @@ mod tests {
         .await?;
         assert!(
             matches!(result, Err(DownloadError::Io(_))),
-            "writer I/O error must survive reader RETR failure: {result:?}"
+            "writer I/O error must survive reader RETR failure: {:?}",
+            result.err()
         );
         assert_eq!(
             db.load_task_by_id("writer-error")
@@ -3381,11 +3697,34 @@ mod tests {
         )
         .await
         {
-            Ok(result) => result,
+            Ok(result) => result.map(drop),
             Err(_) => Err(crate::downloader::DownloadError::Other(
                 "single-stream FTP download timed out".to_string(),
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn ftp_writer_rejects_swapped_partial_before_publication_or_cleanup() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file.fdownloading");
+        let writer = super::TempFileGuard::acquire(&path, "handoff").await?;
+        let file = writer.open_writer(&path, super::WriteMode::Create).await?;
+        file.set_len(5).await?;
+        drop(file);
+        let original = super::pin_ftp_stage(&writer, &path).await?;
+        assert_eq!(original.len(), 5);
+        std::fs::rename(&path, dir.path().join("owned"))?;
+        std::fs::write(&path, b"other")?;
+        assert!(super::pin_ftp_stage(&writer, &path).await.is_err());
+        assert!(
+            crate::download_manager::content_reuse::remove_staged_file(&path, original)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path)?, b"other");
+        Ok(())
     }
 
     #[tokio::test]
@@ -3529,10 +3868,10 @@ mod tests {
             assert_eq!(tokio::fs::metadata(&dest).await?.len(), 0);
         }
 
-        // Resuming a partial at EOF with nothing left to send keeps the partial.
+        // No SIZE or checkpoint proves that this is the server's empty file.
         let partial = dir.join("partial.fdownloading");
         tokio::fs::write(&partial, b"abc").await?;
-        run_single_stream(
+        let result = run_single_stream(
             port,
             "empty",
             &partial,
@@ -3541,7 +3880,11 @@ mod tests {
             &db,
             &tokio_util::sync::CancellationToken::new(),
         )
-        .await?;
+        .await;
+        assert!(matches!(
+            result,
+            Err(super::DownloadError::UnverifiedSource)
+        ));
         assert_eq!(tokio::fs::read(&partial).await?, b"abc");
         remove_test_dir(&dir).await;
         Ok(())
@@ -3572,8 +3915,576 @@ mod tests {
         Ok(())
     }
 
+    // A finite, joined session. The caller controls the final reply separately
+    // from data EOF, including intentionally withholding it until cancellation.
+    async fn serve_window(
+        listener: &tokio::net::TcpListener,
+        restart: Option<usize>,
+        body: &[u8],
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        use tokio::io::AsyncWriteExt;
+        let (control, mut stream) = open_window(listener, restart).await?;
+        stream.write_all(body).await?;
+        stream.shutdown().await?;
+        Ok(control)
+    }
+
+    async fn open_window(
+        listener: &tokio::net::TcpListener,
+        restart: Option<usize>,
+    ) -> std::io::Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (control, _) = listener.accept().await?;
+        let mut control = BufReader::new(control);
+        control.get_mut().write_all(b"220 ready\r\n").await?;
+        let mut line = String::new();
+        for (command, reply) in [
+            ("USER u", "331 password"),
+            ("PASS p", "230 ready"),
+            ("TYPE I", "200 binary"),
+        ] {
+            line.clear();
+            control.read_line(&mut line).await?;
+            assert_eq!(line.trim_end(), command);
+            control
+                .get_mut()
+                .write_all(format!("{reply}\r\n").as_bytes())
+                .await?;
+        }
+        if let Some(offset) = restart {
+            line.clear();
+            control.read_line(&mut line).await?;
+            assert_eq!(line.trim_end(), format!("REST {offset}"));
+            control.get_mut().write_all(b"350 restarting\r\n").await?;
+        }
+        line.clear();
+        control.read_line(&mut line).await?;
+        assert_eq!(line.trim_end(), "PASV");
+        let data = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = data.local_addr()?.port();
+        let reply = format!(
+            "227 Entering Passive Mode (127,0,0,1,{},{})\r\n",
+            port >> 8,
+            port & 255
+        );
+        control.get_mut().write_all(reply.as_bytes()).await?;
+        line.clear();
+        control.read_line(&mut line).await?;
+        assert_eq!(line.trim_end(), "RETR /file.bin");
+        control.get_mut().write_all(b"150 opening data\r\n").await?;
+        let (stream, _) = data.accept().await?;
+        Ok((control.into_inner(), stream))
+    }
+
     #[tokio::test]
-    async fn rejected_rest_resets_partial_and_next_attempt_restarts()
+    async fn periodic_prefix_survives_failed_completion_and_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file.bin.fdownloading");
+        let db = crate::db::Db::open(dir.path()).await?;
+        let id = "periodic";
+        let threshold = 1024 * 1024;
+        let body = vec![b'a'; threshold + 3];
+        let saved = body.len() as i64;
+        let total = saved + 4;
+        db.insert_task(id, "ftp://localhost/f", "f", "", 1, total, "", "", "", 1)
+            .await?;
+        let cancel = super::CancellationToken::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = async {
+            let (mut control, mut data) = open_window(&listener, None).await?;
+            data.write_all(&body[..threshold]).await?;
+            while stored_progress(&db, id).await? != threshold as i64 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            data.write_all(&body[threshold..]).await?;
+            // No EOF, next block, or cancellation to force the timed checkpoint.
+            while stored_progress(&db, id).await? != saved {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(tokio::fs::read(&path).await?, body);
+            data.write_all(b"tail").await?;
+            data.shutdown().await?;
+            control.write_all(b"426 failed\r\n").await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let client = run_single_stream(port, id, &path, total, false, &db, &cancel);
+        let (served, result) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        served?;
+        assert!(matches!(result, Err(super::DownloadError::Other(_))));
+        assert_eq!(stored_progress(&db, id).await?, saved);
+        db.close().await;
+        drop(db);
+
+        // Simulate a crash after an uncommitted write reached disk.
+        let mut original = body;
+        original.extend_from_slice(b"junk");
+        tokio::fs::write(&path, &original).await?;
+        let db = crate::db::Db::open(dir.path()).await?;
+        original[0] = b'x';
+        tokio::fs::write(&path, &original).await?;
+        assert!(matches!(
+            run_single_stream(port, id, &path, total, true, &db, &cancel).await,
+            Err(super::DownloadError::UnverifiedSource)
+        ));
+        assert_eq!(tokio::fs::read(&path).await?, original);
+        original[0] = b'a';
+        tokio::fs::write(&path, &original).await?;
+        let server = async {
+            let mut control = serve_window(&listener, Some(saved as usize), b"tail").await?;
+            assert_eq!(stored_progress(&db, id).await?, saved);
+            control.write_all(b"226 done\r\n").await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        // The first attempt was fresh: a retry cannot rely on a fixed
+        // supports_range flag from before that attempt made its first receipt.
+        let client = run_single_stream(port, id, &path, total, false, &db, &cancel);
+        let (served, result) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        served?;
+        result?;
+        assert_eq!(stored_progress(&db, id).await?, total);
+        assert_eq!(tokio::fs::read(&path).await?, original);
+        let (member, _, _) = super::ftp_member(&db, id, &path, total, total).await?;
+        original[saved as usize..].copy_from_slice(b"tail");
+        assert_eq!(tokio::fs::read(&member).await?, original);
+        db.close().await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_private_ftp_member_never_adopts_or_resets_external_progress()
+    -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let save = tempfile::tempdir()?;
+        let container = std::fs::File::open(data.path())?;
+        let workspace = fluxdown_storage_guard::Workspace::bind(data.path(), &container)?;
+        let (db, _guard) = crate::db::Db::open_in_container(data.path(), workspace).await?;
+        let id = "private-ftp";
+        let external = save.path().join("f.fdownloading");
+        tokio::fs::write(&external, b"old").await?;
+        db.insert_task(
+            id,
+            "ftp://localhost/f",
+            "f",
+            save.path().to_str().unwrap(),
+            1,
+            8,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        let stage = db.stage_path(id, external.clone())?;
+        db.update_task_progress(id, 3).await?;
+        assert!(matches!(
+            super::ftp_prior(&db, id, &stage, 8).await,
+            Err(super::DownloadError::UnverifiedSource)
+        ));
+        assert_eq!(db.load_task_by_id(id).await?.unwrap().downloaded_bytes, 3);
+        db.update_task_progress(id, 0).await?;
+        db.set_segments_epoch(id, 1).await?;
+        db.segment_writer(id, 1)
+            .initialize(&[(0, 0, 3), (1, 4, 7)])
+            .await?;
+        assert!(matches!(
+            super::ftp_prior(&db, id, &stage, 8).await,
+            Err(super::DownloadError::UnverifiedSource)
+        ));
+        assert_eq!(tokio::fs::read(external).await?, b"old");
+        assert!(!stage.try_exists()?);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ftp_receipt_and_progress_roll_back_together_on_revocation_or_storage_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+        let id = "fenced";
+        let db = single_stream_db(id, 12, 0).await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file.bin.fdownloading");
+        let stage = super::FtpStage::acquire(path.clone(), id).await?;
+        let raw = stage
+            .guard
+            .open_writer(&path, super::WriteMode::Create)
+            .await?;
+        let mut writer = tokio::io::BufWriter::new(raw);
+        let run = db.claim_run(id, 1).await?;
+        let mut prefix = super::FtpPrefix {
+            db: &run,
+            task: id,
+            base: &path,
+            total: 12,
+            committed: 0,
+            hash: Default::default(),
+        };
+        writer.write_all(b"abc").await?;
+        super::Digest::update(&mut prefix.hash, b"abc");
+        prefix
+            .persist(&mut writer, &stage.guard, &path, 3, None, None)
+            .await?;
+        let saved = db.ftp_checkpoint(id).await?.ok_or("missing receipt")?;
+        sqlx::query(
+            "CREATE TRIGGER fail_ftp BEFORE UPDATE ON config WHEN NEW.key='ftp_resume_fenced'
+             BEGIN SELECT RAISE(ABORT, 'injected FTP receipt failure'); END",
+        )
+        .execute(db.pool())
+        .await?;
+        writer.write_all(b"def").await?;
+        super::Digest::update(&mut prefix.hash, b"def");
+        assert!(matches!(
+            prefix
+                .persist(&mut writer, &stage.guard, &path, 6, None, None)
+                .await,
+            Err(super::DownloadError::Db(_))
+        ));
+        assert_eq!(stored_progress(&db, id).await?, 3);
+        assert_eq!(db.ftp_checkpoint(id).await?.as_ref(), Some(&saved));
+        sqlx::query("DROP TRIGGER fail_ftp")
+            .execute(db.pool())
+            .await?;
+        run.release_run().await?;
+        let successor = db.claim_run(id, 2).await?;
+        assert!(matches!(
+            prefix
+                .persist(&mut writer, &stage.guard, &path, 6, None, None)
+                .await,
+            Err(super::DownloadError::Db(_))
+        ));
+        assert_eq!(stored_progress(&db, id).await?, 3);
+        assert_eq!(db.ftp_checkpoint(id).await?.as_ref(), Some(&saved));
+        successor.release_run().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_layout_uses_one_retr_and_commits_only_after_positive_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file.bin.fdownloading");
+        let total = super::MAX_FTP_RESTART_WINDOW + 1;
+        let id = "merged";
+        let db = single_stream_db(id, total, 9).await?;
+        db.set_segments_epoch(id, 1).await?;
+        let layout = db.segment_writer(id, 1);
+        layout
+            .initialize(&[
+                (0, 0, 2),
+                (1, 3, 7),
+                (2, 8, total - 4),
+                (3, total - 3, total - 1),
+            ])
+            .await?;
+        layout
+            .checkpoint_batch(&[
+                (0, 3, 0, 2),
+                (1, 1, 3, 7),
+                (2, 2, 8, total - 4),
+                (3, 3, total - 3, total - 1),
+            ])
+            .await?;
+        let mut original = vec![b'_'; total as usize];
+        original[..4].copy_from_slice(b"head");
+        original[8..10].copy_from_slice(b"ok");
+        original[total as usize - 3..].copy_from_slice(b"end");
+        tokio::fs::write(&path, &original).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = fake_ftp_url(listener.local_addr()?.port());
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let cancel = super::CancellationToken::new();
+        let sink: Arc<dyn super::EventSink> = Arc::new(crate::NoopSink);
+        let limiter = super::SpeedLimiter::new(0);
+        let proxy = super::ProxyConfig::default();
+        let tracker = super::TransferTracker::new();
+        let mut network = vec![b'x'; total as usize];
+        for attempt in 0..3 {
+            let server = async {
+                if attempt != 2 {
+                    let mut control = serve_window(&listener, None, &network).await?;
+                    assert_eq!(layout.committed(1, 3, 7).await?, 1);
+                    let reply = if attempt == 0 {
+                        b"426 stop\r\n"
+                    } else {
+                        b"226 done\r\n"
+                    };
+                    control.write_all(reply).await?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let client = super::ftp_download_multi_segment(
+                id, &url, &path, total, 4, &db, &tx, &cancel, &limiter, &proxy, &tracker, &sink, 1,
+                4,
+            );
+            let (served, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, client)
+            })
+            .await?;
+            served?;
+            assert_eq!(tokio::fs::read(&path).await?, original);
+            if attempt == 0 {
+                assert!(matches!(result, Err(super::DownloadError::Other(_))));
+                assert_eq!(layout.committed(1, 3, 7).await?, 1);
+                assert_eq!(stored_progress(&db, id).await?, 9);
+                assert!(db.ftp_checkpoint(id).await?.is_none());
+                continue;
+            }
+            let stage = result?;
+            assert_eq!(stored_progress(&db, id).await?, total);
+            assert_eq!(layout.committed(1, 3, 7).await?, 5);
+            network[..4].copy_from_slice(b"head");
+            network[8..10].copy_from_slice(b"ok");
+            network[total as usize - 3..].copy_from_slice(b"end");
+            assert_eq!(tokio::fs::read(&stage.path).await?, network);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_fresh_layout_does_not_repeat_full_retr_per_connection() {
+        let limit = super::MAX_FTP_RESTART_WINDOW;
+        assert_eq!(super::fresh_ftp_segments(4 * limit, 8, 4), 4);
+        assert_eq!(super::fresh_ftp_segments(4 * limit + 1, 8, 4), 1);
+        assert_eq!(super::fresh_ftp_segments(3 * limit - 1, 3, 4), 1);
+        assert_eq!(super::fresh_ftp_segments(3 * limit, 3, 2), 1);
+    }
+
+    #[tokio::test]
+    async fn rest_probe_requires_one_byte_eof_and_positive_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+        for (body, reply, expected) in [
+            (b"".as_slice(), None, false),
+            (b"abcdefgh", None, false),
+            (b"h", Some("426 failed\r\n"), false),
+            (b"h", Some("226 complete\r\n"), true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = fake_ftp_url(listener.local_addr()?.port());
+            let proxy = super::ProxyConfig::default();
+            let cancel = super::CancellationToken::new();
+            let server = async {
+                let mut control = serve_window(&listener, Some(7), body).await?;
+                if let Some(reply) = reply {
+                    control.write_all(reply.as_bytes()).await?;
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            let client = super::verify_ftp_rest_honoured(&url, &proxy, 8, &cancel, None);
+            let (served, result) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(server, client)
+            })
+            .await?;
+            served?;
+            if reply.is_some_and(|reply| reply.starts_with("426")) {
+                assert!(matches!(result, Err(super::DownloadError::Other(_))));
+            } else {
+                assert_eq!(result?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probed_rest_does_not_authorize_a_different_retr_or_an_unconfirmed_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+        for (body, reply, accepted) in [
+            (b"abcdefgh".as_slice(), None, false), // ignored REST, enough bytes to fill the member
+            (b"def", None, false),                 // exact member, incomplete suffix
+            (b"defgh", Some("426 aborted\r\n"), false),
+            (b"defgh", Some("226 complete\r\n"), true),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("member.fdownloading");
+            tokio::fs::write(&path, b"abc*****").await?;
+            let id = "actual-retr";
+            let db = single_stream_db(id, 8, 3).await?;
+            let run = db.claim_run(id, 1).await?;
+            run.set_segments_epoch(id, 1).await?;
+            let layout = run.segment_writer(id, 1);
+            layout
+                .initialize(&[(0, 0, 2), (1, 3, 5), (2, 6, 7)])
+                .await?;
+            layout.checkpoint(0, 3, 0, 2).await?;
+            let states = std::sync::Mutex::new(
+                run.load_segments(id)
+                    .await?
+                    .into_iter()
+                    .map(|row| super::SegmentProgressInfo {
+                        index: row.index,
+                        start_byte: row.start_byte,
+                        end_byte: row.end_byte,
+                        downloaded_bytes: row.downloaded_bytes,
+                        active: Some(false),
+                    })
+                    .collect(),
+            );
+            let guard = super::TempFileGuard::acquire(&path, id).await?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = fake_ftp_url(listener.local_addr()?.port());
+            let proxy = super::ProxyConfig::default();
+            let cancel = super::CancellationToken::new();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let client = async {
+                assert!(super::verify_ftp_rest_honoured(&url, &proxy, 8, &cancel, None).await?);
+                super::ftp_do_segment(
+                    &guard,
+                    id,
+                    1,
+                    &url,
+                    &path,
+                    3,
+                    3,
+                    5,
+                    &cancel,
+                    8,
+                    &run,
+                    &tx,
+                    &states,
+                    &super::SpeedLimiter::new(0),
+                    &proxy,
+                    &super::TransferTracker::new(),
+                    1,
+                    2,
+                )
+                .await
+            };
+            let server = async {
+                serve_window(&listener, Some(7), b"h")
+                    .await?
+                    .write_all(b"226 complete\r\n")
+                    .await?;
+                let mut control = serve_window(&listener, Some(3), body).await?;
+                assert_eq!(tokio::fs::read(&path).await?, b"abc*****");
+                assert_eq!(run.load_segments(id).await?[1].downloaded_bytes, 0);
+                if let Some(reply) = reply {
+                    control.write_all(reply.as_bytes()).await?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let (served, result) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(server, client)
+            })
+            .await?;
+            served?;
+            assert_eq!(result.is_ok(), accepted, "{result:?}");
+            let expected = if accepted { b"abcdef**" } else { b"abc*****" };
+            assert_eq!(tokio::fs::read(&path).await?, expected);
+            let rows = run.load_segments(id).await?;
+            assert_eq!(rows[0].downloaded_bytes, 3);
+            assert_eq!(rows[1].downloaded_bytes, if accepted { 3 } else { 0 });
+            assert_eq!(rows[2].downloaded_bytes, 0);
+            run.release_run().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_retr_joins_before_checkpoint_and_interrupts_stalled_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (resume, cancel_after_eof) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("rest.fdownloading");
+            let before = if resume { 3 } else { 0 };
+            if resume {
+                tokio::fs::write(&path, b"abc").await?;
+            }
+            let id = "single-retr";
+            let db = single_stream_db(id, 8, before).await?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let cancel = super::CancellationToken::new();
+            let server = async {
+                let body = &b"abcdefgh"[before as usize..];
+                let mut control = serve_window(&listener, resume.then_some(3), body).await?;
+                assert_eq!(stored_progress(&db, id).await?, before);
+                if cancel_after_eof {
+                    cancel.cancel();
+                    assert_eq!(
+                        control.read(&mut [0]).await?,
+                        0,
+                        "reader must close the control socket"
+                    );
+                } else {
+                    control.write_all(b"426 aborted\r\n").await?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let client = run_single_stream(port, id, &path, 8, true, &db, &cancel);
+            let (served, result) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(server, client)
+            })
+            .await?;
+            served?;
+            if cancel_after_eof {
+                assert!(matches!(result, Err(super::DownloadError::Cancelled)));
+            } else {
+                assert!(
+                    matches!(result, Err(super::DownloadError::Other(m)) if m.contains("did not complete cleanly"))
+                );
+            }
+            assert_eq!(stored_progress(&db, id).await?, before);
+            if resume {
+                assert_eq!(tokio::fs::read(&path).await?, b"abc");
+            } else {
+                assert!(!tokio::fs::try_exists(&path).await?);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ftp_source_change_and_unproved_length_preserve_old_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("old.fdownloading");
+        let id = "changed";
+        let db = single_stream_db(id, 8, 3).await?;
+        db.update_task_url(id, "ftp://localhost/other").await?;
+        for total in [8, 9] {
+            // A missing object cannot erase an outstanding watermark either.
+            assert!(matches!(
+                super::ftp_prior(&db, id, &path, total).await,
+                Err(super::DownloadError::UnverifiedSource)
+            ));
+            tokio::fs::write(&path, b"abc").await?;
+            assert!(matches!(
+                super::ftp_prior(&db, id, &path, total).await,
+                Err(super::DownloadError::UnverifiedSource)
+            ));
+            assert!(db.task_source_changed(id).await?);
+            assert_eq!(stored_progress(&db, id).await?, 3);
+            assert_eq!(tokio::fs::read(&path).await?, b"abc");
+            tokio::fs::remove_file(&path).await?;
+        }
+        let unproved = single_stream_db(id, 8, 0).await?;
+        for bytes in [b"abc".as_slice(), b"abcdefgh"] {
+            tokio::fs::write(&path, bytes).await?;
+            assert!(matches!(
+                super::ftp_prior(&unproved, id, &path, 8).await,
+                Err(super::DownloadError::UnverifiedSource)
+            ));
+            assert_eq!(tokio::fs::read(&path).await?, bytes);
+            assert_eq!(stored_progress(&unproved, id).await?, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_rest_preserves_partial_and_checkpoint_across_attempts()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::downloader::DownloadError;
         const PAYLOAD: &[u8] = b"reset-payload";
@@ -3584,34 +4495,24 @@ mod tests {
         let (port, _, _) = spawn_fake_ftp_with_options(false, false, true, PAYLOAD, None, None)?;
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let first = run_single_stream(
-            port,
-            "rest",
-            &dest,
-            PAYLOAD.len() as i64,
-            true,
-            &db,
-            &cancel,
-        )
-        .await;
-        assert!(
-            matches!(&first, Err(DownloadError::Other(m)) if m.starts_with(super::REST_REJECTED_MSG)),
-            "{first:?}"
-        );
-        assert!(!tokio::fs::try_exists(&dest).await?);
-        assert_eq!(stored_progress(&db, "rest").await?, 0);
-
-        run_single_stream(
-            port,
-            "rest",
-            &dest,
-            PAYLOAD.len() as i64,
-            true,
-            &db,
-            &cancel,
-        )
-        .await?;
-        assert_eq!(tokio::fs::read(&dest).await?, PAYLOAD);
+        for _ in 0..2 {
+            let result = run_single_stream(
+                port,
+                "rest",
+                &dest,
+                PAYLOAD.len() as i64,
+                true,
+                &db,
+                &cancel,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(DownloadError::UnverifiedSource)),
+                "{result:?}"
+            );
+            assert_eq!(tokio::fs::read(&dest).await?, b"abc");
+            assert_eq!(stored_progress(&db, "rest").await?, 3);
+        }
         remove_test_dir(&dir).await;
         Ok(())
     }
@@ -3661,7 +4562,7 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(tokio::fs::read(&partial).await?, b"abc");
-        assert_eq!(stored_progress(&db, "cancel").await?, 3);
+        assert_eq!(stored_progress(&db, "cancel").await?, 0);
         remove_test_dir(&dir).await;
         Ok(())
     }
@@ -3671,11 +4572,13 @@ mod tests {
         const PAYLOAD: &[u8] = b"epsv-fallback-payload";
         let (port, connections, commands) = spawn_fake_ftp(true, false, PAYLOAD)?;
         let url = fake_ftp_url(port);
-        let mut ftp = super::ftp_connect_sync_with_proxy(&url, None)?;
+        let stop = super::FtpInterrupt::default();
+        let mut ftp = super::ftp_connect_sync_with_proxy(&url, None, &stop)?;
 
-        let mut stream = super::open_data_with_epsv_fallback(&mut ftp, &url, None, Some(5), |f| {
-            f.retr_as_stream(&url.path)
-        })?;
+        let mut stream =
+            super::open_data_with_epsv_fallback(&mut ftp, &url, None, Some(5), &stop, |f| {
+                f.retr_as_stream(&url.path)
+            })?;
         let mut received = Vec::new();
         stream.read_to_end(&mut received)?;
 
@@ -3693,9 +4596,10 @@ mod tests {
     fn retr_rejection_does_not_trigger_epsv_fallback() -> Result<(), Box<dyn std::error::Error>> {
         let (port, connections, commands) = spawn_fake_ftp(false, true, b"")?;
         let url = fake_ftp_url(port);
-        let mut ftp = super::ftp_connect_sync_with_proxy(&url, None)?;
+        let stop = super::FtpInterrupt::default();
+        let mut ftp = super::ftp_connect_sync_with_proxy(&url, None, &stop)?;
 
-        let result = super::open_data_with_epsv_fallback(&mut ftp, &url, None, None, |f| {
+        let result = super::open_data_with_epsv_fallback(&mut ftp, &url, None, None, &stop, |f| {
             f.retr_as_stream(&url.path)
         });
 

@@ -105,6 +105,7 @@ pub(super) struct SourceContext {
     pub headers: HashMap<String, String>,
     pub http_user: String,
     pub http_password: String,
+    pub resolved: bool,
 }
 
 impl SourceContext {
@@ -120,6 +121,7 @@ impl SourceContext {
             headers: form.headers.into_iter().collect(),
             http_user: form.http_user,
             http_password: form.http_password,
+            resolved: false,
         }
     }
 
@@ -134,6 +136,7 @@ impl SourceContext {
             headers: request.headers.unwrap_or_default(),
             http_user: request.http_user,
             http_password: request.http_password,
+            resolved: false,
         }
     }
 
@@ -208,7 +211,8 @@ pub(super) fn prepare(
     };
     // 与引擎 TaskCreate 的 HTTP Basic 规则一致：只检查 is_empty，不修剪凭据。
     if context.http_user.is_empty() {
-        prepared.needs_site_auth = header(&prepared.headers, "authorization").is_none();
+        prepared.needs_site_auth =
+            !context.resolved && header(&prepared.headers, "authorization").is_none();
     } else {
         prepared.apply_basic_auth(&context.http_user, &context.http_password);
     }

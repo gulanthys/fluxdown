@@ -118,7 +118,7 @@ export type DaemonEvent =
   | { type: 'rssChanged'; data: { sourceId: string; itemRevision: number } }
   | { type: 'pluginsChanged'; data: PluginDto[] }
   | { type: 'componentsChanged'; data: ComponentStatusDto[] }
-  /** 投递日志增量：按 `deliveryId` 合并（上限 1000，`timestampMs` 降序）；空增量不改变列表。 */
+  /** 同批同 ID 取末条，按 `(timestampMs, deliveryId)` 降序保留 1000 条；空增量不改变列表。 */
   | { type: 'webhooksChanged'; data: WebhookDeliveryDto[] }
   /** 投递日志被显式清空。 */
   | { type: 'webhooksCleared' }

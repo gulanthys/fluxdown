@@ -16,6 +16,9 @@ use crate::agent_client::AgentClient;
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RedownloadProjection {
+    #[serde(skip)]
+    session: Option<crate::agent_client::RedownloadSession>,
+    redownload_fence: Option<(i64, i64)>,
     name_explicit: Option<bool>,
     browser_source: Option<BrowserSource>,
     #[serde(default)]
@@ -43,13 +46,32 @@ impl RedownloadProjection {
 async fn load_redownload_projection(
     client: &AgentClient,
     task_id: &str,
+    request: &CreateTaskRequest,
 ) -> Result<RedownloadProjection, fluxdown_protocol::RpcErrorData> {
-    client
-        .call(
+    let session = crate::agent_client::RedownloadSession::default();
+    let mut projection: RedownloadProjection = client
+        .call_with_boundary(
             method::DAEMON_TASK_EDIT_INFO,
-            Some(json!({ "taskId": task_id, "browserSourceOnly": true })),
+            Some(json!({
+                "taskId": task_id,
+                "browserSourceOnly": true,
+                "expectedRecreation": {
+                    "url": request.url,
+                    "fileName": request.file_name,
+                    "saveDir": request.save_dir,
+                    "queueId": request.queue_id,
+                    "referrer": request.referrer,
+                    "proxyUrl": request.proxy_url,
+                    "checksum": request.checksum,
+                    "ignoreTlsErrors": request.ignore_tls_errors,
+                },
+            })),
+            None,
+            Some(session.clone()),
         )
-        .await
+        .await?;
+    projection.session = Some(session);
+    Ok(projection)
 }
 
 pub struct AgentDownloadsPort {
@@ -263,8 +285,8 @@ impl DownloadsPort for AgentDownloadsPort {
             };
             // Read naming intent and provenance before restartFile can delete the original.
             // A lookup failure cannot have submitted a download, so don't suspend imports.
-            let projection = if let DownloadsCommand::Redownload(_, task_id) = &command {
-                load_redownload_projection(&client, task_id).await?
+            let projection = if let DownloadsCommand::Redownload(request, task_id) = &command {
+                load_redownload_projection(&client, task_id, request).await?
             } else {
                 RedownloadProjection::default()
             };
@@ -343,6 +365,7 @@ impl AgentDownloadsPort {
     ) -> PortFuture<DownloadsResult> {
         Box::pin(async move {
             let mut capture_boundary = None;
+            let mut redownload = None;
             let (method, params) = match command {
                 DownloadsCommand::ReadPersistedTask { task_id } => {
                     let task = persisted_task(&client, task_id).await?;
@@ -623,10 +646,17 @@ impl AgentDownloadsPort {
                     (method::DAEMON_QUEUE_BOOST, json!({ "id": task_id }))
                 }
                 DownloadsCommand::Redownload(request, task_id) => {
+                    redownload = projection.session.clone();
                     let outcome: TaskRestartFileOutcome = client
-                        .call(
+                        .call_with_boundary(
                             method::DAEMON_TASK_RESTART_FILE,
-                            Some(json!({ "taskId": task_id, "recreateIfPresent": true })),
+                            Some(json!({
+                                "taskId": task_id,
+                                "recreateIfPresent": true,
+                                "redownloadFence": projection.redownload_fence,
+                            })),
+                            None,
+                            redownload.clone(),
                         )
                         .await?;
                     if outcome == TaskRestartFileOutcome::RestartedInPlace {
@@ -858,7 +888,7 @@ impl AgentDownloadsPort {
                 ),
             };
             let value: Value = client
-                .call_with_capture_boundary(method, Some(params), capture_boundary)
+                .call_with_boundary(method, Some(params), capture_boundary, redownload)
                 .await?;
             Ok(if value == json!({ "ok": true }) {
                 DownloadsResult::Unit

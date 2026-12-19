@@ -4,9 +4,15 @@
 
 use tokio_util::sync::CancellationToken;
 
+mod provision;
+
 #[cfg(windows)]
 #[path = "../../portable_process.rs"]
 mod portable_process;
+
+#[cfg(all(test, windows))]
+#[path = "../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
 
 /// mimalloc 全局分配器：多线程 tokio 下吞吐与内存碎片均优于 musl/glibc 默认分配器。
 #[global_allocator]
@@ -18,6 +24,14 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const MAX_WORKER_THREADS: usize = 4;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(mode) = std::env::args_os().nth(1)
+        && (mode == "--provision-storage" || mode == "--verify-storage")
+    {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(provision::run(mode == "--provision-storage"));
+    }
     #[cfg(windows)]
     if !portable_process::admit()? {
         return Ok(());

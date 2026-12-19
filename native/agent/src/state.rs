@@ -1,7 +1,7 @@
 //! agent 私有状态的独占锁、权限与原子持久化。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,7 +10,7 @@ use fluxdown_protocol::{
     AgentPreferencesDto, AgentSessionDto, GatewayStatusDto, RemoteTaskDto, SyncCollectionPolicyDto,
     SyncPendingKind, SyncScopeItemState, SyncStatusDto,
 };
-use fs2::FileExt;
+use fluxdown_storage_guard::{Registry, Role, ScopeLease};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -472,6 +472,72 @@ pub enum StateError {
 /// 损坏状态文件的隔离备份保留个数。
 const CORRUPT_BACKUP_LIMIT: usize = 3;
 
+struct AgentScopes {
+    state: ScopeLease,
+    endpoint: Option<(PathBuf, ScopeLease)>,
+    setup: Option<ScopeLease>,
+}
+
+impl AgentScopes {
+    fn acquire(
+        registry: &std::sync::Arc<Registry>,
+        data: &Path,
+        bearer: Option<&Path>,
+        copy: Option<&Path>,
+    ) -> Result<Self, StateError> {
+        let state = registry.acquire(data, Role::Agent).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                StateError::Locked
+            } else {
+                StateError::Io(error)
+            }
+        })?;
+        let endpoint = match bearer {
+            None => None,
+            Some(path) if path == data.join("agent.token") => None,
+            Some(path) => {
+                let dir = Self::parent(path)?;
+                if path == dir.join("desktop.lock")
+                    || path == dir.join("activate.sock")
+                    || path == dir.join(GATEWAY_ENDPOINT_FILE)
+                    || path
+                        == dir.join(fluxdown_protocol::local_service::AGENT_STARTUP_FAILURE_FILE)
+                {
+                    return Err(
+                        std::io::Error::other("agent token collides with discovery files").into(),
+                    );
+                }
+                Some((dir.to_owned(), registry.acquire(dir, Role::AgentEndpoint)?))
+            }
+        };
+        let setup = copy
+            .map(|path| registry.acquire(Self::parent(path)?, Role::SetupCopy))
+            .transpose()?;
+        Ok(Self {
+            state,
+            endpoint,
+            setup,
+        })
+    }
+
+    fn parent(path: &Path) -> std::io::Result<&Path> {
+        path.parent()
+            .filter(|_| path.is_absolute() && path.file_name().is_some())
+            .ok_or_else(|| std::io::Error::other("private file requires an absolute path"))
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        self.state.verify()?;
+        if let Some((_, endpoint)) = &self.endpoint {
+            endpoint.verify()?;
+        }
+        if let Some(setup) = &self.setup {
+            setup.verify()?;
+        }
+        Ok(())
+    }
+}
+
 /// 持有 agent 独占锁的状态存储。
 ///
 /// 写盘按「序列化时取得的代际」排序：并发调用方各自在持有状态锁时序列化，写盘阶段只需
@@ -479,7 +545,8 @@ const CORRUPT_BACKUP_LIMIT: usize = 3;
 pub struct StateStore {
     data_dir: PathBuf,
     state_path: PathBuf,
-    _lock: File,
+    lock: File,
+    scopes: Option<AgentScopes>,
     /// 下一个快照代际。
     generation: AtomicU64,
     /// 已落盘的最新代际；同时充当写盘互斥锁。
@@ -491,57 +558,162 @@ pub struct StateStore {
     gateway_pipe: std::sync::OnceLock<String>,
 }
 
-/// Windows 上锁争用是 `ERROR_LOCK_VIOLATION`，std 不把它映射为 `WouldBlock`。
-fn is_lock_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error
-            .raw_os_error()
-            .is_some_and(|code| fs2::lock_contended_error().raw_os_error() == Some(code))
-}
-
 impl StateStore {
     /// 打开状态目录并获取 `<data-dir>/agent.lock`。
     pub async fn open(data_dir: PathBuf) -> Result<Self, StateError> {
-        tokio::fs::create_dir_all(&data_dir).await?;
-        set_private_dir_permissions(&data_dir).await?;
-        let lock_path = data_dir.join("agent.lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        lock.try_lock_exclusive().map_err(|error| {
-            if is_lock_contended(&error) {
-                StateError::Locked
+        Self::open_inner(data_dir, None).await
+    }
+
+    pub(crate) async fn open_registered(
+        registry: &std::sync::Arc<Registry>,
+        data_dir: PathBuf,
+        bearer: Option<&Path>,
+        copy: Option<&Path>,
+    ) -> Result<Self, StateError> {
+        let scopes = AgentScopes::acquire(registry, &data_dir, bearer, copy)?;
+        Self::open_inner(data_dir, Some(scopes)).await
+    }
+
+    pub(crate) fn verify_directory(&self, directory: &Path) -> std::io::Result<()> {
+        if let Some(scopes) = &self.scopes {
+            if directory != self.data_dir
+                && !scopes
+                    .endpoint
+                    .as_ref()
+                    .is_some_and(|(path, _)| path == directory)
+            {
+                return Err(std::io::Error::other("unregistered agent write directory"));
+            }
+            scopes.verify()?;
+        }
+        fluxdown_storage_guard::verify_lock(&self.lock, &self.data_dir.join("agent.lock"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn desktop_log_guard(
+        self: &std::sync::Arc<Self>,
+    ) -> std::io::Result<
+        impl Fn(&Path, Option<&File>) -> std::io::Result<()> + Send + Sync + 'static + use<>,
+    > {
+        self.verify_directory(&self.data_dir)?;
+        let check = self
+            .scopes
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("desktop diagnostics require a registered agent"))?
+            .state
+            .pin_logs()?;
+        // The global subscriber must not retain an expired StateStore after shutdown.
+        let owner = std::sync::Arc::downgrade(self);
+        Ok(move |path: &Path, file: Option<&File>| {
+            let store = owner
+                .upgrade()
+                .ok_or_else(|| std::io::Error::other("agent stopped"))?;
+            store.verify_directory(&store.data_dir)?;
+            check(path, file)
+        })
+    }
+
+    pub(crate) async fn update_startup_failure(
+        &self,
+        directory: &Path,
+        record: Option<&fluxdown_protocol::local_service::AgentStartupFailure>,
+    ) -> Result<(), StateError> {
+        let expected = self
+            .scopes
+            .as_ref()
+            .and_then(|scopes| scopes.endpoint.as_ref())
+            .map_or(self.data_dir.as_path(), |(dir, _)| dir.as_path());
+        if directory != expected {
+            return Err(std::io::Error::other("wrong startup report directory").into());
+        }
+        self.verify_directory(directory)?;
+        let path = directory.join(fluxdown_protocol::local_service::AGENT_STARTUP_FAILURE_FILE);
+        match fluxdown_storage_guard::open_regular(&path) {
+            Ok(file) => fluxdown_storage_guard::verify_lock(&file, &path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match record {
+            Some(record) => {
+                self.write_atomic(
+                    &path,
+                    ".agent-startup-failure",
+                    &serde_json::to_vec(record)?,
+                )
+                .await
+            }
+            None => remove_optional_file(&path).await,
+        }
+    }
+
+    async fn open_inner(
+        data_dir: PathBuf,
+        scopes: Option<AgentScopes>,
+    ) -> Result<Self, StateError> {
+        let (data_dir, lock, scopes) = tokio::task::spawn_blocking(move || {
+            if let Some(scopes) = &scopes {
+                scopes.verify()?;
             } else {
-                StateError::Io(error)
+                std::fs::create_dir_all(&data_dir)?;
             }
-        })?;
-        let acl_dir_ready = match apply_windows_dir_acl(&data_dir).await {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(error = %error, "agent data directory ACL setup failed; falling back to per-file ACL");
-                false
+            let lock_path = data_dir.join("agent.lock");
+            // Keep the directory handle across lock acquisition. A losing
+            // instance must never apply permissions or sweep temporary files.
+            let directory = fluxdown_storage_guard::open_directory(&data_dir)?;
+            let lock = fluxdown_storage_guard::try_lock(&lock_path)?.ok_or(StateError::Locked)?;
+            if fluxdown_storage_guard::identity(&directory)?
+                != fluxdown_storage_guard::identity(&fluxdown_storage_guard::open_directory(
+                    &data_dir,
+                )?)?
+            {
+                return Err(StateError::Io(std::io::Error::other(
+                    "agent directory changed",
+                )));
             }
-        };
-        remove_stale_temp_files(&data_dir).await;
-        Ok(Self {
+            if let Some(scopes) = &scopes {
+                scopes.verify()?;
+            }
+            fluxdown_storage_guard::verify_lock(&lock, &lock_path)?;
+            // Registered roots are provisioned by the deployment and can also
+            // contain the desktop's independently fenced members.
+            #[cfg(unix)]
+            if scopes.is_none() {
+                use std::os::unix::fs::PermissionsExt as _;
+                directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok::<_, StateError>((data_dir, lock, scopes))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let mut store = Self {
             state_path: data_dir.join("agent-state.json"),
             data_dir,
-            _lock: lock,
+            lock,
+            scopes,
             generation: AtomicU64::new(1),
             written: Mutex::new(0),
-            acl_dir_ready,
+            acl_dir_ready: false,
             gateway_pipe: std::sync::OnceLock::new(),
-        })
+        };
+        store.verify_directory(&store.data_dir)?;
+        if store.scopes.is_none() {
+            store.acl_dir_ready = match apply_windows_dir_acl(&store.data_dir).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(error = %error, "agent data directory ACL setup failed; falling back to per-file ACL");
+                    false
+                }
+            };
+        }
+        remove_stale_temp_files(&store).await?;
+        Ok(store)
     }
 
     /// 读取状态；文件不存在时返回默认状态。
     ///
-    /// 文件损坏（JSON 无法解析）时不让 agent 启动失败：把坏文件隔离为
-    /// `agent-state.corrupt-<毫秒时间戳>.json` 备份，并以默认状态启动。
+    /// 已登记的状态损坏时保留原件并返回错误；嵌入宿主按原策略隔离损坏副本。
     pub async fn load(&self) -> Result<AgentState, StateError> {
+        self.verify_directory(&self.data_dir)?;
         let bytes = match tokio::fs::read(&self.state_path).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -554,6 +726,7 @@ impl StateStore {
                 state.reset_sync_runtime();
                 Ok(state)
             }
+            Err(error) if self.scopes.is_some() => Err(StateError::Json(error)),
             Err(error) => {
                 let backup = self.quarantine_corrupt_state().await?;
                 tracing::error!(
@@ -679,6 +852,7 @@ impl StateStore {
         directory: &Path,
         bound: std::net::SocketAddr,
     ) -> Result<(), StateError> {
+        self.verify_directory(directory)?;
         let path = directory.join(GATEWAY_ENDPOINT_FILE);
         let rpc_address = gateway_client_address(bound);
         let bytes = serde_json::to_vec(&LocalEndpoint {
@@ -691,7 +865,9 @@ impl StateStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(StateError::Io(error)),
         }
-        tokio::fs::create_dir_all(directory).await?;
+        if self.scopes.is_none() {
+            tokio::fs::create_dir_all(directory).await?;
+        }
         self.write_atomic(&path, ".gateway-endpoint", &bytes).await
     }
 
@@ -743,6 +919,7 @@ impl StateStore {
         prefix: &str,
         previous: Option<&[u8]>,
     ) -> Result<(), StateError> {
+        self.verify_directory(path.parent().unwrap_or(&self.data_dir))?;
         if read_optional_file(path).await?.as_deref() == previous {
             return Ok(());
         }
@@ -791,9 +968,11 @@ impl StateStore {
         bytes: &[u8],
     ) -> Result<(), StateError> {
         let directory = destination.parent().unwrap_or(&self.data_dir);
+        self.verify_directory(directory)?;
         let temp = directory.join(format!("{prefix}.{}.tmp", Uuid::new_v4()));
         let result = self.write_temp_then_rename(&temp, destination, bytes).await;
         if result.is_err() {
+            self.verify_directory(directory)?;
             // 创建临时文件前失败或 rename 后 fsync 失败时，临时路径可能本就不存在。
             if let Err(error) = tokio::fs::remove_file(&temp).await
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -822,6 +1001,7 @@ impl StateStore {
         file.write_all(bytes).await?;
         file.sync_all().await?;
         drop(file);
+        self.verify_directory(destination.parent().unwrap_or(&self.data_dir))?;
         tokio::fs::rename(temp, destination).await?;
         sync_parent(destination.parent().unwrap_or(&self.data_dir)).await?;
         Ok(())
@@ -863,12 +1043,14 @@ async fn remove_optional_file(path: &Path) -> Result<(), StateError> {
 }
 
 /// 清理上次崩溃遗留的临时状态文件（调用方已持有独占锁，不会误删并发写入）。
-async fn remove_stale_temp_files(dir: &Path) {
+async fn remove_stale_temp_files(store: &StateStore) -> std::io::Result<()> {
+    let dir = store.data_dir();
+    store.verify_directory(dir)?;
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(path = %dir.display(), error = %error, "could not list stale agent state temp files");
-            return;
+            return Ok(());
         }
     };
     loop {
@@ -886,14 +1068,18 @@ async fn remove_stale_temp_files(dir: &Path) {
             || name.starts_with(".gateway-endpoint.")
             || name.starts_with(".device-id.")
             || name.starts_with(".setup-bootstrap.")
-            || name.starts_with(crate::startup_failure::TEMP_PREFIX))
+            || name.starts_with(".agent-startup-failure."))
             && name.ends_with(".tmp")
-            && let Err(error) = tokio::fs::remove_file(entry.path()).await
-            && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(file = %name, error = %error, "could not remove stale agent state temp file");
+            store.verify_directory(dir)?;
+            if let Err(error) = tokio::fs::remove_file(entry.path()).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(file = %name, error = %error, "could not remove stale agent state temp file");
+            }
         }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1048,15 +1234,106 @@ mod tests {
 
     use super::{AgentState, DEVICE_ID_FILE, PersistedSyncEntry, StateError, StateStore};
 
-    #[test]
-    fn platform_lock_contention_error_is_recognized() {
-        assert!(super::is_lock_contended(&fs2::lock_contended_error()));
-        assert!(super::is_lock_contended(&std::io::Error::from(
-            std::io::ErrorKind::WouldBlock
-        )));
-        assert!(!super::is_lock_contended(&std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied
-        )));
+    #[tokio::test]
+    async fn registered_agent_requires_all_fences_before_touching_state() -> Result<(), StateError>
+    {
+        let base = temp_dir("registered-agent");
+        let data = base.join("agent");
+        let endpoint = base.join("endpoint");
+        let copy = base.join("copy");
+        for dir in [&data, &endpoint, &copy] {
+            std::fs::create_dir_all(dir)?;
+        }
+        let registry = crate::storage_fixture::provision(
+            &base.join("control"),
+            &[
+                (&data, &["agent"]),
+                (&endpoint, &["agentEndpoint"]),
+                (&copy, &["setupCopy"]),
+            ],
+        )?;
+        let bearer = endpoint.join("token");
+        let setup = copy.join("bootstrap");
+        let open =
+            || StateStore::open_registered(&registry, data.clone(), Some(&bearer), Some(&setup));
+        let busy = registry.acquire(&copy, super::Role::SetupCopy)?;
+        assert!(open().await.is_err());
+        assert!(!data.join("agent.lock").try_exists()?);
+        drop(busy);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o750))?;
+        }
+        let store = std::sync::Arc::new(open().await?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&data)?.permissions().mode() & 0o777,
+                0o750
+            );
+        }
+        assert!(matches!(open().await, Err(StateError::Locked)));
+        assert!(store.update_startup_failure(&copy, None).await.is_err());
+        assert!(store.update_startup_failure(&data, None).await.is_err());
+        let report = crate::startup_failure::StartupReport::new(&store, endpoint.clone());
+        report.finish(&Err("startup failed".into())).await;
+        let failure = endpoint.join(fluxdown_protocol::local_service::AGENT_STARTUP_FAILURE_FILE);
+        assert!(failure.is_file());
+        report.mark_serving().await;
+        assert!(!failure.try_exists()?);
+        #[cfg(not(target_os = "android"))]
+        let check_log = store.desktop_log_guard()?;
+        let addr = "127.0.0.1:17800".parse().unwrap();
+        assert!(store.save_gateway_endpoint(&copy, addr).await.is_err());
+        assert!(std::fs::read_dir(&copy)?.next().is_none());
+        store.save_gateway_endpoint(&endpoint, addr).await?;
+        assert!(endpoint.join(super::GATEWAY_ENDPOINT_FILE).is_file());
+        std::fs::write(data.join("agent-state.json"), b"broken")?;
+        assert!(matches!(store.load().await, Err(StateError::Json(_))));
+        assert_eq!(std::fs::read(data.join("agent-state.json"))?, b"broken");
+        drop(store);
+        #[cfg(not(target_os = "android"))]
+        assert!(check_log(&data.join("logs/agent.log"), None).is_err());
+        drop(open().await?);
+        drop(registry);
+        std::fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_process_lock_fences_state_publication() -> Result<(), StateError> {
+        let dir = temp_dir("replaced-lock");
+        let store = StateStore::open(dir.clone()).await?;
+        std::fs::rename(dir.join("agent.lock"), dir.join("old"))?;
+        std::fs::write(dir.join("agent.lock"), b"replacement")?;
+        assert!(store.save(&AgentState::default()).await.is_err());
+        assert!(!dir.join("agent-state.json").try_exists()?);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejected_agent_cannot_change_directory_permissions() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("lock_permissions");
+        std::fs::create_dir(&dir)?;
+        let lock = fluxdown_storage_guard::try_lock(&dir.join("agent.lock"))?.unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
+        let stale = dir.join(".agent-state.other.tmp");
+        std::fs::write(&stale, b"pending")?;
+        assert!(matches!(
+            StateStore::open(dir.clone()).await,
+            Err(StateError::Locked)
+        ));
+        assert_eq!(std::fs::metadata(&dir)?.permissions().mode() & 0o777, 0o750);
+        assert_eq!(std::fs::read(stale)?, b"pending");
+        drop(lock);
+        std::fs::remove_dir_all(dir)
     }
 
     fn temp_dir(label: &str) -> std::path::PathBuf {

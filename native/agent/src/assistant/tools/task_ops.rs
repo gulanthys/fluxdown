@@ -374,14 +374,28 @@ pub(super) async fn restart(rpc: &impl ToolRpc, tasks: &[TaskView]) -> Result<Ou
             "freshDownload": true,
         });
         match rpc.call(method::DAEMON_TASK_CREATE, params).await {
-            Ok(created) => out.applied.push(json!({
-                "taskId": task.task_id,
-                "name": task.file_name,
-                "mode": "recreated",
-                "newTaskId": created.get("taskId").cloned().unwrap_or(Value::Null),
-            })),
+            Ok(reply) => {
+                let id = reply.get("taskId").and_then(Value::as_str);
+                if let Some(id) = id.filter(|id| !id.trim().is_empty() && *id != task.task_id)
+                    && reply.get("created").and_then(Value::as_bool) == Some(true)
+                {
+                    out.applied.push(json!({
+                        "taskId": task.task_id,
+                        "name": task.file_name,
+                        "mode": "recreated",
+                        "newTaskId": id,
+                    }));
+                } else {
+                    let reason = if reply.get("created") == Some(&Value::Bool(false)) {
+                        "the original was removed; creation returned an existing task, not a replacement"
+                    } else {
+                        "the original was removed; replacement is unconfirmed, check before retrying"
+                    };
+                    out.failed.push(task.describe_with(reason));
+                }
+            }
             Err(error) => out.failed.push(task.describe_with(&format!(
-                "the task and its files were removed but it could not be recreated: {}",
+                "the original was removed; replacement is unconfirmed, check before retrying: {}",
                 soft(error)?
             ))),
         }
@@ -577,7 +591,7 @@ mod tests {
                     .ok_or_else(|| ToolError::Rpc("daemon.task.get failed: not-found".to_owned()))
             }
             method::DAEMON_TASK_RESTART_FILE => Ok(json!(true)),
-            method::DAEMON_TASK_CREATE => Ok(json!({ "taskId": "new-1" })),
+            method::DAEMON_TASK_CREATE => Ok(json!({ "taskId": "new-1", "created": true })),
             _ => Ok(json!({})),
         })
     }
@@ -735,6 +749,39 @@ mod tests {
         assert_eq!(create[0]["request"]["url"], "https://origin.example/f");
         assert_eq!(create[0]["request"]["checksum"], "sha256=ab");
         assert_eq!(create[0]["request"]["saveDir"], "/dl");
+    }
+
+    #[tokio::test]
+    async fn restart_never_claims_a_reference_or_uncertain_replacement() {
+        for reply in [
+            json!({"taskId": "other", "created": false}),
+            json!({"taskId": "legacy"}),
+            json!({"taskId": "t1", "created": true}),
+            json!({"taskId": " ", "created": true}),
+            json!({"created": true}),
+            Value::Null,
+        ] {
+            let mock = MockRpc::new(move |name, _| match name {
+                method::DAEMON_TASK_GET => Ok(task("t1", "https://origin.example/f", 3)),
+                method::DAEMON_TASK_RESTART_FILE => Ok(json!(true)),
+                method::DAEMON_TASK_CREATE if reply.is_null() => {
+                    Err(ToolError::Rpc("reply lost".into()))
+                }
+                method::DAEMON_TASK_CREATE => Ok(reply.clone()),
+                _ => unreachable!(),
+            });
+            let result = manage_tasks_versioned(
+                &mock,
+                json!({ "taskIds": ["t1"], "action": "restart" }),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["applied"], json!([]));
+            assert_eq!(result["failed"][0]["taskId"], "t1");
+            assert_eq!(mock.calls_of(method::DAEMON_TASK_CREATE).len(), 1);
+            assert_eq!(mock.calls_of(method::DAEMON_TASK_RESTART_FILE).len(), 1);
+        }
     }
 
     #[tokio::test]

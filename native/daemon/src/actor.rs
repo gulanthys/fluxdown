@@ -34,6 +34,7 @@ const REDOWNLOAD_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 // the command can reread state or touch any files.
 struct PendingRedownload {
     generation: u64,
+    revision: (i64, i64),
     timer: tokio::task::AbortHandle,
     recreate_if_present: bool,
     ack: oneshot::Sender<Result<ActorResult, ActorError>>,
@@ -75,6 +76,8 @@ pub enum ActorOperation {
     CreateTask {
         request: Box<CreateTaskRequest>,
         torrent_file_bytes: Vec<u8>,
+        torrent_source: Option<Box<fluxdown_engine::db::TorrentSourceFence>>,
+        torrent_blob_id: Option<String>,
         hint_file_size: i64,
         hls_hint: bool,
         /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
@@ -142,10 +145,10 @@ pub enum ActorOperation {
         task_id: String,
         include_torrent: bool,
     },
-    /// 本机做种（`daemon.task.seedLocal`）：`torrent_bytes` 已由服务层在 actor 之外生成 / 读取。
+    /// 本机做种（`daemon.task.seedLocal`）：接收服务层已绑定的制种结果。
     SeedLocal {
-        path: String,
-        torrent_bytes: Vec<u8>,
+        #[cfg(feature = "bt")]
+        prepared: fluxdown_engine::bt_local_seed::PreparedLocalSeed,
         options: SeedLocalOptions,
     },
     /// 批量建任务（`daemon.task.createMany`）：保存目录与队列只解析一次，
@@ -163,6 +166,11 @@ pub enum ActorOperation {
     },
     ResumeTask {
         task_id: String,
+    },
+    #[cfg(feature = "plugins")]
+    IgnorePluginRetry {
+        task_id: String,
+        expected: Option<(i64, i64)>,
     },
     SaveHtmlResponse {
         task_id: String,
@@ -206,6 +214,12 @@ pub enum ActorOperation {
         task_id: String,
         url: String,
     },
+    RemoveTaskResult {
+        task_id: String,
+        operation: Option<uuid::Uuid>,
+        status: i32,
+        revision: i64,
+    },
     DeleteTask {
         task_id: String,
         delete_files: bool,
@@ -216,6 +230,7 @@ pub enum ActorOperation {
     RestartMissingFile {
         task_id: String,
         recreate_if_present: bool,
+        expected: Option<(i64, i64)>,
     },
     PauseAll,
     ResumeAll,
@@ -289,6 +304,7 @@ pub enum ActorOperation {
     ReorderQueue {
         queue_id: String,
         task_ids: Vec<String>,
+        scope: fluxdown_engine::db::QueueOrderScope,
     },
     MoveToQueue {
         task_id: String,
@@ -312,10 +328,7 @@ pub enum ActorOperation {
         expected_revision: u64,
         values: BTreeMap<String, String>,
     },
-    SetThrottleOverride {
-        download_limit_bytes: Option<u64>,
-        upload_limit_bytes: Option<u64>,
-    },
+    SetThrottleOverride(std::sync::Arc<crate::service::ThrottleTarget>),
     ClearConnPolicy,
     SiteAuthDelete {
         site: String,
@@ -411,7 +424,10 @@ pub enum ActorOperation {
         url: String,
     },
     WebhookDeliveries,
-    WebhookClear,
+    WebhookHistory {
+        subject: String,
+        command: fluxdown_engine::webhook::HistoryCommand,
+    },
     WebhookSimulate,
     WebhookTest {
         endpoint_json: String,
@@ -453,6 +469,7 @@ pub enum ActorResult {
     NetMeasure(fluxdown_protocol::NetMeasureResultDto),
     RssSources(Vec<RssSourceInfo>),
     WebhookDeliveries(Vec<fluxdown_engine::webhook::WebhookDelivery>),
+    WebhookHistory(fluxdown_engine::webhook::HistoryReply),
     WebhookSimulation(usize),
     WebhookTest(Box<fluxdown_engine::webhook::WebhookDelivery>),
     TaskVerify(fluxdown_protocol::TaskVerifyResult),
@@ -503,6 +520,8 @@ pub enum ActorError {
     /// 删除被拒：任务文件删不掉，任务记录已保留（`in_use` = 文件正被其他程序占用）。
     #[error("{message}")]
     TaskFilesKept { in_use: bool, message: String },
+    #[error("{0}")]
+    ProductAuthorityRequired(String),
     #[error("{}", fluxdown_engine::downloader::POST_ONLY_RESUME_MESSAGE)]
     BrowserRequestRequired,
     #[error("Could not restart the download: the previous download did not stop in time.")]
@@ -510,14 +529,9 @@ pub enum ActorError {
 }
 
 /// daemon actor 命令。
-pub enum DaemonCommand {
-    Execute {
-        operation: ActorOperation,
-        ack: oneshot::Sender<Result<ActorResult, ActorError>>,
-    },
-    Shutdown {
-        ack: oneshot::Sender<()>,
-    },
+pub struct DaemonCommand {
+    pub(crate) operation: ActorOperation,
+    pub(crate) ack: oneshot::Sender<Result<ActorResult, ActorError>>,
 }
 
 /// 插件解析与重试后台任务合流后的 actor 事件。
@@ -597,9 +611,9 @@ const BT_MOVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_milli
 /// 从 `DownloadManager` 一次性取出的全部宿主回流接收端。
 pub struct EngineReceivers {
     pub done: mpsc::Receiver<TaskDone>,
-    pub retry: mpsc::Receiver<String>,
+    pub retry: mpsc::Receiver<std::sync::Arc<str>>,
     pub plugin: mpsc::UnboundedReceiver<PluginEvent>,
-    pub missing_cleanup: mpsc::Receiver<Vec<String>>,
+    pub missing_cleanup: mpsc::Receiver<()>,
     /// 做种在 actor 外落入停止原因，或刚完成 / 刚停止做种的宽限到期：再清一次已完成记录。
     pub retention_purge: mpsc::Receiver<()>,
     /// 「下载完成后计算哈希」的结果回流。
@@ -610,30 +624,38 @@ pub struct EngineReceivers {
 #[derive(Clone)]
 pub struct DaemonActorHandle {
     commands: mpsc::Sender<DaemonCommand>,
+    stop: CancellationToken,
+    retirement_error: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 
 impl DaemonActorHandle {
-    /// 执行领域操作；命令发送或回执丢失统一视为 unavailable。
+    pub(crate) fn retirement_error(&self) -> Option<&str> {
+        self.retirement_error.get().map(String::as_str)
+    }
+
+    /// 入队不是接单。封门后明确拒绝；接单后失答不能据此重发。
     pub async fn execute(&self, operation: ActorOperation) -> Result<ActorResult, ActorCallError> {
+        let permit = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Err(ActorCallError::Operation(not_accepted())),
+            permit = self.commands.reserve() => permit.map_err(|_| ActorCallError::Unavailable)?,
+        };
+        if self.stop.is_cancelled() {
+            return Err(ActorCallError::Operation(not_accepted()));
+        }
         let (ack, response) = oneshot::channel();
-        self.commands
-            .send(DaemonCommand::Execute { operation, ack })
-            .await
-            .map_err(|_| ActorCallError::Unavailable)?;
+        permit.send(DaemonCommand { operation, ack });
         response
             .await
             .map_err(|_| ActorCallError::Unavailable)?
             .map_err(ActorCallError::Operation)
     }
 
-    /// 请求 actor 完成关闭收尾。
+    /// 立即停止准入。确认只代表已封门；退租仍须等待 actor 退出。
     pub async fn shutdown(&self) -> Result<(), ActorCallError> {
-        let (ack, response) = oneshot::channel();
-        self.commands
-            .send(DaemonCommand::Shutdown { ack })
-            .await
-            .map_err(|_| ActorCallError::Unavailable)?;
-        response.await.map_err(|_| ActorCallError::Unavailable)
+        self.stop.cancel();
+        self.commands.closed().await;
+        Ok(())
     }
 }
 
@@ -642,12 +664,23 @@ impl DaemonActorHandle {
     pub(crate) fn disconnected() -> Self {
         let (commands, receiver) = mpsc::channel(1);
         drop(receiver);
-        Self { commands }
+        Self {
+            commands,
+            stop: CancellationToken::new(),
+            retirement_error: Default::default(),
+        }
     }
 
     pub(crate) fn test_channel() -> (Self, mpsc::Receiver<DaemonCommand>) {
         let (commands, receiver) = mpsc::channel(1);
-        (Self { commands }, receiver)
+        (
+            Self {
+                commands,
+                stop: CancellationToken::new(),
+                retirement_error: Default::default(),
+            },
+            receiver,
+        )
     }
 }
 
@@ -667,10 +700,19 @@ pub fn spawn_actor(
     selections: DaemonSelection,
     events: crate::event_hub::DaemonEventHub,
     cancel: CancellationToken,
-) -> (DaemonActorHandle, tokio::task::JoinHandle<()>) {
+) -> (
+    DaemonActorHandle,
+    tokio::task::JoinHandle<()>,
+    oneshot::Receiver<Result<(), String>>,
+) {
+    let (started, startup) = oneshot::channel();
     let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
     let (maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
-    let handle = DaemonActorHandle { commands };
+    let handle = DaemonActorHandle {
+        commands,
+        stop: cancel.clone(),
+        retirement_error: Default::default(),
+    };
     selections.spawn_task_watcher(cancel.clone());
     let task = tokio::spawn(run_actor(
         engine,
@@ -681,8 +723,10 @@ pub fn spawn_actor(
         maintenance_tx,
         maintenance_rx,
         cancel,
+        started,
+        handle.retirement_error.clone(),
     ));
-    (handle, task)
+    (handle, task, startup)
 }
 
 #[allow(
@@ -698,10 +742,33 @@ async fn run_actor(
     maintenance_tx: mpsc::UnboundedSender<MaintenanceEvent>,
     mut maintenance_rx: mpsc::UnboundedReceiver<MaintenanceEvent>,
     cancel: CancellationToken,
+    started: oneshot::Sender<Result<(), String>>,
+    retirement_error: std::sync::Arc<std::sync::OnceLock<String>>,
 ) {
-    engine.manager.load_queues().await;
-    engine.manager.load_and_send_all_tasks().await;
+    engine.manager.bind_host_stop(cancel.clone());
+    let restored = async {
+        engine.manager.load_queues().await?;
+        engine.manager.load_and_send_all_tasks().await
+    }
+    .await;
+    if let Err(error) = restored {
+        tracing::error!(%error, "daemon recovery failed");
+        if started.send(Err(error.to_string())).is_err() {
+            tracing::debug!("startup receiver closed during recovery");
+        }
+        cancel.cancel();
+        selections.resolve_all_for_shutdown();
+        reject_queued(&mut commands).await;
+        if let Err(error) = engine.manager.stop_workers(Some(receivers.done)).await {
+            tracing::error!(%error,"recovery shutdown incomplete");
+            retirement_error.get_or_init(|| error);
+        }
+        return;
+    }
     publish_webhook_history(&engine, &events);
+    if started.send(Ok(())).is_err() {
+        tracing::debug!("startup receiver closed after recovery");
+    }
     if let Ok(config) = engine.db.get_all_config().await {
         apply_log_limit(&config);
     }
@@ -730,76 +797,101 @@ async fn run_actor(
     let mut redownloads = HashMap::<String, PendingRedownload>::new();
     let mut redownload_timers = tokio::task::JoinSet::new();
 
-    loop {
+    while !cancel.is_cancelled() {
         let rss_dispatch = engine.manager.rss.next_dispatch();
         tokio::select! {
             _ = cancel.cancelled() => break,
-            Some(command) = commands.recv() => {
+            Some(DaemonCommand { operation, ack }) = commands.recv() => {
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                match command {
-                    DaemonCommand::Execute { operation, ack } => {
-                        if let ActorOperation::RestartMissingFile { task_id, recreate_if_present } = &operation {
-                            if redownloads.contains_key(task_id) {
-                                drop(ack.send(Err(ActorError::TaskStateConflict(
-                                    "a redownload already waits for this task".into(),
-                                ))));
-                                continue;
-                            }
-                            if let Some(generation) = engine.manager.redownload_worker_generation(task_id)
-                                && engine.db.load_task_by_id(task_id).await.is_ok_and(|task| {
-                                    task.is_some_and(|task| matches!(task.status, 3 | 4))
-                                })
-                            {
-                                let deadline = tokio::time::Instant::now() + REDOWNLOAD_STOP_TIMEOUT;
-                                let timer_id = task_id.clone();
-                                let timer = redownload_timers.spawn(async move {
-                                    tokio::time::sleep_until(deadline).await;
-                                    (timer_id, generation)
-                                });
-                                redownloads.insert(task_id.clone(), PendingRedownload {
-                                    generation, timer, recreate_if_present: *recreate_if_present, ack,
-                                });
-                                continue;
-                            }
-                        }
-                        dispatch_operation(
-                            operation,
-                            ack,
-                            &mut engine,
-                            &events,
-                            &maintenance_tx,
-                        )
-                        .await;
+                if cancel.is_cancelled() {
+                    drop(ack.send(Err(not_accepted())));
+                    break;
+                }
+                if let ActorOperation::RestartMissingFile { task_id, recreate_if_present, expected } = &operation {
+                    if ack.is_closed() {
+                        continue;
                     }
-                    DaemonCommand::Shutdown { ack } => {
-                        selections.resolve_all_for_shutdown();
-                        cancel.cancel();
-                        if ack.send(()).is_err() {
-                            tracing::debug!("daemon shutdown caller disconnected before acknowledgement");
+                    if redownloads.contains_key(task_id) {
+                        drop(ack.send(Err(ActorError::TaskStateConflict(
+                            "a redownload already waits for this task".into(),
+                        ))));
+                        continue;
+                    }
+                    if let Some(generation) = engine.manager.redownload_worker_generation(task_id)
+                    {
+                        let revision = match engine.db.redownload_fence(task_id).await {
+                            Ok(Some(revision)) => revision,
+                            Ok(None) => {
+                                drop(ack.send(Err(ActorError::TaskStateConflict("result is not terminal".into()))));
+                                continue;
+                            }
+                            Err(error) => {
+                                drop(ack.send(Err(ActorError::Operation(format!("{error:#}")))));
+                                continue;
+                            }
+                        };
+                        if expected.is_some_and(|prior| prior != revision) {
+                            drop(ack.send(Err(ActorError::TaskStateConflict("redownload projection changed".into()))));
+                            continue;
                         }
-                        break;
+                        let deadline = tokio::time::Instant::now() + REDOWNLOAD_STOP_TIMEOUT;
+                        let timer_id = task_id.clone();
+                        let timer = redownload_timers.spawn(async move {
+                            tokio::time::sleep_until(deadline).await;
+                            (timer_id, generation)
+                        });
+                        redownloads.insert(task_id.clone(), PendingRedownload {
+                            generation, revision, timer, recreate_if_present: *recreate_if_present, ack,
+                        });
+                        continue;
                     }
                 }
+                dispatch_operation(
+                    operation,
+                    ack,
+                    &mut engine,
+                    &events,
+                    &maintenance_tx,
+                )
+                .await;
             }
             event = next_worker_event(&mut receivers.done, &mut redownload_timers) => match event {
                 WorkerEvent::Done(done) => {
                     arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                    let request = if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished)
+                    let finishing = matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished)
                         && redownloads.get(&done.task_id)
                             .is_some_and(|request| request.generation == done.generation)
-                    {
-                        redownloads.remove(&done.task_id)
-                    } else {
-                        None
-                    };
+                        && engine.manager.redownload_worker_generation(&done.task_id) == Some(done.generation);
                     engine.manager.on_task_done(&done).await;
-                    if let Some(request) = request {
+                    // A failed retirement retains its barrier and its pending
+                    // request. A notification alone cannot authorize a restart.
+                    if finishing && !cancel.is_cancelled()
+                        && engine.manager.redownload_worker_generation(&done.task_id).is_none()
+                        && let Some(request) = redownloads.remove(&done.task_id)
+                    {
                         request.timer.abort();
-                        if !request.ack.is_closed() {
+                        if request.ack.is_closed() {
+                            continue;
+                        }
+                        match engine.db.redownload_fence(&done.task_id).await {
+                            Ok(Some(revision)) if revision == request.revision => {}
+                            Ok(_) => {
+                                drop(request.ack.send(Err(ActorError::TaskStateConflict("redownload result changed".into()))));
+                                continue;
+                            }
+                            Err(error) => {
+                                drop(request.ack.send(Err(ActorError::Operation(format!("{error:#}")))));
+                                continue;
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            drop(request.ack.send(Err(unsettled())));
+                        } else if !request.ack.is_closed() {
                             dispatch_operation(
                                 ActorOperation::RestartMissingFile {
                                     task_id: done.task_id,
                                     recreate_if_present: request.recreate_if_present,
+                                    expected: Some(request.revision),
                                 },
                                 request.ack, &mut engine, &events, &maintenance_tx,
                             ).await;
@@ -815,13 +907,13 @@ async fn run_actor(
                 }
                 WorkerEvent::RedownloadTimeout(Err(_)) => {}
             },
-            Some(task_id) = receivers.retry.recv() => {
+            Some(ticket) = receivers.retry.recv() => {
+                if cancel.is_cancelled() { break; }
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                if engine.manager.is_task_in_error(&task_id).await {
-                    engine.manager.resume_task_auto(&task_id).await;
-                }
+                engine.manager.resume_task_auto(ticket).await;
             }
             Some(event) = receivers.plugin.recv() => {
+                if cancel.is_cancelled() { break; }
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 match event {
                     #[cfg(feature = "plugins")]
@@ -833,55 +925,66 @@ async fn run_actor(
                 }
             }
             Some(event) = maintenance_rx.recv() => {
+                if cancel.is_cancelled() { break; }
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 commit_maintenance(event, &mut engine, &events, &maintenance_tx).await;
             }
             Some(outcome) = receivers.file_hash.recv() => {
+                if cancel.is_cancelled() { break; }
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 let task_id = outcome.task_id().to_owned();
                 if let Err(error) = engine.manager.commit_file_hash(outcome).await {
                     log_auto_file_hash_error(&task_id, &error);
                 }
             }
-            Some(ids) = receivers.missing_cleanup.recv() => {
+            Some(()) = receivers.missing_cleanup.recv() => {
+                if cancel.is_cancelled() { break; }
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                match engine.db.unexpectedly_missing_task_ids(&ids).await {
-                    Ok(ids) => {
-                        if let Err(error) = batch_delete_result(
-                            engine.manager.delete_tasks_batch(&ids, false).await,
-                        ) {
-                            tracing::warn!(%error, "removing tasks whose files vanished failed");
-                        }
-                    }
-                    Err(error) => tracing::warn!(%error, "rechecking missing task files failed"),
+                if let Err(error) = engine.manager.retire_missing_records().await {
+                    tracing::warn!(%error, "rechecking missing task files failed");
                 }
             }
             Some(()) = receivers.retention_purge.recv() => {
+                if cancel.is_cancelled() { break; }
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 engine.manager.purge_requested_completed_records().await;
             }
             _ = file_scan.tick() => {
+                if cancel.is_cancelled() { break; }
                 // 完全空闲且 idle_file_scan 关闭时跳过，避免周期性唤醒 NAS 硬盘。
                 if engine.manager.should_run_idle_scan() {
                     engine.manager.spawn_file_scan();
                 }
             }
             _ = queue_schedule.tick() => {
+                if cancel.is_cancelled() { break; }
                 engine.manager.tick_queue_schedules().await;
-                engine.manager.tick_task_schedules().await;
+                if !cancel.is_cancelled() {
+                    engine.manager.tick_task_schedules().await;
+                }
             },
             _ = queue_positions.tick() => engine.manager.flush_queue_positions(),
-            _ = rss_poll.tick() => engine.manager.tick_rss_sources(),
+            _ = rss_poll.tick() => {
+                if cancel.is_cancelled() { break; }
+                engine.manager.tick_rss_sources();
+            }
             () = async {
                 if let Some(deadline) = rss_dispatch {
                     tokio::time::sleep_until(deadline).await;
                 }
-            }, if rss_dispatch.is_some() => engine.manager.tick_rss_sources(),
+            }, if rss_dispatch.is_some() => {
+                if cancel.is_cancelled() { break; }
+                engine.manager.tick_rss_sources();
+            }
             event = receive_rss_event(&mut rss_events), if rss_events.is_some() => {
+                if cancel.is_cancelled() { break; }
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 if let Some(event) = event { engine.manager.on_rss_event(event).await; }
             }
-            _ = seeding.tick() => engine.manager.tick_seeding_evaluation().await,
+            _ = seeding.tick() => {
+                if cancel.is_cancelled() { break; }
+                engine.manager.tick_seeding_evaluation().await;
+            }
             _ = seeding_upload.tick() => engine.manager.tick_seeding_upload().await,
             () = &mut db_memory_trim, if db_memory_trim_armed => {
                 db_memory_trim_armed = false;
@@ -893,38 +996,42 @@ async fn run_actor(
         }
     }
 
-    drop(redownloads);
+    cancel.cancel();
+    selections.resolve_all_for_shutdown();
     drop(redownload_timers);
-    engine.manager.shutdown().await;
+    for request in redownloads.into_values() {
+        drop(request.ack.send(Err(unsettled())));
+    }
+    reject_queued(&mut commands).await;
+    if let Err(error) = engine.manager.stop_workers(Some(receivers.done)).await {
+        tracing::error!(%error,"daemon shutdown incomplete");
+        retirement_error.get_or_init(|| error);
+    }
     match tokio::time::timeout(Duration::from_secs(5), engine.flush_task_activity()).await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(%error, "daemon task activity flush failed"),
-        Err(_) => tracing::error!("daemon task activity flush timed out"),
+        Ok(Err(error)) => {
+            tracing::error!(%error, "daemon task activity flush failed");
+            retirement_error.get_or_init(|| format!("task activity flush failed: {error:#}"));
+        }
+        Err(_) => {
+            retirement_error.get_or_init(|| "task activity flush timed out".into());
+        }
     }
-    match tokio::time::timeout(Duration::from_secs(5), engine.db.flush_speed_history()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(%error, "daemon speed history flush failed"),
-        Err(_) => tracing::error!("daemon speed history flush timed out"),
-    }
-    selections.resolve_all_for_shutdown();
+}
+
+fn not_accepted() -> ActorError {
+    ActorError::Operation("daemon is shutting down; command not accepted".into())
+}
+
+fn unsettled() -> ActorError {
+    ActorError::Operation("daemon is shutting down; accepted operation outcome unknown".into())
+}
+
+async fn reject_queued(commands: &mut mpsc::Receiver<DaemonCommand>) {
     commands.close();
-    while let Some(command) = commands.recv().await {
-        match command {
-            DaemonCommand::Execute { ack, .. } => {
-                if ack
-                    .send(Err(ActorError::Operation(
-                        "daemon is shutting down".to_owned(),
-                    )))
-                    .is_err()
-                {
-                    tracing::debug!("daemon caller disconnected during shutdown");
-                }
-            }
-            DaemonCommand::Shutdown { ack } => {
-                if ack.send(()).is_err() {
-                    tracing::debug!("daemon shutdown caller disconnected before acknowledgement");
-                }
-            }
+    while let Some(DaemonCommand { ack, .. }) = commands.recv().await {
+        if ack.send(Err(not_accepted())).is_err() {
+            tracing::debug!("daemon caller disconnected during shutdown");
         }
     }
 }
@@ -954,6 +1061,22 @@ fn reject_unsupported_maintenance(ack: oneshot::Sender<Result<ActorResult, Actor
         .is_err()
     {
         tracing::debug!("maintenance caller disconnected before unsupported-protocol rejection");
+    }
+}
+
+// Only caller-owned probes stop with the reply channel. Accepted tasks own their lifetime.
+async fn reply_to_probe(
+    mut ack: oneshot::Sender<Result<ActorResult, ActorError>>,
+    probe: impl Future<Output = ActorResult>,
+) {
+    tokio::select! {
+        biased;
+        () = ack.closed() => (),
+        result = probe => {
+            if ack.send(Ok(result)).is_err() {
+                tracing::debug!("probe caller disconnected before result");
+            }
+        }
     }
 }
 
@@ -1260,32 +1383,26 @@ async fn dispatch_operation(
         }
         ActorOperation::LinkProbe { url } => {
             let future = engine.manager.link_probe_future(url);
-            tokio::spawn(async move {
-                let result = link_probe_to_dto(future.await);
-                if ack.send(Ok(ActorResult::LinkProbe(result))).is_err() {
-                    tracing::debug!("link probe caller disconnected before result");
-                }
-            });
+            tokio::spawn(reply_to_probe(ack, async move {
+                ActorResult::LinkProbe(link_probe_to_dto(future.await))
+            }));
         }
         ActorOperation::MeasureRoutes { request } => {
-            match engine.manager.measure_routes_future(request).await {
+            let mut ack = ack;
+            let prepared = tokio::select! {
+                biased;
+                () = ack.closed() => return,
+                result = engine.manager.measure_routes_future(request) => result,
+            };
+            match prepared {
                 Ok(future) => {
                     // 测量最长数分钟且不再读写引擎状态，不能占用 actor 循环；调用方断开
                     // （RPC 取消、AI 执行被取消）即停止，不再继续消耗流量。
-                    let mut ack = ack;
-                    tokio::spawn(async move {
-                        let report = tokio::select! {
-                            report = future => report,
-                            () = ack.closed() => {
-                                tracing::debug!("route measurement caller disconnected; measurement stopped");
-                                return;
-                            }
-                        };
-                        let result = fluxdown_engine_protocol::net_measure_to_dto(report);
-                        if ack.send(Ok(ActorResult::NetMeasure(result))).is_err() {
-                            tracing::debug!("route measurement caller disconnected before result");
-                        }
-                    });
+                    tokio::spawn(reply_to_probe(ack, async move {
+                        ActorResult::NetMeasure(fluxdown_engine_protocol::net_measure_to_dto(
+                            future.await,
+                        ))
+                    }));
                 }
                 Err(error) => {
                     if ack.send(Err(measure_error(error))).is_err() {
@@ -1469,6 +1586,8 @@ async fn execute_operation(
         ActorOperation::CreateTask {
             request,
             mut torrent_file_bytes,
+            torrent_source,
+            torrent_blob_id,
             hint_file_size,
             hls_hint,
             name_hint,
@@ -1496,50 +1615,78 @@ async fn execute_operation(
                 ));
             }
             let save_dir = resolve_save_dir(&engine.db, request.save_dir).await?;
-            let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
+            let queue_id = if torrent_source.is_some() && request.queue_id.is_empty() {
+                request.queue_id
+            } else {
+                resolve_queue_id(&engine.db, request.queue_id).await?
+            };
+            let spec = NewTaskSpec {
+                url: request.url,
+                save_dir,
+                file_name: request.file_name,
+                segments: request.segments,
+                cookies: request.cookies,
+                referrer: request.referrer,
+                hint_file_size,
+                hls_hint,
+                name_hint,
+                name_is_hint,
+                browser_source: browser_source.and_then(|source| {
+                    fluxdown_engine::task_edit::BrowserSource::from_urls(
+                        source.page_url.as_deref(),
+                        source.first_url.as_deref(),
+                    )
+                }),
+                torrent_file_bytes,
+                proxy_url: request.proxy_url,
+                user_agent: request.user_agent,
+                queue_id,
+                checksum: request.checksum,
+                ignore_tls_errors: request.ignore_tls_errors,
+                extra_headers: request.headers.unwrap_or_default(),
+                method: request.method,
+                body: request
+                    .body
+                    .map(fluxdown_engine_protocol::request_body_to_engine),
+                audio_url: request.audio_url,
+                start_paused: request.start_paused,
+                http_user: request.http_user,
+                http_password: request.http_password,
+                save_site_auth: request.save_site_auth,
+                unattended_selection: unattended,
+                fresh_download,
+                category_route: category_route
+                    .map(fluxdown_engine_protocol::category_route_to_engine),
+                ..Default::default()
+            };
+            if let Some(source) = torrent_source {
+                return engine
+                    .manager
+                    .create_from_artifact(spec, &source)
+                    .await
+                    .map(ActorResult::Created)
+                    .map_err(|error| match error {
+                        fluxdown_engine::db::DbError::Io(_) => {
+                            ActorError::Conflict("torrent source no longer available".into())
+                        }
+                        other => ActorError::Operation(format!("create from torrent: {other:#}")),
+                    });
+            }
+            if let Some(blob_id) = torrent_blob_id {
+                return engine
+                    .manager
+                    .create_from_attachment(spec, &blob_id)
+                    .await
+                    .map(ActorResult::Created)
+                    .map_err(|error| {
+                        ActorError::Operation(format!("torrent attachment: {error:#}"))
+                    });
+            }
             let (task_id, inserted) = engine
                 .manager
-                .create_task_with_receipt(NewTaskSpec {
-                    url: request.url,
-                    save_dir,
-                    file_name: request.file_name,
-                    segments: request.segments,
-                    cookies: request.cookies,
-                    referrer: request.referrer,
-                    hint_file_size,
-                    hls_hint,
-                    name_hint,
-                    name_is_hint,
-                    browser_source: browser_source.and_then(|source| {
-                        fluxdown_engine::task_edit::BrowserSource::from_urls(
-                            source.page_url.as_deref(),
-                            source.first_url.as_deref(),
-                        )
-                    }),
-                    torrent_file_bytes,
-                    proxy_url: request.proxy_url,
-                    user_agent: request.user_agent,
-                    queue_id,
-                    checksum: request.checksum,
-                    ignore_tls_errors: request.ignore_tls_errors,
-                    extra_headers: request.headers.unwrap_or_default(),
-                    method: request.method,
-                    body: request
-                        .body
-                        .map(fluxdown_engine_protocol::request_body_to_engine),
-                    audio_url: request.audio_url,
-                    start_paused: request.start_paused,
-                    http_user: request.http_user,
-                    http_password: request.http_password,
-                    save_site_auth: request.save_site_auth,
-                    unattended_selection: unattended,
-                    fresh_download,
-                    category_route: category_route
-                        .map(fluxdown_engine_protocol::category_route_to_engine),
-                    ..Default::default()
-                })
+                .admit_single_task(spec)
                 .await
-                .ok_or_else(|| ActorError::Operation("failed to persist task".to_owned()))?;
+                .map_err(|error| ActorError::Operation(format!("create task: {error:#}")))?;
             return Ok(if inserted {
                 ActorResult::Created(task_id)
             } else {
@@ -1605,24 +1752,24 @@ async fn execute_operation(
             return Ok(ActorResult::Unit);
         }
         ActorOperation::SeedLocal {
-            path,
-            torrent_bytes,
+            #[cfg(feature = "bt")]
+            prepared,
             options,
         } => {
             #[cfg(feature = "bt")]
             {
-                use fluxdown_engine::bt_local_seed::{LocalSeedError, plan_local_seed};
+                use fluxdown_engine::bt_local_seed::LocalSeedError;
                 let local_error = |error: LocalSeedError| match error {
                     LocalSeedError::InvalidArgument(message) => {
                         ActorError::InvalidArgument(message)
                     }
                     LocalSeedError::Operation(message) => ActorError::Operation(message),
-                    error @ LocalSeedError::Duplicate { .. } => {
+                    error @ (LocalSeedError::Duplicate { .. }
+                    | LocalSeedError::OutputUnconfirmed(_)) => {
                         ActorError::Operation(error.to_string())
                     }
                 };
-                let plan = plan_local_seed(std::path::Path::new(&path), torrent_bytes)
-                    .map_err(local_error)?;
+                let plan = prepared.into_plan().await.map_err(local_error)?;
                 let queue_id = resolve_queue_id(&engine.db, String::new()).await?;
                 let created = engine
                     .manager
@@ -1658,7 +1805,7 @@ async fn execute_operation(
             }
             #[cfg(not(feature = "bt"))]
             {
-                let _ = (path, torrent_bytes, options);
+                let _ = options;
                 return Err(ActorError::InvalidArgument(
                     UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
                 ));
@@ -1870,7 +2017,8 @@ async fn execute_operation(
                         LocalSeedError::InvalidArgument(message) => {
                             ActorError::InvalidArgument(message)
                         }
-                        error @ LocalSeedError::Duplicate { .. } => {
+                        error @ (LocalSeedError::Duplicate { .. }
+                        | LocalSeedError::OutputUnconfirmed(_)) => {
                             ActorError::Operation(error.to_string())
                         }
                         LocalSeedError::Operation(message) => ActorError::Operation(message),
@@ -1900,48 +2048,78 @@ async fn execute_operation(
             items,
             category_route,
         } => {
-            let common = *common;
-            let save_dir = resolve_save_dir(&engine.db, common.save_dir).await?;
-            let queue_id = resolve_queue_id(&engine.db, common.queue_id).await?;
-            let extra_headers = common.headers.unwrap_or_default();
-            let engine_route =
-                category_route.map(fluxdown_engine_protocol::category_route_to_engine);
-            let specs = items
-                .into_iter()
-                .map(|item| NewTaskSpec {
-                    url: item.url,
-                    save_dir: save_dir.clone(),
-                    file_name: item.file_name,
-                    name_hint: item.name_hint.unwrap_or_default(),
-                    name_is_hint: item.name_is_hint,
-                    segments: common.segments,
-                    cookies: common.cookies.clone(),
-                    referrer: common.referrer.clone(),
-                    proxy_url: common.proxy_url.clone(),
-                    user_agent: common.user_agent.clone(),
-                    queue_id: queue_id.clone(),
-                    checksum: item.checksum,
-                    hls_hint: item.hls_hint,
-                    ignore_tls_errors: common.ignore_tls_errors,
-                    extra_headers: extra_headers.clone(),
-                    start_paused: common.start_paused,
-                    http_user: common.http_user.clone(),
-                    http_password: common.http_password.clone(),
-                    save_site_auth: common.save_site_auth,
-                    category_route: engine_route.clone(),
-                    ..Default::default()
-                })
-                .collect();
+            let db = &engine.db;
+            let prepare = async move {
+                let common = *common;
+                let save_dir = resolve_save_dir(db, common.save_dir).await?;
+                let queue_id = resolve_queue_id(db, common.queue_id).await?;
+                let extra_headers = common.headers.unwrap_or_default();
+                let engine_route =
+                    category_route.map(fluxdown_engine_protocol::category_route_to_engine);
+                let specs = items
+                    .into_iter()
+                    .map(|item| NewTaskSpec {
+                        url: item.url,
+                        save_dir: save_dir.clone(),
+                        file_name: item.file_name,
+                        name_hint: item.name_hint.unwrap_or_default(),
+                        name_is_hint: item.name_is_hint,
+                        segments: common.segments,
+                        cookies: common.cookies.clone(),
+                        referrer: common.referrer.clone(),
+                        proxy_url: common.proxy_url.clone(),
+                        user_agent: common.user_agent.clone(),
+                        queue_id: queue_id.clone(),
+                        checksum: item.checksum,
+                        hls_hint: item.hls_hint,
+                        ignore_tls_errors: common.ignore_tls_errors,
+                        extra_headers: extra_headers.clone(),
+                        start_paused: common.start_paused,
+                        http_user: common.http_user.clone(),
+                        http_password: common.http_password.clone(),
+                        save_site_auth: common.save_site_auth,
+                        category_route: engine_route.clone(),
+                        ..Default::default()
+                    })
+                    .collect();
+                Ok(specs)
+            };
             let outcomes = engine
                 .manager
-                .create_tasks_batch(&batch_id, specs)
-                .await
-                .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
+                .create_batch_after_lookup(&batch_id, prepare, |error| {
+                    ActorError::Operation(format!("{error:#}"))
+                })
+                .await?;
             return Ok(ActorResult::CreatedMany(
                 outcomes.into_iter().map(create_task_outcome).collect(),
             ));
         }
         ActorOperation::PauseTask { task_id } => engine.manager.pause_task(&task_id).await,
+        #[cfg(feature = "plugins")]
+        ActorOperation::IgnorePluginRetry { task_id, expected } => {
+            // A queued detach must not pick up a newer failure after a source edit.
+            if engine
+                .db
+                .redownload_fence(&task_id)
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?
+                != expected
+            {
+                return Err(ActorError::TaskStateConflict(
+                    "resolver retry source changed".into(),
+                ));
+            }
+            let accepted = engine
+                .manager
+                .ignore_plugin_retry(&task_id)
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
+            if !accepted {
+                return Err(ActorError::TaskStateConflict(
+                    "task is not eligible for retry without its resolver".into(),
+                ));
+            }
+        }
         ActorOperation::ResumeTask { task_id } => {
             // BT 被禁用时恢复 BT 任务会被引擎静默拒绝（任务保持原状）；
             // 在此显式回报原因，客户端才不会收到无信息的 `ok`。
@@ -1974,6 +2152,9 @@ async fn execute_operation(
             .rename_task(&task_id, &file_name)
             .await
             .map_err(|error| match error.as_str() {
+                fluxdown_engine::download_manager::PRODUCT_AUTHORITY_REQUIRED => {
+                    ActorError::ProductAuthorityRequired(error)
+                }
                 "file-clear-pending" => ActorError::TaskFileClearPending,
                 _ => ActorError::Operation(error),
             })?,
@@ -2099,6 +2280,19 @@ async fn execute_operation(
             // 引擎只改库与会话、不推事件：补一次快照让客户端看到新的开关。
             engine.manager.send_tasks_snapshot().await;
         }
+        ActorOperation::RemoveTaskResult {
+            task_id,
+            operation,
+            status,
+            revision,
+        } => {
+            engine
+                .manager
+                .remove_task_result_with_id(&task_id, status, revision, operation)
+                .await
+                .map_err(|error| ActorError::Operation(error.to_string()))?;
+            engine.manager.send_tasks_snapshot().await;
+        }
         ActorOperation::DeleteTask {
             task_id,
             delete_files,
@@ -2118,7 +2312,20 @@ async fn execute_operation(
         ActorOperation::RestartMissingFile {
             task_id,
             recreate_if_present,
+            expected,
         } => {
+            if let Some(prior) = expected
+                && engine
+                    .db
+                    .redownload_fence(&task_id)
+                    .await
+                    .map_err(|error| ActorError::Operation(format!("{error:#}")))?
+                    != Some(prior)
+            {
+                return Err(ActorError::TaskStateConflict(
+                    "redownload projection changed".into(),
+                ));
+            }
             if recreate_if_present {
                 let restarted = engine
                     .manager
@@ -2164,6 +2371,9 @@ async fn execute_operation(
                 return Err(ActorError::InvalidArgument(BT_DISABLED_MESSAGE.to_owned()));
             }
             engine.manager.batch_resume(&ids).await;
+            if engine.manager.host_stopping() {
+                return Err(unsettled());
+            }
         }
         ActorOperation::DeleteTasks {
             task_ids,
@@ -2252,29 +2462,50 @@ async fn execute_operation(
                 .await
         }
         ActorOperation::DeleteQueue { queue_id } => {
-            engine.manager.delete_queue(queue_id).await;
-            repair_default_queue(engine, events).await;
+            if let Some(config) = engine
+                .manager
+                .delete_queue(queue_id)
+                .await
+                .map_err(queue_error)?
+            {
+                publish_public_config(&config, events);
+            }
         }
-        ActorOperation::StartQueue { queue_id } => engine.manager.start_queue(queue_id).await,
-        ActorOperation::StopQueue { queue_id } => engine.manager.stop_queue(queue_id).await,
+        ActorOperation::StartQueue { queue_id } => engine
+            .manager
+            .start_queue(queue_id)
+            .await
+            .map_err(queue_error)?,
+        ActorOperation::StopQueue { queue_id } => engine
+            .manager
+            .stop_queue(queue_id)
+            .await
+            .map_err(queue_error)?,
         ActorOperation::SetQueueSchedule {
             queue_id,
             enabled,
             start_time,
             stop_time,
             days,
-        } => {
-            engine
-                .manager
-                .set_queue_schedule(queue_id, enabled, start_time, stop_time, days)
-                .await
-        }
-        ActorOperation::ReorderQueue { queue_id, task_ids } => {
-            engine.manager.reorder_queue_tasks(queue_id, task_ids).await
-        }
-        ActorOperation::MoveToQueue { task_id, queue_id } => {
-            engine.manager.move_task_to_queue(task_id, queue_id).await
-        }
+        } => engine
+            .manager
+            .set_queue_schedule(queue_id, enabled, start_time, stop_time, days)
+            .await
+            .map_err(queue_error)?,
+        ActorOperation::ReorderQueue {
+            queue_id,
+            task_ids,
+            scope,
+        } => engine
+            .manager
+            .reorder_queue_tasks(queue_id, task_ids, scope)
+            .await
+            .map_err(queue_error)?,
+        ActorOperation::MoveToQueue { task_id, queue_id } => engine
+            .manager
+            .move_task_to_queue(task_id, queue_id)
+            .await
+            .map_err(ActorError::Operation)?,
         ActorOperation::Boost { task_id } => engine
             .manager
             .set_priority_task(task_id)
@@ -2287,13 +2518,8 @@ async fn execute_operation(
             let snapshot = patch_config(engine, events, expected_revision, values).await?;
             return Ok(ActorResult::Config(snapshot));
         }
-        ActorOperation::SetThrottleOverride {
-            download_limit_bytes,
-            upload_limit_bytes,
-        } => {
-            engine
-                .manager
-                .set_throttle_override(download_limit_bytes, upload_limit_bytes);
+        ActorOperation::SetThrottleOverride(target) => {
+            target.install(|down, up| engine.manager.set_throttle_override(down, up));
         }
         ActorOperation::ClearConnPolicy => {
             return Ok(ActorResult::ConnPolicy(
@@ -2364,9 +2590,9 @@ async fn execute_operation(
             spec.queue_id = resolve_queue_id(&engine.db, spec.queue_id).await?;
             let created = engine
                 .manager
-                .create_task_group(spec)
+                .admit_task_group(spec)
                 .await
-                .ok_or_else(|| ActorError::Operation("failed to persist group".to_owned()))?;
+                .map_err(|error| ActorError::Operation(format!("create group: {error:#}")))?;
             return Ok(ActorResult::GroupCreated(created));
         }
         ActorOperation::PauseGroup { group_id } => engine.manager.pause_group(&group_id).await,
@@ -2469,11 +2695,20 @@ async fn execute_operation(
             ));
         }
         ActorOperation::WebhookDeliveries => {
-            return Ok(ActorResult::WebhookDeliveries(engine.webhook_deliveries()));
+            let deliveries = engine
+                .manager
+                .webhook()
+                .confirmed_deliveries()
+                .await
+                .map_err(ActorError::Operation)?;
+            return Ok(ActorResult::WebhookDeliveries(deliveries));
         }
-        ActorOperation::WebhookClear => {
-            engine.clear_webhook_deliveries().await;
-            events.publish(fluxdown_protocol::DaemonEvent::WebhooksCleared);
+        ActorOperation::WebhookHistory { subject, command } => {
+            return engine
+                .webhook_history_command(&subject, command)
+                .await
+                .map(ActorResult::WebhookHistory)
+                .map_err(ActorError::Operation);
         }
         ActorOperation::WebhookSimulate => {
             return Ok(ActorResult::WebhookSimulation(
@@ -2597,25 +2832,6 @@ async fn publish_subscription_config(engine: &Engine, events: &crate::event_hub:
         Ok(all) => publish_public_config(&all, events),
         Err(error) => {
             tracing::warn!(%error, "config read failed after subscription refresh; clients keep the previous snapshot");
-        }
-    }
-}
-
-/// 删除队列后把悬空的 `default_queue_id` 改回主队列并广播新配置（revision 随之推进）。
-/// 失败只记日志：队列已删除，新建任务仍由 [`resolve_queue_id`] 回退主队列，下次启动会再修一次。
-async fn repair_default_queue(engine: &Engine, events: &crate::event_hub::DaemonEventHub) {
-    match engine.db.repair_default_queue().await {
-        Ok(Some(_)) => {}
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%error, "default queue repair failed after queue deletion");
-            return;
-        }
-    }
-    match engine.db.get_all_config().await {
-        Ok(all) => publish_public_config(&all, events),
-        Err(error) => {
-            tracing::warn!(%error, "config read failed after default queue repair; clients keep the previous snapshot");
         }
     }
 }
@@ -3754,7 +3970,17 @@ async fn resolve_queue_id(
     requested: String,
 ) -> Result<String, ActorError> {
     if !requested.is_empty() {
-        return Ok(requested);
+        if fluxdown_engine::model::is_builtin_queue(&requested)
+            || db
+                .load_all_queues()
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?
+                .iter()
+                .any(|queue| queue.queue_id == requested)
+        {
+            return Ok(requested);
+        }
+        return Err(ActorError::InvalidArgument("queue no longer exists".into()));
     }
     let Some(preferred) = db
         .get_config("default_queue_id")
@@ -3781,7 +4007,9 @@ pub(crate) async fn resolve_save_dir(
     db: &fluxdown_engine::db::Db,
     requested: String,
 ) -> Result<String, ActorError> {
-    if !requested.trim().is_empty() {
+    if !requested.is_empty() {
+        fluxdown_engine::category_route::validate_directory(&requested)
+            .map_err(ActorError::InvalidArgument)?;
         return Ok(requested);
     }
     let configured = db
@@ -3789,11 +4017,16 @@ pub(crate) async fn resolve_save_dir(
         .await
         .map_err(|error| ActorError::Operation(format!("{error:#}")))?
         .unwrap_or_default();
-    if configured.trim().is_empty() {
-        Ok(fluxdown_engine::user_dirs::download_dir_or_cwd())
+    let destination = if configured.is_empty() {
+        fluxdown_engine::user_dirs::download_dir()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .ok_or_else(|| ActorError::InvalidArgument("saveDir".to_owned()))?
     } else {
-        Ok(configured)
-    }
+        configured
+    };
+    fluxdown_engine::category_route::validate_directory(&destination)
+        .map_err(ActorError::InvalidArgument)?;
+    Ok(destination)
 }
 
 /// 引擎单项建任务结果 → wire 结果。逐项拒绝都是参数问题（`InvalidArgument`），
@@ -3813,6 +4046,8 @@ fn create_task_outcome(outcome: BatchItemOutcome) -> CreateTaskOutcome {
                 | CreateRejection::InvalidThunderLink(_) => "url",
                 CreateRejection::InvalidChecksum(_) => "checksum",
                 CreateRejection::InvalidHeaders(_) => "headers",
+                CreateRejection::InvalidBody(_) => "body",
+                CreateRejection::InvalidDirectory(_) => "saveDir",
             };
             CreateTaskOutcome {
                 task_id: None,
@@ -4068,6 +4303,12 @@ fn batch_delete_result(
     >,
 ) -> Result<usize, ActorError> {
     match result {
+        Ok(outcome) if outcome.product_authority_required => {
+            Err(ActorError::ProductAuthorityRequired(format!(
+                "{} deleted, {} kept, {} shared outputs not removed; exclusive file access required",
+                outcome.deleted, outcome.failed, outcome.shared_outputs_failed
+            )))
+        }
         Ok(outcome) if outcome.shared_outputs_failed > 0 => Err(ActorError::Operation(format!(
             "{} task record(s) deleted, {} task(s) kept, and {} shared output(s) could not be removed",
             outcome.deleted, outcome.failed, outcome.shared_outputs_failed
@@ -4088,6 +4329,9 @@ fn batch_delete_result(
 fn delete_task_error(error: fluxdown_engine::download_manager::DeleteTaskError) -> ActorError {
     use fluxdown_engine::download_manager::DeleteTaskError;
     match &error {
+        DeleteTaskError::Cleanup(_) if error.product_authority_required() => {
+            ActorError::ProductAuthorityRequired(format!("task kept: {error}"))
+        }
         DeleteTaskError::Cleanup(_) => ActorError::TaskFilesKept {
             in_use: error.is_file_in_use(),
             message: format!("task kept: {error}"),
@@ -4105,11 +4349,15 @@ fn restart_file_error(error: fluxdown_engine::downloader::DownloadError) -> Acto
     }
 }
 
-/// 设优先下载被拒 → 操作结果：已完成 / 失败任务回报状态冲突，客户端据此提示。
+fn queue_error(error: fluxdown_engine::db::DbError) -> ActorError {
+    ActorError::Operation(format!("{error:#}"))
+}
+
+/// 优先任务已结束或因停队无法启动时，向客户端回报状态冲突。
 fn boost_error(error: BoostError) -> ActorError {
     match error {
         BoostError::NotFound => ActorError::NotFound,
-        BoostError::Completed | BoostError::Ended => {
+        BoostError::Completed | BoostError::Ended | BoostError::QueueStopped => {
             ActorError::TaskStateConflict(error.to_string())
         }
         BoostError::Db(error) => ActorError::Operation(format!("{error:#}")),
@@ -4179,6 +4427,43 @@ mod tests {
         pause_all_task_ids, resolve_queue_id, save_site_auth,
     };
 
+    #[tokio::test]
+    async fn shutdown_rejects_waiting_and_buffered_commands_before_drain() {
+        let (actor, mut commands) = super::DaemonActorHandle::test_channel();
+        let operation = || ActorOperation::ResumeTasks {
+            task_ids: vec!["a".into()],
+        };
+        let (ack, response) = tokio::sync::oneshot::channel();
+        assert!(
+            actor
+                .commands
+                .try_send(super::DaemonCommand {
+                    operation: operation(),
+                    ack,
+                })
+                .is_ok()
+        );
+        let blocked = actor.execute(operation());
+        tokio::pin!(blocked);
+        tokio::select! {
+            biased;
+            _ = &mut blocked => panic!("full command queue must wait"),
+            () = tokio::task::yield_now() => {}
+        }
+        actor.stop.cancel();
+        let refused = |error| {
+            matches!(error, Err(super::ActorCallError::Operation(
+            ActorError::Operation(ref message))) if message.contains("not accepted"))
+        };
+        assert!(refused(blocked.await));
+        super::reject_queued(&mut commands).await;
+        assert!(
+            matches!(response.await, Ok(Err(ActorError::Operation(message))) if message.contains("not accepted"))
+        );
+        assert!(refused(actor.execute(operation()).await));
+        assert!(commands.is_empty());
+    }
+
     async fn open_db() -> (fluxdown_engine::db::Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "fluxdown_daemon_actor_{}_{}",
@@ -4195,6 +4480,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_destination_never_reinterprets_an_unbound_root() {
+        let (db, dir) = open_db().await;
+        let absolute = dir.to_str().unwrap();
+        db.set_config("default_save_dir", absolute).await.unwrap();
+        for invalid in ["   ", "relative", "../other"] {
+            assert!(matches!(
+                super::resolve_save_dir(&db, invalid.into()).await,
+                Err(ActorError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(
+            super::resolve_save_dir(&db, String::new()).await.unwrap(),
+            absolute
+        );
+        for old in ["old-relative", "   "] {
+            db.set_config("default_save_dir", old).await.unwrap();
+            assert!(matches!(
+                super::resolve_save_dir(&db, String::new()).await,
+                Err(ActorError::InvalidArgument(_))
+            ));
+            assert_eq!(
+                super::resolve_save_dir(&db, absolute.into()).await.unwrap(),
+                absolute
+            );
+        }
+        db.close().await;
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn rss_actor_releases_a_site_and_wakes_its_backlog_after_cooldown() {
         use std::sync::Arc;
         use std::time::Duration;
@@ -4204,7 +4519,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (_, dir) = open_db().await;
+        let (db, dir) = open_db().await;
+        db.close().await;
+        drop(db);
         let dir_text = dir.to_string_lossy().into_owned();
         let mut engine = fluxdown_engine::Engine::new(
             fluxdown_engine::EngineConfig {
@@ -4244,7 +4561,7 @@ mod tests {
         let receivers = crate::runtime::take_engine_receivers(&mut engine).unwrap();
         let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
         let selections = crate::selection::DaemonSelection::new(events.clone());
-        let (actor, task) =
+        let (actor, task, _startup) =
             super::spawn_actor(engine, receivers, selections, events, Default::default());
 
         let (first, _) = timeout(Duration::from_secs(5), listener.accept())
@@ -4290,17 +4607,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoned_probe_never_starts_or_keeps_a_pending_request_alive() {
+        for started in [false, true] {
+            let (ack, caller) = tokio::sync::oneshot::channel();
+            let (opened, observed) = tokio::sync::oneshot::channel();
+            let (guard, released) = tokio::sync::oneshot::channel::<()>();
+            let reply = super::reply_to_probe(ack, async move {
+                let _guard = guard;
+                opened.send(()).unwrap();
+                std::future::pending().await
+            });
+            if started {
+                let worker = tokio::spawn(reply);
+                observed.await.unwrap();
+                drop(caller);
+                tokio::time::timeout(std::time::Duration::from_secs(1), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                drop(caller);
+                reply.await;
+                assert!(observed.await.is_err());
+            }
+            assert!(released.await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn default_queue_applies_only_to_unspecified_and_existing_queues() {
         let (db, dir) = open_db().await;
         db.init_default_config("/tmp").await.expect("seed config");
         db.seed_builtin_queues().await.expect("seed queues");
 
-        assert_eq!(
-            resolve_queue_id(&db, "explicit".to_owned())
-                .await
-                .expect("explicit passthrough"),
-            "explicit"
-        );
+        assert!(matches!(
+            resolve_queue_id(&db, "explicit".to_owned()).await,
+            Err(ActorError::InvalidArgument(_))
+        ));
         assert_eq!(
             resolve_queue_id(&db, String::new())
                 .await
@@ -4342,7 +4685,9 @@ mod tests {
     /// 删除其他队列不动配置。
     #[tokio::test]
     async fn deleting_the_default_queue_resets_the_setting_and_publishes_it() {
-        let (_, dir) = open_db().await;
+        let (db, dir) = open_db().await;
+        db.close().await;
+        drop(db);
         let dir_text = dir.to_string_lossy().into_owned();
         let mut engine = fluxdown_engine::Engine::new(
             fluxdown_engine::EngineConfig {
@@ -4380,10 +4725,82 @@ mod tests {
             queue_id: queue_id.to_owned(),
         };
         let published = || events.inspect(|snapshot| snapshot.config.clone());
+        engine
+            .db
+            .insert_task(
+                "member",
+                "https://example.org/file",
+                "file",
+                "/tmp",
+                1,
+                0,
+                "",
+                "chosen",
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let move_to = |queue_id: &str| ActorOperation::MoveToQueue {
+            task_id: "member".into(),
+            queue_id: queue_id.into(),
+        };
+        execute_operation(move_to("other"), &mut engine, &events)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine
+                .db
+                .load_task_by_id("member")
+                .await
+                .unwrap()
+                .unwrap()
+                .queue_id,
+            "other"
+        );
 
         execute_operation(delete("other"), &mut engine, &events)
             .await
             .expect("delete unrelated queue");
+        for operation in [
+            ActorOperation::StartQueue {
+                queue_id: "other".into(),
+            },
+            ActorOperation::StopQueue {
+                queue_id: "other".into(),
+            },
+            ActorOperation::SetQueueSchedule {
+                queue_id: "other".into(),
+                enabled: true,
+                start_time: "08:00".into(),
+                stop_time: String::new(),
+                days: 127,
+            },
+            ActorOperation::ReorderQueue {
+                queue_id: "other".into(),
+                task_ids: vec!["member".into()],
+                scope: fluxdown_engine::db::QueueOrderScope::AllPending,
+            },
+        ] {
+            assert!(matches!(
+                execute_operation(operation, &mut engine, &events).await,
+                Err(ActorError::Operation(_))
+            ));
+        }
+        assert!(matches!(
+            execute_operation(move_to("other"), &mut engine, &events).await,
+            Err(ActorError::Operation(_))
+        ));
+        assert_eq!(
+            engine
+                .db
+                .load_task_by_id("member")
+                .await
+                .unwrap()
+                .unwrap()
+                .queue_id,
+            fluxdown_engine::model::MAIN_QUEUE_ID
+        );
         assert_eq!(
             engine
                 .db
@@ -4394,6 +4811,32 @@ mod tests {
             Some("chosen")
         );
         assert_eq!(published().revision, 0, "nothing to publish");
+
+        engine
+            .db
+            .set_config("daemon_config_revision", &u64::MAX.to_string())
+            .await
+            .unwrap();
+        assert!(
+            execute_operation(delete("chosen"), &mut engine, &events)
+                .await
+                .is_err()
+        );
+        assert_eq!(published().revision, 0);
+        assert!(
+            engine
+                .db
+                .load_all_queues()
+                .await
+                .unwrap()
+                .iter()
+                .any(|q| q.queue_id == "chosen")
+        );
+        engine
+            .db
+            .delete_config("daemon_config_revision")
+            .await
+            .unwrap();
 
         execute_operation(delete("chosen"), &mut engine, &events)
             .await
@@ -4675,6 +5118,8 @@ mod tests {
                 serde_json::from_value(serde_json::json!({ "url": url })).expect("create request"),
             ),
             torrent_file_bytes: torrent,
+            torrent_source: None,
+            torrent_blob_id: None,
             hint_file_size: 0,
             hls_hint: false,
             name_hint: String::new(),
@@ -4762,7 +5207,9 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_protocol_proxy_rejects_the_whole_patch_without_exposing_credentials() {
-        let (_, dir) = open_db().await;
+        let (db, dir) = open_db().await;
+        db.close().await;
+        drop(db);
         let dir_text = dir.to_string_lossy().into_owned();
         let mut engine = fluxdown_engine::Engine::new(
             fluxdown_engine::EngineConfig {
@@ -5311,16 +5758,81 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_redownload_timeout_retains_task_and_files() {
-        desktop_redownload_while_worker_is_finishing(false).await;
+        desktop_redownload_while_worker_is_finishing(false, false).await;
     }
 
     #[tokio::test]
     async fn desktop_redownload_restarts_missing_file_after_worker_stops() {
-        desktop_redownload_while_worker_is_finishing(true).await;
+        desktop_redownload_while_worker_is_finishing(true, false).await;
     }
 
     #[tokio::test]
-    async fn desktop_redownload_keeps_shared_file_owned_by_another_task() {
+    async fn desktop_redownload_rejects_queue_round_trip_during_retirement() {
+        desktop_redownload_while_worker_is_finishing(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn webhook_clear_publishes_only_after_the_current_generation_commits()
+    -> Result<(), &'static str> {
+        use fluxdown_protocol::{DaemonEvent, ServiceEvent};
+
+        let (mut engine, dir, _) = isolated_retry_engine().await;
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let mut frames = events.subscribe();
+        engine.manager.webhook().set_sink(std::sync::Arc::new(
+            crate::event_hub::DaemonEngineEventSink(events.clone()),
+        ));
+        use super::ActorResult;
+        use fluxdown_engine::webhook::{HistoryCommand as Command, HistoryReply as Reply};
+        let row = engine.test_webhook_endpoint(Default::default()).await;
+        assert!(matches!(
+            frames.try_recv().unwrap().event,
+            ServiceEvent::Daemon(DaemonEvent::WebhooksChanged(_))
+        ));
+        let operation = |subject: &str, command| ActorOperation::WebhookHistory {
+            subject: subject.into(),
+            command,
+        };
+        let prepare = Command::Prepare {
+            visible_ids: vec![row.delivery_id],
+        };
+        let ActorResult::WebhookHistory(Reply::Prepared(intent)) =
+            execute_operation(operation("uid:501", prepare), &mut engine, &events)
+                .await
+                .unwrap()
+        else {
+            return Err("expected original operation");
+        };
+        let commit = Command::Commit(intent.clone());
+        assert!(matches!(
+            execute_operation(operation("uid:502", commit.clone()), &mut engine, &events).await,
+            Ok(ActorResult::WebhookHistory(Reply::Stale))
+        ));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(engine.webhook_deliveries().len(), 1);
+        for command in [commit.clone(), Command::Resolve(intent.clone()), commit] {
+            assert!(matches!(
+                execute_operation(operation("uid:501",command), &mut engine, &events).await,
+                Ok(ActorResult::WebhookHistory(Reply::Committed(ref result))) if result == &intent
+            ));
+        }
+        assert!(matches!(
+            &frames.try_recv().unwrap().event,
+            ServiceEvent::Daemon(DaemonEvent::WebhooksCleared)
+        ));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        engine.shutdown().await.unwrap();
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+        Ok(())
+    }
+
+    async fn isolated_retry_engine() -> (fluxdown_engine::Engine, std::path::PathBuf, String) {
         use std::sync::Arc;
 
         use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
@@ -5328,7 +5840,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fluxdown_shared_{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir(&dir).await.unwrap();
         let save_dir = dir.to_string_lossy().into_owned();
-        let mut engine = Engine::new(
+        let engine = Engine::new(
             EngineConfig {
                 max_concurrent: 1,
                 speed_limit_bps: 0,
@@ -5346,6 +5858,69 @@ mod tests {
         )
         .await
         .unwrap();
+        (engine, dir, save_dir)
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn queued_resolver_detach_rejects_a_new_source() {
+        let (mut engine, dir, save_dir) = isolated_retry_engine().await;
+        let id = "failed";
+        engine
+            .db
+            .insert_task(
+                id,
+                "https://example.org/new",
+                "new",
+                &save_dir,
+                1,
+                0,
+                "",
+                "main",
+                "",
+                4,
+            )
+            .await
+            .unwrap();
+        engine
+            .db
+            .set_task_resolver(id, "new@fixture")
+            .await
+            .unwrap();
+        let (result, request) = engine.db.redownload_fence(id).await.unwrap().unwrap();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        for expected in [
+            None,
+            Some((result, request + 1)),
+            Some((result + 1, request)),
+        ] {
+            let reply = super::execute_operation(
+                ActorOperation::IgnorePluginRetry {
+                    task_id: id.into(),
+                    expected,
+                },
+                &mut engine,
+                &events,
+            )
+            .await;
+            assert!(matches!(
+                reply,
+                Err(super::ActorError::TaskStateConflict(_))
+            ));
+            assert_eq!(
+                engine.db.get_task_resolver(id).await.unwrap(),
+                "new@fixture"
+            );
+        }
+        engine.manager.shutdown().await;
+        engine.db.close().await;
+        drop(engine);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_redownload_keeps_shared_file_owned_by_another_task() {
+        let (mut engine, dir, save_dir) = isolated_retry_engine().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/shared.bin", listener.local_addr().unwrap());
         let original = dir.join("shared.bin");
@@ -5363,10 +5938,46 @@ mod tests {
             .await
             .unwrap();
         let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let (result_revision, request_revision) = engine
+            .db
+            .redownload_fence("duplicate")
+            .await
+            .unwrap()
+            .unwrap();
+        for stale in [
+            (result_revision + 1, request_revision),
+            (result_revision, request_revision + 1),
+        ] {
+            let result = super::execute_operation(
+                ActorOperation::RestartMissingFile {
+                    task_id: "duplicate".into(),
+                    recreate_if_present: true,
+                    expected: Some(stale),
+                },
+                &mut engine,
+                &events,
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(super::ActorError::TaskStateConflict(_))
+            ));
+            assert_eq!(
+                engine
+                    .db
+                    .load_task_by_id("duplicate")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                3
+            );
+        }
         let result = super::execute_operation(
             ActorOperation::RestartMissingFile {
                 task_id: "duplicate".into(),
                 recreate_if_present: true,
+                expected: Some((result_revision, request_revision)),
             },
             &mut engine,
             &events,
@@ -5392,7 +6003,7 @@ mod tests {
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
-    async fn desktop_redownload_while_worker_is_finishing(worker_finishes: bool) {
+    async fn desktop_redownload_while_worker_is_finishing(worker_finishes: bool, requeue: bool) {
         use std::{sync::Arc, time::Duration};
 
         use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
@@ -5436,45 +6047,24 @@ mod tests {
                 url: format!("http://{address}/sample.bin"),
                 file_name: "sample.bin".into(),
                 save_dir,
-                hint_file_size: 5,
+                hint_file_size: if worker_finishes { 5 } else { 10 },
                 segments: 1,
+                start_paused: true,
                 ..Default::default()
             })
             .await
             .expect("start task");
-        let mut socket = tokio::time::timeout(Duration::from_secs(5), async {
-            let (mut socket, _) = listener.accept().await.expect("accept download");
-            assert!(socket.read_u8().await.is_ok(), "download sent a request");
-            socket
-        })
-        .await
-        .expect("worker reached the test server");
-        // Model a terminal state published while that generation still owns its
-        // worker. Keep the HTTP connection open without sending response headers.
+        // Seed the previous attempt before dispatch. Only the real worker can
+        // publish its result. Withhold its permit until after the RPC arrives.
         let partial = dir.join("sample.bin.fdownloading");
-        if !worker_finishes {
-            // The stalled worker never receives data, so the earlier attempt's partial stays.
-            // A finishing worker creates its own partial on the first byte and never claims one
-            // that appeared while it waited for headers.
-            tokio::fs::write(&partial, b"saved")
-                .await
-                .expect("write partial");
-        }
         let db = engine.db.clone();
-        db.update_task_progress(&id, 5).await.expect("progress");
-        db.insert_segments(&id, &[(0, 0, 9)])
-            .await
-            .expect("checkpoint");
-        if worker_finishes {
-            db.update_task_status(&id, 3, "")
-                .await
-                .expect("completed state");
-            assert!(db.update_task_file_missing(&id, true).await.unwrap());
-        } else {
-            db.update_task_status(&id, 4, "original error")
-                .await
-                .expect("terminal state");
+        if !worker_finishes {
+            tokio::fs::write(&partial, b"saved").await.unwrap();
+            db.insert_segments(&id, &[(0, 0, 9)]).await.unwrap();
+            db.update_segment_progress(&id, 0, 5).await.unwrap();
+            db.update_task_progress(&id, 5).await.unwrap();
         }
+        engine.manager.resume_task(&id).await;
 
         let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
         let selections = crate::selection::DaemonSelection::new(events.clone());
@@ -5487,7 +6077,40 @@ mod tests {
             crate::runtime::take_engine_receivers(&mut engine).expect("engine receivers");
         let (finished_tx, finished_rx) = tokio::sync::mpsc::channel(1);
         let mut worker_done = std::mem::replace(&mut receivers.done, finished_rx);
-        let (actor, actor_task) = super::spawn_actor(
+        let done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    done = worker_done.recv() => break done.expect("terminal permit"),
+                    accepted = listener.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let mut request = [0; 4096];
+                        assert!(socket.read(&mut request).await.unwrap() > 0);
+                        let response: &[u8] = if worker_finishes {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nsaved"
+                        } else {
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        };
+                        socket.write_all(response).await.unwrap();
+                        socket.shutdown().await.unwrap();
+                    }
+                }
+            }
+        }).await.expect("real transfer reached terminal state");
+        let original = db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(
+            engine.manager.redownload_worker_generation(&id),
+            Some(done.generation)
+        );
+        assert_eq!(original.status, if worker_finishes { 3 } else { 4 });
+        if worker_finishes {
+            tokio::fs::remove_file(dir.join("sample.bin"))
+                .await
+                .unwrap();
+            assert!(db.update_task_file_missing(&id, true).await.unwrap());
+        } else {
+            assert!(!original.error_message.is_empty());
+        }
+        let (actor, actor_task, _startup) = super::spawn_actor(
             engine,
             receivers,
             selections.clone(),
@@ -5519,14 +6142,11 @@ mod tests {
                     Duration::from_secs(3),
                     actor.execute(ActorOperation::PauseTask { task_id: "other-task".into() }),
                 ).await.expect("actor stays responsive").expect("pause command");
+                if requeue {
+                    db.move_task_to_queue(&id, fluxdown_engine::model::LATER_QUEUE_ID).await.unwrap();
+                    db.move_task_to_queue(&id, &original.queue_id).await.unwrap();
+                }
                 if worker_finishes {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nsaved")
-                        .await.expect("release old worker");
-                    let done = tokio::time::timeout(Duration::from_secs(3), worker_done.recv())
-                        .await.expect("old worker finishes").expect("TaskDone");
-                    // Model the completed file disappearing before the actor handles TaskDone.
-                    tokio::fs::remove_file(dir.join("sample.bin")).await.expect("remove published file");
-                    assert!(db.update_task_file_missing(&id, true).await.unwrap());
                     finished_tx.send(done).await.expect("forward worker completion");
                 } else {
                     tokio::time::pause();
@@ -5544,7 +6164,6 @@ mod tests {
         let saved = tokio::fs::read(&partial).await;
         actor.shutdown().await.expect("shutdown actor");
         actor_task.await.expect("join actor");
-        drop(socket);
         drop(listener);
         drop(service);
         drop(db);
@@ -5553,9 +6172,20 @@ mod tests {
             eprintln!("actor redownload test directory removal failed: {error}");
         }
 
+        if requeue {
+            let RpcResponse::Failure(response) = response else {
+                panic!("an intervening queue edit must revoke the pending restart");
+            };
+            let data = response.error.data.expect("typed conflict");
+            assert_eq!(data.reason, Some(ErrorReason::TaskStateConflict));
+            let task = kept.expect("preserve original result");
+            assert_eq!(task.status, 3);
+            assert_eq!(task.queue_id, original.queue_id);
+            return;
+        }
         if worker_finishes {
             let RpcResponse::Success(response) = response else {
-                panic!("redownload must continue after the writer finishes");
+                panic!("redownload must continue after the writer finishes: {response:?}");
             };
             assert_eq!(response.result, serde_json::json!(false));
             assert_eq!(kept.expect("restart same task").task_id, id);
@@ -5571,7 +6201,7 @@ mod tests {
         assert!(!data.retryable);
         let task = kept.expect("keep original task");
         assert_eq!((task.status, task.downloaded_bytes), (4, 5));
-        assert_eq!(task.error_message, "original error");
+        assert_eq!(task.error_message, original.error_message);
         assert_eq!(saved.expect("keep original partial"), b"saved");
         assert_eq!(segments.len(), 1, "keep original checkpoint");
     }
@@ -5662,12 +6292,8 @@ mod tests {
         .await
         .unwrap();
         db.update_task_status("artifact", 3, "").await.unwrap();
-        let source = db.load_task_by_id("artifact").await.unwrap().unwrap();
-        events.publish(DaemonEvent::TaskChanged(
-            fluxdown_engine_protocol::task_info_to_dto(source),
-        ));
         let receivers = crate::runtime::take_engine_receivers(&mut engine).unwrap();
-        let (actor, actor_task) = super::spawn_actor(
+        let (actor, actor_task, startup) = super::spawn_actor(
             engine,
             receivers,
             selections.clone(),
@@ -5679,17 +6305,40 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let service = crate::service::DaemonService::new(
-            crate::service_hello("artifact-test", Vec::new()),
-            events,
-            selections.clone(),
-            blobs,
-            actor.clone(),
-            db.clone(),
-            dir.clone(),
-            #[cfg(feature = "plugins")]
-            None,
+        // Recovery repairs implicit queue membership and publishes the matching snapshot.
+        startup.await.unwrap().unwrap();
+        let host = |capabilities| {
+            crate::service::DaemonService::new(
+                crate::service_hello("artifact-test", capabilities),
+                events.clone(),
+                selections.clone(),
+                blobs.clone(),
+                actor.clone(),
+                db.clone(),
+                dir.clone(),
+                #[cfg(feature = "plugins")]
+                None,
+            )
+        };
+        let unavailable = host(Vec::new())
+            .call(
+                "artifact-test",
+                true,
+                RpcRequest::new(
+                    RequestId::Integer(0),
+                    method::DAEMON_TASK_CREATE_FROM_TORRENT,
+                    Some(json!({ "taskId": "artifact" })),
+                ),
+            )
+            .await;
+        let RpcResponse::Failure(error) = unavailable else {
+            panic!("a host without import capability must not create a task");
+        };
+        assert_eq!(
+            error.error.data.unwrap().code,
+            fluxdown_protocol::ApplicationErrorCode::Unsupported
         );
+        let service = host(crate::runtime::runtime_capabilities(true));
         let call = |method, params| {
             service.call(
                 "artifact-test",
@@ -5716,6 +6365,21 @@ mod tests {
             }),
         )
         .await;
+        if let RpcResponse::Success(response) = &imported {
+            let child = response.result["taskId"].as_str().unwrap();
+            assert_eq!(
+                db.load_task_by_id(child).await.unwrap().unwrap().queue_id,
+                fluxdown_engine::model::MAIN_QUEUE_ID
+            );
+            assert_eq!(
+                db.load_task_by_id("artifact")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .queue_id,
+                fluxdown_engine::model::MAIN_QUEUE_ID
+            );
+        }
         let selection = if matches!(&imported, RpcResponse::Success(_)) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while let Ok(frame) = frames.recv().await {
@@ -5755,6 +6419,7 @@ mod tests {
         };
         let selection = selection.expect("selection event");
         assert_eq!(imported.result["taskId"], selection.task_id);
+        assert_eq!(imported.result["created"], true);
         let SelectionKind::Bt {
             files,
             save_dir: selected_dir,
@@ -5844,8 +6509,8 @@ mod tests {
         );
         assert!(dir.join("locked.bin").join("payload").exists());
 
-        // With all references selected, shared cleanup takes place after the
-        // record transaction. A failed unlink must not claim either row survived.
+        // Selecting both references cannot turn a directory into a proven
+        // original. Reject before deleting either record.
         engine
             .db
             .insert_task(
@@ -5871,12 +6536,16 @@ mod tests {
             &events,
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(ActorError::Operation(message)) if message.contains("2 task record(s) deleted")
-        ));
+        assert!(
+            matches!(
+                &result,
+                Err(ActorError::TaskFilesKept { in_use: false, .. })
+            ),
+            "unexpected batch rejection: {:?}",
+            result.err()
+        );
         for id in ["done", "duplicate"] {
-            assert!(engine.db.load_task_by_id(id).await.unwrap().is_none());
+            assert!(engine.db.load_task_by_id(id).await.unwrap().is_some());
         }
         assert!(dir.join("locked.bin").join("payload").exists());
 
@@ -6530,6 +7199,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn accepted_download_opens_after_the_creation_wait_has_expired() {
+        use fluxdown_engine::model::LATER_QUEUE_ID;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("queued_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+        let mut engine = fluxdown_engine::Engine::new(
+            fluxdown_engine::EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: save_dir.clone(),
+                app_data_dir: save_dir.clone(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            std::sync::Arc::new(fluxdown_engine::NoopSink),
+            std::sync::Arc::new(fluxdown_engine::NoopSelection),
+        )
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        engine.manager.load_queues().await.unwrap();
+        engine
+            .manager
+            .stop_queue(LATER_QUEUE_ID.into())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let id = tokio::time::timeout_at(
+            deadline,
+            engine
+                .manager
+                .create_task(fluxdown_engine::download_manager::NewTaskSpec {
+                    url: format!("http://{}/queued.bin", listener.local_addr().unwrap()),
+                    file_name: "queued.bin".into(),
+                    queue_id: LATER_QUEUE_ID.into(),
+                    save_dir,
+                    segments: 1,
+                    start_paused: false,
+                    ..Default::default()
+                }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(tokio::time::Instant::now() > deadline);
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+        engine
+            .manager
+            .start_queue(LATER_QUEUE_ID.into())
+            .await
+            .unwrap();
+        let (connection, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let tasks = engine.db.load_all_tasks().await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task_id, id);
+        engine.manager.pause_task(&id).await;
+        drop(connection);
+        engine.shutdown().await.unwrap();
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
     /// `daemon.task.createMany`：保存目录 / 队列只解析一次，逐项拒绝映射为带字段的
     /// `InvalidArgument`，其余项照常创建；同 `batchId` 重放返回首次结果且不再建任务。
     #[tokio::test]
@@ -6623,7 +7370,11 @@ mod tests {
                 .all(|task| task.save_dir == dir_text && task.status == 2)
         );
 
-        let replay = run(&mut engine, &events, operation()).await;
+        let mut retry = operation();
+        if let ActorOperation::CreateTasks { common, .. } = &mut retry {
+            common.queue_id = "deleted-after-first-commit".into();
+        }
+        let replay = run(&mut engine, &events, retry).await;
         assert_eq!(
             replay, first,
             "the replay returns the first results verbatim"

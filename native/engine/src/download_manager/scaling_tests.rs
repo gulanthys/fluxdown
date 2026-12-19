@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -148,7 +148,7 @@ async fn fixture(max_concurrent: usize) -> (DownloadManager, PathBuf) {
 }
 
 fn occupy(manager: &mut DownloadManager, id: &str, queue_id: &str) {
-    manager.active_tasks.insert(
+    manager.runs.fixture_active().insert(
         id.to_string(),
         ActiveTaskEntry {
             hls_discard: None,
@@ -226,16 +226,19 @@ async fn pending_counts_stay_consistent_through_pause_delete_move_start_and_fini
     assert!(manager.pending_queue.counts_match_recount());
     assert_eq!(manager.pending_queue.queued_in(MAIN_QUEUE_ID), 2);
 
-    manager.move_task_to_queue(m0.clone(), slow.clone()).await;
+    manager
+        .move_task_to_queue(m0.clone(), slow.clone())
+        .await
+        .unwrap();
     assert!(manager.pending_queue.counts_match_recount());
     assert_eq!(manager.pending_queue.queued_in(&slow), 3);
     assert_eq!(manager.pending_queue.queued_in(MAIN_QUEUE_ID), 1);
 
     // 全局槽位腾空后 drain：slow 队列并发上限 1，只起 s0；其余 slow 项原位保留。
-    manager.active_tasks.clear();
+    manager.runs.fixture_active().clear();
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&s0));
-    assert!(manager.active_tasks.contains_key(&m1));
+    assert!(manager.runs.active(&s0));
+    assert!(manager.runs.active(&m1));
     assert!(manager.pending_queue.counts_match_recount());
     assert_eq!(
         ids(&manager.pending_queue),
@@ -246,16 +249,17 @@ async fn pending_counts_stay_consistent_through_pause_delete_move_start_and_fini
     assert_eq!(manager.pending_queue.queued_in(MAIN_QUEUE_ID), 0);
 
     // s0 完成（离开活跃集）：slow 队列腾出名额，m0 起跑，s2 继续等待。
-    manager.active_tasks.remove(&s0);
+    manager.runs.fixture_active().remove(&s0);
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&m0));
+    assert!(manager.runs.active(&m0));
     assert_eq!(ids(&manager.pending_queue), [s2.as_str()]);
     assert!(manager.pending_queue.counts_match_recount());
 
     // 占用集与真实占用（活跃 ∪ 排队）一致。
     manager.sync_queue_occupancy();
     let mut expected: HashSet<String> = manager
-        .active_tasks
+        .runs
+        .test_active()
         .values()
         .map(|entry| entry.queue_id.clone())
         .collect();
@@ -294,12 +298,13 @@ async fn saturated_queue_drain_leaves_the_waiting_buffer_untouched() {
     // 主队列占用者离场：m0 / m1 起跑，被 slow 上限拦住的 s0 / s1 原位保留。
     for slot in 0..4 {
         manager
-            .active_tasks
+            .runs
+            .fixture_active()
             .remove(&format!("occupied-main-{slot}"));
     }
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&m0));
-    assert!(manager.active_tasks.contains_key(&m1));
+    assert!(manager.runs.active(&m0));
+    assert!(manager.runs.active(&m1));
     assert_eq!(ids(&manager.pending_queue), [s0.as_str(), s1.as_str()]);
     assert!(manager.pending_queue.counts_match_recount());
 
@@ -310,9 +315,9 @@ async fn saturated_queue_drain_leaves_the_waiting_buffer_untouched() {
     assert_eq!(ids(&manager.pending_queue), [s0.as_str(), s1.as_str()]);
 
     // slow 名额释放：只起队首 s0，s1 继续等待。
-    manager.active_tasks.remove("occupied-slow");
+    manager.runs.fixture_active().remove("occupied-slow");
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&s0));
+    assert!(manager.runs.active(&s0));
     assert_eq!(ids(&manager.pending_queue), [s1.as_str()]);
     assert!(manager.pending_queue.counts_match_recount());
 
@@ -379,7 +384,7 @@ async fn concurrent_reservations_pick_distinct_smallest_free_names() {
     for index in 1..=40u32 {
         touch(&dir, &format!("a ({index}).bin"));
     }
-    let reserved: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    let reserved = Arc::new(super::Reservations::default());
     let mut handles = Vec::new();
     for _ in 0..24 {
         let reserved = Arc::clone(&reserved);
@@ -401,7 +406,7 @@ async fn concurrent_reservations_pick_distinct_smallest_free_names() {
     let mut reservations = Vec::new();
     for handle in handles {
         let (name, temp) = handle.await.expect("reservation task");
-        assert_eq!(temp.path, dir.join(format!("{name}.fdownloading")));
+        assert_eq!(temp.path(), dir.join(format!("{name}.fdownloading")));
         reservations.push(temp);
         names.push(name);
     }
@@ -412,14 +417,8 @@ async fn concurrent_reservations_pick_distinct_smallest_free_names() {
         .collect();
     assert_eq!(names.iter().cloned().collect::<HashSet<_>>(), expected);
     assert!(names.iter().all(|name| !dir.join(name).exists()));
-    assert_eq!(
-        reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len(),
-        24
-    );
+    assert_eq!(reserved.snapshot().len(), 24);
     drop(reservations);
-    assert!(super::lock_reserved(&reserved).is_empty());
+    assert!(reserved.snapshot().is_empty());
     std::fs::remove_dir_all(dir).expect("remove fixture dir");
 }

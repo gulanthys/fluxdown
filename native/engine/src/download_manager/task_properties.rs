@@ -10,7 +10,8 @@ use std::{path::PathBuf, pin::Pin};
 pub struct TaskEditSession {
     edit: PreparedEdit,
     guard: TaskJobGuard,
-    resume_after: bool,
+    interrupted: bool,
+    stopping: Option<u64>,
     #[cfg(feature = "bt")]
     reseed: bool,
 }
@@ -42,7 +43,7 @@ pub struct TaskEditOutcome {
 /// A completed or rejected relocation awaiting actor-side scheduling and notification.
 pub struct SettledTaskEdit {
     session: TaskEditSession,
-    result: Result<(), String>,
+    result: Result<task_edit::EditFence, String>,
     recovery_pending: bool,
 }
 
@@ -50,7 +51,19 @@ impl DownloadManager {
     /// Validate a complete save before cancelling a writer or touching files.
     pub async fn begin_task_edit(&mut self, patch: EditTask) -> Result<TaskEditStep, String> {
         let id = patch.task_id.clone();
-        if self.edit_jobs.is_running(&id) || self.bt_move_running(&id) {
+        if self.bt_move_running(&id) || self.browser_hosted_tasks.contains_key(&id) {
+            return Err("edit-busy".into());
+        }
+        let guard = self.edit_jobs.begin(&id).ok_or("edit-busy")?;
+        if self
+            .db
+            .removal_pending(&id)
+            .await
+            .map_err(|error| format!("db: {error:#}"))?
+            || task_edit::storage::pending(&self.db, &id)
+                .await
+                .map_err(|error| format!("db: {error:#}"))?
+        {
             return Err("edit-busy".into());
         }
         let edit = task_edit::prepare(&self.db, patch).await?;
@@ -63,6 +76,13 @@ impl DownloadManager {
             || edit.original.save_dir != edit.updated.save_dir
         {
             self.check_file_clear_path_edit(&edit.original)?;
+            if edit.relocate
+                && self.db.staging().is_some()
+                && edit.original.status == 3
+                && !edit.original.file_clear_state.retains_path_only()
+            {
+                return Err(super::PRODUCT_AUTHORITY_REQUIRED.into());
+            }
             super::recover_offline_audio(&self.db, &id)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -80,15 +100,6 @@ impl DownloadManager {
             return Err("edit-busy".into());
         }
         if edit.relocate {
-            if self
-                .db
-                .get_config(&MovePlan::journal_key(&id))
-                .await
-                .map_err(|error| format!("db: {error:#}"))?
-                .is_some()
-            {
-                return Err("edit-busy".into());
-            }
             // A pending discard can leave a registered partial already unlinked.
             // Wait for the writer to stop before reconciling it at the old path.
             let discard_pending = !edit.original.checksum.is_empty()
@@ -102,21 +113,33 @@ impl DownloadManager {
                 self.edit_move_plan(&edit, false).await?;
             }
         }
-        let active = self.active_tasks.contains_key(&id) || matches!(edit.original.status, 1 | 5);
         let future = edit.updated.properties.scheduled_at > crate::auth::now_unix();
-        let stop = active && (edit.reconnect || edit.relocate || future);
-        let resume_after = stop || (edit.original.status == 4 && edit.reconnect);
-        if stop {
-            self.pause_task_for_reconnect(&id).await;
-            if let Some(pending) = self.pending_pauses.get_mut(&id) {
-                pending.resume_requested = false;
-            }
+        let stop = edit.reconnect || edit.relocate || future;
+        let active = self.runs.active_generation(&id);
+        if stop
+            && active.is_none()
+            && !self.runs.flushing(&id)
+            && matches!(edit.original.status, 1 | 5)
+        {
+            return Err("edit-busy".into());
         }
-        let guard = self.edit_jobs.begin(&id).ok_or("edit-busy")?;
+        let mut interrupted = stop && active.is_some();
+        if interrupted {
+            self.pause_task_for_edit(&id, &guard).await;
+        }
+        // A pause requested before the edit is not an interruption by this edit.
+        // Only take over a previously promised restart, never invent one from status.
+        let stopping = if let Some((generation, resume)) = self.runs.withdraw_resume(&id) {
+            interrupted |= resume;
+            Some(generation)
+        } else {
+            active.filter(|_| stop)
+        };
         let session = TaskEditSession {
             edit,
             guard,
-            resume_after,
+            interrupted,
+            stopping,
             #[cfg(feature = "bt")]
             reseed: false,
         };
@@ -128,15 +151,25 @@ impl DownloadManager {
         &mut self,
         session: TaskEditSession,
     ) -> Result<TaskEditStep, String> {
-        #[cfg(feature = "bt")]
+        if !self
+            .edit_jobs
+            .owns(&session.edit.original.task_id, &session.guard)
+        {
+            return Err("edit-conflict".into());
+        }
         let mut session = session;
         let id = session.edit.original.task_id.clone();
         if session.guard.token().is_cancelled() {
             self.abandon_task_edit(session).await;
             return Err("edit-cancelled".into());
         }
-        if self.pending_pauses.contains_key(&id) {
-            return Ok(TaskEditStep::Waiting(session));
+        if let Some(generation) = session.stopping {
+            if self.runs.stopping(&id, generation) || self.runs.current(&id, generation) {
+                return Ok(TaskEditStep::Waiting(session));
+            }
+            if self.runs.flushing(&id) || self.runs.active(&id) {
+                return Err("edit-conflict".into());
+            }
         }
         let current = match self.db.load_task_by_id(&id).await {
             Ok(Some(task)) => task,
@@ -149,13 +182,30 @@ impl DownloadManager {
                 return Err(format!("db: {error:#}"));
             }
         };
-        // A probe may have finalized the name while cancellation was in flight. Never move the wrong file.
-        if current.file_name != session.edit.original.file_name
-            || current.save_dir != session.edit.original.save_dir
-            || (current.status == 3 && session.edit.original.status != 3)
+        // Completion may win the stop race. Replan a storage-only change from
+        // the finished layout; a reconnect or schedule cannot apply to a delivery.
+        let old = &session.edit.original;
+        let completed = current.status == 3 && old.status != 3;
+        if current.status != old.status
+            && !(current.status == 2 && session.stopping.is_some())
+            && !(completed
+                && session.stopping.is_some()
+                && session.edit.relocate
+                && !session.edit.reconnect
+                && session.edit.updated.properties.scheduled_at == old.properties.scheduled_at)
+        {
+            return Err("edit-conflict".into());
+        }
+        if current.status == 3 {
+            session.interrupted = false;
+        }
+        if let Err(error) = session
+            .edit
+            .freeze_layout(&self.db, current, session.stopping.is_some())
+            .await
         {
             self.abandon_task_edit(session).await;
-            return Err("edit-conflict".into());
+            return Err(error);
         }
         if session.edit.relocate {
             #[cfg(feature = "bt")]
@@ -165,6 +215,7 @@ impl DownloadManager {
                 self.abandon_task_edit(session).await;
                 return Err(error);
             }
+            let current = &session.edit.original;
             if !current.checksum.is_empty() {
                 match crate::downloader::recover_http_checksum_discard(
                     &self.db,
@@ -176,6 +227,10 @@ impl DownloadManager {
                 {
                     Ok(true) => {
                         self.checksum_preludes.remove(&id);
+                        if let Err(error) = session.edit.refresh_discarded_layout(&self.db).await {
+                            self.abandon_task_edit(session).await;
+                            return Err(error);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -189,7 +244,8 @@ impl DownloadManager {
                     let db = self.db.clone();
                     Ok(TaskEditStep::Started(Box::pin(async move {
                         let result = async {
-                            plan.publish(&db, &session.guard.token()).await?;
+                            plan.publish_edit(&db, &session.edit, &session.guard.token())
+                                .await?;
                             #[cfg(feature = "bt")]
                             plan.flat
                                 .prepare_replacement(
@@ -215,11 +271,16 @@ impl DownloadManager {
                 }
             }
         } else {
-            let result = self
-                .db
-                .commit_task_edit(&session.edit, None)
-                .await
-                .map_err(|error| format!("db: {error:#}"));
+            if session.guard.token().is_cancelled() {
+                self.abandon_task_edit(session).await;
+                return Err("edit-cancelled".into());
+            }
+            let result = match self.db.commit_task_edit(&session.edit, None).await {
+                Err(error @ task_edit::TaskEditCommitError::Unconfirmed(_)) => {
+                    return Err(error.message());
+                }
+                result => result.map_err(|error| error.message()),
+            };
             self.complete_task_edit(SettledTaskEdit {
                 session,
                 result,
@@ -244,23 +305,41 @@ impl DownloadManager {
         let TaskEditOutcome {
             session,
             mut plan,
-            mut result,
+            result,
         } = outcome;
-        if session.guard.token().is_cancelled() {
-            result = Err("edit-cancelled".into());
+        if !self
+            .edit_jobs
+            .owns(&session.edit.original.task_id, &session.guard)
+        {
+            return Err("edit-conflict".into());
         }
-        if result.is_ok()
-            && let Err(error) = self
+        if self.db.move_prepare_pending(&session.edit.original.task_id) {
+            // No cleanup or automatic resume while the first commit is undecided.
+            return Err(result
+                .err()
+                .unwrap_or_else(|| "move preparation unconfirmed".into()));
+        }
+        let mut result = if session.guard.token().is_cancelled() {
+            Err("edit-cancelled".into())
+        } else if let Err(error) = result {
+            Err(error)
+        } else if self.runs.active(&session.edit.original.task_id)
+            || self.runs.flushing(&session.edit.original.task_id)
+        {
+            Err("edit-conflict".into())
+        } else {
+            match self
                 .db
                 .commit_task_edit(&session.edit, Some(&mut plan))
                 .await
-        {
-            if matches!(&error, task_edit::TaskEditCommitError::Unconfirmed(_)) {
-                // Recovery needs both copies until it can read the committed location.
-                return Err(format!("db: {error:#}; task edit commit unconfirmed"));
+            {
+                Err(error @ task_edit::TaskEditCommitError::Unconfirmed(_)) => {
+                    // Recovery needs both copies until it can read the committed location.
+                    return Err(error.message());
+                }
+                result => result.map_err(|error| error.message()),
             }
-            result = Err(format!("db: {error:#}"));
-        }
+        };
         let db = self.db.clone();
         Ok(async move {
             let recovery_pending = if let Err(error) = &mut result {
@@ -295,11 +374,37 @@ impl DownloadManager {
 
     /// Cancel an unfinished save, restoring only the state interrupted by this save.
     pub async fn abandon_task_edit(&mut self, session: TaskEditSession) {
+        if !self
+            .edit_jobs
+            .owns(&session.edit.original.task_id, &session.guard)
+        {
+            return;
+        }
         let id = session.edit.original.task_id.clone();
         let cancelled = session.guard.token().is_cancelled();
-        let resume = session.resume_after && !session.guard.token().is_cancelled();
+        let resume = session.interrupted && !cancelled;
         #[cfg(feature = "bt")]
-        let reseed = session.reseed && !session.guard.token().is_cancelled();
+        let reseed = session.reseed && !cancelled;
+        if self.runs.active(&id)
+            || self
+                .runs
+                .writer_generation(&id)
+                .is_some_and(|generation| Some(generation) != session.stopping)
+        {
+            return;
+        }
+        match session
+            .edit
+            .can_restore(&self.db, session.interrupted)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                crate::log_warn!("[task-edit] cannot confirm interrupted task: {error}");
+                return;
+            }
+        }
         drop(session);
         if cancelled {
             self.pause_task(&id).await;
@@ -310,7 +415,7 @@ impl DownloadManager {
             self.restore_after_move(&id, true, false).await;
         }
         if resume {
-            self.resume_task(&id).await;
+            self.resume_task_inner(&id).await;
         }
     }
 
@@ -321,19 +426,36 @@ impl DownloadManager {
             result,
             recovery_pending,
         } = settled;
-        if let Err(error) = result {
-            if recovery_pending {
-                drop(session);
-                self.send_tasks_snapshot().await;
-            } else {
-                self.abandon_task_edit(session).await;
+        if !self
+            .edit_jobs
+            .owns(&session.edit.original.task_id, &session.guard)
+        {
+            return Err("edit-conflict".into());
+        }
+        let committed = match result {
+            Ok(committed) => committed,
+            Err(error) => {
+                if recovery_pending && !session.guard.token().is_cancelled() {
+                    drop(session);
+                    self.send_tasks_snapshot().await;
+                } else {
+                    self.abandon_task_edit(session).await;
+                }
+                return Err(error);
             }
-            return Err(error);
+        };
+        if session.edit.relocate
+            && (self.runs.active(&session.edit.original.task_id)
+                || self.runs.flushing(&session.edit.original.task_id))
+            || !committed.matches(&self.db, &session.edit.updated).await?
+        {
+            return Err("edit-conflict".into());
         }
         let TaskEditSession {
             edit,
             guard,
-            resume_after,
+            interrupted,
+            stopping: _,
             #[cfg(feature = "bt")]
             reseed,
         } = session;
@@ -346,18 +468,7 @@ impl DownloadManager {
         if super::is_bt_url(&edit.updated.url) {
             self.apply_task_bt_limits(&edit.updated).await;
         }
-        if let Some(queued) = self
-            .pending_queue
-            .items
-            .iter_mut()
-            .find(|q| q.task_id == id)
-        {
-            queued.file_name.clone_from(&edit.updated.file_name);
-            queued.save_dir.clone_from(&edit.updated.save_dir);
-            queued.proxy_url.clone_from(&edit.updated.proxy_url);
-            queued.segments = edit.updated.segments;
-            queued.is_resume = true;
-        }
+        self.pending_queue.apply_edit(&edit.updated);
         let scheduled = edit.updated.properties.scheduled_at;
         if scheduled > 0 {
             self.scheduled_tasks.insert(id.clone(), scheduled);
@@ -369,11 +480,13 @@ impl DownloadManager {
         drop(guard);
         if cancelled || scheduled > crate::auth::now_unix() {
             self.pause_task_silent(&id).await;
-        } else if resume_after && !recovery_pending {
+        } else if !recovery_pending
+            && (interrupted || (edit.original.status == 4 && edit.reconnect))
+        {
             self.resume_task(&id).await;
         }
         #[cfg(feature = "bt")]
-        if reseed && !cancelled && !recovery_pending {
+        if reseed && !cancelled && !recovery_pending && scheduled <= crate::auth::now_unix() {
             self.restore_after_move(&id, true, false).await;
         }
         self.send_tasks_snapshot().await;
@@ -395,6 +508,9 @@ impl DownloadManager {
         }
         let old_dir = PathBuf::from(&old.save_dir);
         let new_dir = PathBuf::from(&new.save_dir);
+        if !old_dir.is_absolute() || !new_dir.is_absolute() {
+            return Err("invalid-directory".into());
+        }
         let old_path = old_dir.join(&old.file_name);
         let new_path = new_dir.join(&new.file_name);
         let is_bt = super::is_bt_url(&old.url);
@@ -565,13 +681,17 @@ impl DownloadManager {
                 Err(e) => return Err(task_edit::storage::source_error(e)),
             }
         }
-        Ok(MovePlan::new(
+        let mut plan = MovePlan::new(
             old,
             new,
             pairs,
             #[cfg(feature = "bt")]
             task_edit::storage::FlatEditCopies::new(flat_names),
-        ))
+        );
+        if _settled {
+            plan.bind_inputs().await?;
+        }
+        Ok(plan)
     }
 
     /// Reuse the host's existing scheduler tick, with no filesystem reads while unscheduled.
@@ -584,6 +704,9 @@ impl DownloadManager {
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
+            if self.host_stopping() {
+                break;
+            }
             if self.edit_jobs.is_running(&id) {
                 continue;
             }
@@ -605,9 +728,9 @@ impl DownloadManager {
             {
                 continue;
             }
-            match self.db.get_config(&MovePlan::journal_key(&id)).await {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
+            match task_edit::storage::pending(&self.db, &id).await {
+                Ok(false) => {}
+                Ok(true) => continue,
                 Err(error) => {
                     crate::logger::report_error(
                         "task-edit",
@@ -617,11 +740,16 @@ impl DownloadManager {
                     continue;
                 }
             }
-            if let Err(error) = self.clear_task_schedule(&id).await {
-                crate::logger::report_error("task-edit", "consume one-shot schedule", &error);
-                continue;
+            if self.host_stopping() {
+                break;
             }
-            self.resume_task(&id).await;
+            match self.consume_task_schedule(&id, Some(&task.queue_id)).await {
+                Ok(true) => self.resume_task(&id).await,
+                Ok(false) => {}
+                Err(error) => {
+                    crate::logger::report_error("task-edit", "consume one-shot schedule", &error);
+                }
+            }
         }
     }
 
@@ -629,24 +757,61 @@ impl DownloadManager {
         &mut self,
         task_id: &str,
     ) -> Result<(), crate::db::DbError> {
-        if self.scheduled_tasks.contains_key(task_id) {
-            let mut task = self
-                .db
-                .load_task_by_id(task_id)
-                .await?
-                .ok_or(sqlx::Error::RowNotFound)?;
-            task.properties.scheduled_at = 0;
-            let raw = serde_json::to_string(&task.properties).map_err(|_| {
-                crate::db::DbError::InvalidConfig("schedule encoding failed".into())
-            })?;
-            sqlx::query("UPDATE tasks SET edit_properties = $1 WHERE id = $2")
-                .bind(raw)
-                .bind(task_id)
-                .execute(self.db.pool())
-                .await?;
-            self.scheduled_tasks.remove(task_id);
+        if !self.scheduled_tasks.contains_key(task_id)
+            || self.consume_task_schedule(task_id, None).await?
+        {
+            Ok(())
+        } else {
+            Err(crate::db::DbError::InvalidConfig(
+                "task schedule changed".into(),
+            ))
         }
-        Ok(())
+    }
+
+    async fn consume_task_schedule(
+        &mut self,
+        task_id: &str,
+        due_queue: Option<&str>,
+    ) -> Result<bool, crate::db::DbError> {
+        let (previous, queue): (String, String) =
+            sqlx::query_as("SELECT edit_properties, queue_id FROM tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_one(self.db.pool())
+                .await?;
+        let mut properties: task_edit::TaskProperties = serde_json::from_str(&previous)
+            .map_err(|_| crate::db::DbError::InvalidConfig("invalid task schedule".into()))?;
+        let at = properties.scheduled_at;
+        if due_queue.is_some_and(|expected| expected != queue)
+            || self.scheduled_tasks.get(task_id) != Some(&at)
+        {
+            if at > 0 {
+                self.scheduled_tasks.insert(task_id.to_owned(), at);
+            } else {
+                self.scheduled_tasks.remove(task_id);
+            }
+            return Ok(false);
+        }
+        properties.scheduled_at = 0;
+        properties.edit_id = Some(*uuid::Uuid::new_v4().as_bytes());
+        let raw = serde_json::to_string(&properties)
+            .map_err(|_| crate::db::DbError::InvalidConfig("schedule encoding failed".into()))?;
+        let result = sqlx::query(
+            "UPDATE tasks SET edit_properties = $1
+             WHERE id = $2 AND edit_properties = $3 AND queue_id = $4
+             AND NOT EXISTS (SELECT 1 FROM config WHERE key = $5)",
+        )
+        .bind(raw)
+        .bind(task_id)
+        .bind(previous)
+        .bind(queue)
+        .bind(MovePlan::journal_key(task_id))
+        .execute(self.db.pool())
+        .await?;
+        if result.rows_affected() != 1 {
+            return Ok(false);
+        }
+        self.scheduled_tasks.remove(task_id);
+        Ok(true)
     }
 
     pub(super) fn limiter_for_task(
@@ -718,6 +883,343 @@ async fn resolve_directory(path: &std::path::Path) -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod ownership_tests {
+    use super::*;
+    use crate::{db::Db, download_manager::DownloadManagerConfig};
+    use std::{path::Path, sync::Arc};
+
+    const ID: &str = "edit-owner";
+
+    async fn fixture(root: &Path, status: i32) -> DownloadManager {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            ID,
+            "https://example.org/input",
+            "input.bin",
+            root.to_str().unwrap(),
+            1,
+            7,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            2,
+        )
+        .await
+        .unwrap();
+        if status != 2 {
+            db.update_task_status(ID, status, "").await.unwrap();
+        }
+        DownloadManager::new(
+            db,
+            DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: root.to_string_lossy().into_owned(),
+                app_data_dir: String::new(),
+                data_dir: root.to_path_buf(),
+                bt_config: crate::bt_config::BtConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .unwrap()
+    }
+
+    async fn patch(manager: &DownloadManager) -> EditTask {
+        EditTask {
+            task_id: ID.into(),
+            expected_revision: task_edit::snapshot(&manager.db, ID).await.unwrap().revision,
+            file_name: Some("moved.bin".into()),
+            ..Default::default()
+        }
+    }
+
+    async fn start(manager: &mut DownloadManager, patch: EditTask) -> TaskEditJob {
+        let TaskEditStep::Started(job) = manager.begin_task_edit(patch).await.unwrap() else {
+            panic!("relocation must leave the actor");
+        };
+        job
+    }
+
+    #[tokio::test]
+    async fn standalone_rename_rejects_an_old_request_even_after_name_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = fixture(root.path(), 3).await;
+        let input = root.path().join("input.bin");
+        std::fs::write(&input, b"original").unwrap();
+        let task = manager.db.load_task_by_id(ID).await.unwrap().unwrap();
+        let stale = PreparedEdit::rename(&manager.db, task, "obsolete.bin")
+            .await
+            .unwrap();
+        manager.rename_task(ID, "round-trip.bin").await.unwrap();
+        manager.rename_task(ID, "input.bin").await.unwrap();
+        assert_eq!(
+            manager.rename_task_files(&stale).await,
+            Err("edit-conflict".into())
+        );
+        assert_eq!(std::fs::read(input).unwrap(), b"original");
+        assert!(!root.path().join("obsolete.bin").exists());
+        assert!(!task_edit::storage::pending(&manager.db, ID).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn standalone_rename_recovery_uses_the_durable_decision() {
+        for committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let manager = fixture(root.path(), 3).await;
+            let db = &manager.db;
+            let old = root.path().join("input.bin");
+            let new = root.path().join("moved.bin");
+            std::fs::write(&old, b"original").unwrap();
+            let task = db.load_task_by_id(ID).await.unwrap().unwrap();
+            let edit = PreparedEdit::rename(db, task, "moved.bin").await.unwrap();
+            let mut plan = MovePlan::new(
+                &edit.original,
+                &edit.updated,
+                vec![(old.clone(), new.clone())],
+                #[cfg(feature = "bt")]
+                task_edit::storage::FlatEditCopies::new(Default::default()),
+            );
+            plan.bind_inputs().await.unwrap();
+            plan.publish_edit(db, &edit, &tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap();
+            if committed {
+                db.commit_task_edit(&edit, Some(&mut plan)).await.unwrap();
+            }
+            drop(plan);
+            for _ in 0..2 {
+                task_edit::storage::recover(db).await.unwrap();
+                let (kept, retired) = if committed {
+                    (&new, &old)
+                } else {
+                    (&old, &new)
+                };
+                assert_eq!(std::fs::read(kept).unwrap(), b"original");
+                assert!(!retired.exists());
+                assert_eq!(
+                    db.load_task_by_id(ID).await.unwrap().unwrap().file_name,
+                    kept.file_name().unwrap().to_str().unwrap()
+                );
+                assert!(!task_edit::storage::pending(db, ID).await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn published_edit_cannot_replace_a_newer_request_or_move_its_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = fixture(root.path(), 3).await;
+        std::fs::write(root.path().join("input.bin"), b"payload").unwrap();
+        let p = patch(&manager).await;
+        let outcome = start(&mut manager, p).await.await;
+        sqlx::query("UPDATE tasks SET extra_headers = $1 WHERE id = $2")
+            .bind(r#"{"User-Agent":"newer"}"#)
+            .bind(ID)
+            .execute(manager.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.finish_task_edit(outcome).await,
+            Err("edit-conflict".into())
+        );
+        let after = task_edit::snapshot(&manager.db, ID).await.unwrap();
+        assert_eq!(after.file_name, "input.bin");
+        assert_eq!(after.headers["User-Agent"], "newer");
+        assert_eq!(
+            std::fs::read(root.path().join("input.bin")).unwrap(),
+            b"payload"
+        );
+        assert!(!root.path().join("moved.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn other_manager_cannot_commit_an_outcome_for_the_same_task_id() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = fixture(root.path(), 2).await;
+        let mut second = fixture(root.path(), 2).await;
+        let p = patch(&first).await;
+        let outcome = start(&mut first, p).await.await;
+        let other = second.edit_jobs.begin(ID).unwrap();
+        assert_eq!(
+            second.finish_task_edit(outcome).await,
+            Err("edit-conflict".into())
+        );
+        assert_eq!(
+            task_edit::snapshot(&second.db, ID).await.unwrap().file_name,
+            "input.bin"
+        );
+        assert!(!other.token().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rejected_reconnect_does_not_retry_a_previously_failed_input() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = fixture(root.path(), 4).await;
+        let mut p = patch(&manager).await;
+        p.segments = Some(2);
+        let outcome = start(&mut manager, p).await.await;
+        sqlx::query(
+            "CREATE TRIGGER reject_edit BEFORE UPDATE OF edit_properties ON tasks
+                     BEGIN SELECT RAISE(ABORT, 'rejected edit'); END",
+        )
+        .execute(manager.db.pool())
+        .await
+        .unwrap();
+        assert!(
+            manager
+                .finish_task_edit(outcome)
+                .await
+                .unwrap_err()
+                .contains("rejected edit")
+        );
+        assert_eq!(
+            manager
+                .db
+                .load_task_by_id(ID)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            4
+        );
+        assert!(!manager.runs.active(ID));
+        assert!(manager.pending_queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pause_after_publication_rolls_back_without_installing_the_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = fixture(root.path(), 3).await;
+        std::fs::write(root.path().join("input.bin"), b"payload").unwrap();
+        let p = patch(&manager).await;
+        let outcome = start(&mut manager, p).await.await;
+        assert!(root.path().join("moved.bin").exists());
+        manager.pause_task(ID).await;
+        assert_eq!(
+            manager.finish_task_edit(outcome).await,
+            Err("edit-cancelled".into())
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("input.bin")).unwrap(),
+            b"payload"
+        );
+        assert!(!root.path().join("moved.bin").exists());
+        assert_eq!(
+            manager
+                .db
+                .load_task_by_id(ID)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            3
+        );
+        assert!(
+            manager
+                .db
+                .get_config(&MovePlan::journal_key(ID))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn replaced_root_cannot_supply_the_source_to_a_delayed_job() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let parked = root.path().join("parked");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("input.bin"), b"payload").unwrap();
+        let mut manager = fixture(&original, 3).await;
+        let p = patch(&manager).await;
+        let job = start(&mut manager, p).await;
+        std::fs::rename(&original, &parked).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("input.bin"), b"foreign").unwrap();
+        assert!(manager.finish_task_edit(job.await).await.is_err());
+        assert_eq!(std::fs::read(parked.join("input.bin")).unwrap(), b"payload");
+        assert_eq!(
+            std::fs::read(original.join("input.bin")).unwrap(),
+            b"foreign"
+        );
+        assert!(!original.join("moved.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn late_cleanup_cannot_install_an_old_schedule_or_pause_a_successor() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = fixture(root.path(), 2).await;
+        let mut p = patch(&manager).await;
+        p.scheduled_at = Some(crate::auth::now_unix() + 600);
+        let outcome = start(&mut manager, p).await.await;
+        let cleanup = manager.commit_task_relocation(outcome).await.unwrap();
+        let settled = cleanup.await;
+        sqlx::query("UPDATE tasks SET edit_properties = '{}', status = 0 WHERE id = $1")
+            .bind(ID)
+            .execute(manager.db.pool())
+            .await
+            .unwrap();
+        manager.pause_task(ID).await;
+        assert_eq!(
+            manager.complete_task_edit(settled).await,
+            Err("edit-conflict".into())
+        );
+        assert!(!manager.scheduled_tasks.contains_key(ID));
+        assert_eq!(
+            manager
+                .db
+                .load_task_by_id(ID)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_due_tick_cannot_erase_a_later_schedule() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = fixture(root.path(), 2).await;
+        let later = crate::auth::now_unix() + 600;
+        let mut p = patch(&manager).await;
+        p.file_name = None;
+        p.scheduled_at = Some(later);
+        manager.begin_task_edit(p).await.unwrap();
+        manager.scheduled_tasks.insert(ID.into(), 1);
+        manager.tick_task_schedules().await;
+        assert_eq!(manager.scheduled_tasks.get(ID), Some(&later));
+        let task = manager.db.load_task_by_id(ID).await.unwrap().unwrap();
+        assert_eq!(task.properties.scheduled_at, later);
+        assert_eq!(task.status, 2);
+    }
+
+    #[tokio::test]
+    async fn returning_to_the_same_values_does_not_revalidate_a_prior_editor() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = fixture(root.path(), 2).await;
+        let stale = patch(&manager).await;
+        for category in ["next", ""] {
+            let mut p = patch(&manager).await;
+            p.file_name = None;
+            p.category = Some(category.into());
+            manager.begin_task_edit(p).await.unwrap();
+        }
+        assert!(matches!(manager.begin_task_edit(stale).await, Err(e) if e == "edit-conflict"));
+    }
+}
+
 #[cfg(all(test, feature = "bt"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -743,13 +1245,20 @@ mod tests {
         let mut plan = manager.edit_move_plan(&edit, true).await.unwrap();
         let guard = manager.edit_jobs.begin(&edit.original.task_id).unwrap();
         let result = plan
-            .publish_with(&manager.db, &guard.token(), force_copy, sync)
+            .publish_with(
+                &manager.db,
+                task_edit::storage::Preparation::Edit(&edit),
+                &guard.token(),
+                force_copy,
+                sync,
+            )
             .await;
         TaskEditOutcome {
             session: TaskEditSession {
                 edit,
                 guard,
-                resume_after: false,
+                interrupted: false,
+                stopping: None,
                 reseed: false,
             },
             plan,
@@ -758,6 +1267,11 @@ mod tests {
     }
 
     async fn flat_properties_fixture(root: &Path, from: &Path) -> (DownloadManager, String) {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        flat_properties_in(db, root, from).await
+    }
+
+    async fn flat_properties_in(db: Db, root: &Path, from: &Path) -> (DownloadManager, String) {
         let source = from.join("extra.bin");
         std::fs::create_dir(from).unwrap();
         std::fs::write(&source, b"torrent").unwrap();
@@ -769,7 +1283,6 @@ mod tests {
         })
         .to_string();
 
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         db.seed_builtin_queues().await.unwrap();
         let id = TASK_ID;
         let from_path = from.to_str().unwrap();
@@ -897,7 +1410,10 @@ mod tests {
         )
         .await
         .unwrap();
-        manager.load_and_send_all_tasks().await;
+        manager
+            .load_and_send_all_tasks()
+            .await
+            .expect("load startup state");
         assert!(manager.startup_reset_done);
         assert!(manager.delete_task(TASK_ID, false).await.is_err());
         let result = manager
@@ -908,17 +1424,22 @@ mod tests {
         assert!(db.load_task_by_id("other").await.unwrap().is_none());
         assert!(db.get_config(&key).await.unwrap().is_some());
         assert_eq!(std::fs::read(from.join("extra.bin")).unwrap(), b"torrent");
+        std::fs::rename(root.path().join("offline"), &edited).unwrap();
+        task_edit::storage::recover(&db).await.unwrap();
+        assert!(db.get_config(&key).await.unwrap().is_none());
+        assert_eq!(std::fs::read(edited.join("extra.bin")).unwrap(), b"torrent");
+        assert!(!from.join("extra.bin").exists());
     }
 
     #[tokio::test]
     async fn flat_properties_copy_preserves_ownership_for_move_storage() {
-        let root = tempfile::tempdir().unwrap();
-        let from = root.path().join("from");
-        let edited = root.path().join("edited");
-        let moved = root.path().join("moved");
+        let (root, db, output) = Db::isolated_output().await;
+        let from = output.join("from");
+        let edited = output.join("edited");
+        let moved = output.join("moved");
         let source = from.join("extra.bin");
         let target = edited.join("extra.bin");
-        let (mut manager, ownership) = flat_properties_fixture(root.path(), &from).await;
+        let (mut manager, ownership) = flat_properties_in(db, root.path(), &from).await;
         std::fs::create_dir(&edited).unwrap();
         std::fs::create_dir(&moved).unwrap();
         let original = FlatFileStamp::read(&source).unwrap().unwrap();

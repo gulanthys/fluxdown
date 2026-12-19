@@ -16,6 +16,7 @@ directories = "6.0.0"
 fluxdown_api = { version = "0.1.0", path = "../api" }
 fluxdown_engine = { version = "0.1.0", path = "../engine", default-features = false }
 fluxdown_protocol = { version = "0.1.0", path = "../protocol" }
+fluxdown_storage_guard = { version = "0.1.0", path = "../storage_guard" }
 mimalloc = "0.1.52"
 reqwest = { version = "0.12", default-features = false, features = ["json", "charset"] }
 serde = { version = "1.0.228", features = ["derive"] }

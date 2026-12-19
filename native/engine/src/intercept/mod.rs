@@ -8,6 +8,7 @@ pub mod ctx;
 pub mod drive;
 pub mod patch;
 pub mod refresh;
+pub(crate) mod replacement;
 
 use std::sync::Arc;
 
@@ -115,14 +116,18 @@ pub(crate) fn protocol_kind_for_source(
     has_audio_track: bool,
     hls_hint: bool,
 ) -> ProtocolKind {
-    if crate::download_manager::is_ftp_url(url) {
-        ProtocolKind::Ftp
-    } else if hls_hint || crate::hls_downloader::is_hls_url(url) {
-        ProtocolKind::Hls
-    } else if crate::dash_downloader::is_dash_url(url) || has_audio_track {
-        ProtocolKind::Dash
-    } else {
-        ProtocolKind::Http
+    use crate::source_kind::{Manifest, is_ftp_url, manifest};
+    if is_ftp_url(url) {
+        return ProtocolKind::Ftp;
+    }
+    if hls_hint {
+        return ProtocolKind::Hls;
+    }
+    match manifest(url) {
+        Some(Manifest::Hls) => ProtocolKind::Hls,
+        Some(Manifest::Dash) => ProtocolKind::Dash,
+        None if has_audio_track => ProtocolKind::Dash,
+        None => ProtocolKind::Http,
     }
 }
 

@@ -10,14 +10,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::downloader::{DownloadError, DownloadParams, TEMP_EXT};
+use crate::downloader::{DownloadError, DownloadParams};
 use crate::file_hash::PersistentFileVersion;
 use crate::logger::{log_info, log_warn};
+
+mod scratch;
+pub(crate) use scratch::{cleanup_deadline, reclaim_scratch_receipt};
 
 /// daemon 配置键（值域见 `fluxdown_protocol::MEDIA_OUTPUT_CONTAINERS`）。
 const CONFIG_KEY: &str = "media_output_container";
@@ -410,13 +413,12 @@ fn mp4_steps(source: SourceFormat, has_audio: bool, ffmpeg: bool) -> Vec<Step> {
 
 /// [`produce`] 的输入。
 pub(crate) struct MuxInputs<'a> {
+    pub db: &'a Db,
     pub task_id: &'a str,
     pub video: &'a Path,
     pub audio: Option<&'a Path>,
     /// 保存目录：仅引擎内置封装步骤在此处工作。
     pub work_dir: &'a Path,
-    /// 产物临时文件名的主干。
-    pub stem: &'a str,
     pub ffmpeg: Option<&'a Path>,
     /// 产物预估大小（ENOSPC 预检）。
     pub expected_bytes: u64,
@@ -429,13 +431,136 @@ pub(crate) struct MuxInputs<'a> {
 pub(crate) enum Produced {
     /// 视频文件原样定稿；`ext = None` 保留现有扩展名。
     Keep { ext: Option<&'static str> },
-    /// 新产物位于临时路径 `path`，定稿扩展名 `ext`。
-    File { path: PathBuf, ext: String },
+    /// 候选件持有工作区，直到调用方移交或放弃。
+    File { file: MuxFile, ext: String },
+}
+
+impl Produced {
+    pub(crate) fn conversion_ext(&self, current: &str) -> Option<&str> {
+        match self {
+            Self::Keep { ext } => ext.filter(|ext| !ext.eq_ignore_ascii_case(current)),
+            Self::File { ext, .. } => Some(ext),
+        }
+    }
+
+    pub(crate) async fn verified_source<'a>(&'a self, original: &'a Path) -> io::Result<&'a Path> {
+        match self {
+            Self::Keep { .. } => Ok(original),
+            Self::File { file, .. } => file.verified_path().await,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct MuxFile {
+    workspace: Arc<RemuxWorkspace>,
+    path: PathBuf,
+}
+
+impl MuxFile {
+    // Recheck the stamped member after taking the publication lock, not just
+    // when the tool exits. The borrow keeps its owner alive through handoff.
+    pub(crate) async fn verified_path(&self) -> io::Result<&Path> {
+        self.workspace.scratch.product_size(&self.path).await?;
+        Ok(&self.path)
+    }
+}
+
+struct MuxAttempt {
+    file: MuxFile,
+    permit: scratch::Attempt,
+}
+
+impl MuxAttempt {
+    async fn reserve(workspace: &Arc<RemuxWorkspace>, ext: &str) -> io::Result<Self> {
+        let relative = format!(
+            "{}/{}/mux.{ext}",
+            RemuxWorkspace::OUTPUT_DIR,
+            uuid::Uuid::new_v4()
+        );
+        let permit = workspace.scratch.reserve_attempt(&relative).await?;
+        Ok(Self {
+            file: MuxFile {
+                workspace: Arc::clone(workspace),
+                path: workspace.root().join(relative),
+            },
+            permit,
+        })
+    }
+
+    // Dropping the waiter requests cancellation. Only the actual worker may
+    // finish the original permit, including after a partial write or a kill.
+    async fn run<T, F>(
+        self,
+        cancel: &CancellationToken,
+        start: impl FnOnce(CancellationToken) -> F,
+    ) -> Result<(MuxFile, u64, T), DownloadError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, DownloadError>> + Send + 'static,
+    {
+        let token = cancel.child_token();
+        let _stop = token.clone().drop_guard();
+        let work = start(token.clone());
+        tokio::spawn(async move {
+            let Self { file, permit } = self;
+            file.verified_path().await?;
+            let result = if token.is_cancelled() {
+                Err(DownloadError::Cancelled)
+            } else {
+                work.await
+            };
+            let finished = file.workspace.scratch.finish_attempt(permit).await;
+            match result {
+                Err(error) => {
+                    if let Err(cleanup) = finished {
+                        crate::logger::report_warning(
+                            "media-output",
+                            "finish_remux_attempt",
+                            &cleanup,
+                        );
+                    }
+                    Err(error)
+                }
+                Ok(value) => {
+                    let len = finished?;
+                    if token.is_cancelled() {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    Ok((file, len, value))
+                }
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+impl MuxInputs<'_> {
+    async fn acquire_workspace<'a>(
+        &self,
+        slot: &'a mut Option<Arc<RemuxWorkspace>>,
+    ) -> Result<&'a Arc<RemuxWorkspace>, DownloadError> {
+        Ok(match slot {
+            Some(workspace) => workspace,
+            None => slot.insert(
+                RemuxWorkspace::new(
+                    self.db,
+                    self.task_id,
+                    self.work_dir,
+                    self.video,
+                    self.audio,
+                    self.cancel,
+                )
+                .await?,
+            ),
+        })
+    }
 }
 
 /// 依次执行 `steps`，返回首个成功的产出与（首选格式失败、换用其它格式时）给用户看的
 /// 警告文案，由调用方经 [`record_warning`] 记录。全部失败返回首个失败原因；取消返回
-/// `Cancelled`（产物临时文件已清理）。
+/// `Cancelled`（由工作区按原票清退候选件）。
 pub(crate) async fn produce(
     inputs: &MuxInputs<'_>,
     steps: &[Step],
@@ -446,6 +571,7 @@ pub(crate) async fn produce(
         .and_then(|e| e.to_str())
         .unwrap_or("");
     let mut failures: Vec<String> = Vec::new();
+    let mut workspace = inputs.workspace.cloned();
     for step in steps {
         if inputs.cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
@@ -456,31 +582,21 @@ pub(crate) async fn produce(
                 let Some(ffmpeg) = inputs.ffmpeg else {
                     continue;
                 };
-                if spec.isolated {
-                    produce_isolated(inputs, ffmpeg, spec).await
-                } else {
-                    let tmp = temp_output(inputs, &spec.ext);
-                    ffmpeg_mux(
-                        ffmpeg,
-                        inputs.video,
-                        inputs.audio,
-                        &tmp,
-                        spec,
-                        inputs.expected_bytes,
-                        inputs.work_dir,
-                        inputs.cancel,
-                    )
+                ffmpeg_mux(inputs, &mut workspace, ffmpeg, spec)
                     .await
-                    .map(|()| Produced::File {
-                        path: tmp,
+                    .map(|file| Produced::File {
+                        file,
                         ext: spec.ext.clone(),
                     })
-                }
             }
-            Step::StreamingMp4 => streaming_mp4(inputs).await.map(|path| Produced::File {
-                path,
-                ext: "mp4".to_string(),
-            }),
+            Step::StreamingMp4 => {
+                streaming_mp4(inputs, &mut workspace)
+                    .await
+                    .map(|file| Produced::File {
+                        file,
+                        ext: "mp4".to_string(),
+                    })
+            }
         };
         match produced {
             Ok(produced) => {
@@ -517,11 +633,11 @@ pub(crate) async fn produce(
     ))
 }
 
-async fn produce_isolated(
+async fn prepare_isolated(
     inputs: &MuxInputs<'_>,
-    ffmpeg: &Path,
+    workspace: &Arc<RemuxWorkspace>,
     spec: &MuxSpec,
-) -> Result<Produced, DownloadError> {
+) -> Result<(), DownloadError> {
     // A manifest is not a self-contained result even if its references point
     // at files already present in the workspace rather than newly written ones.
     if matches!(
@@ -532,45 +648,66 @@ async fn produce_isolated(
             "muxer produces a manifest; a single self-contained output file is required".into(),
         ));
     }
-    let workspace = inputs
-        .workspace
-        .ok_or_else(|| DownloadError::Other("plugin mux requires a remux workspace".into()))?;
     tokio::select! {
-        () = inputs.cancel.cancelled() => return Err(DownloadError::Cancelled),
-        result = workspace.prepare_from(inputs.video) => result?,
+        () = inputs.cancel.cancelled() => Err(DownloadError::Cancelled),
+        result = workspace.prepare_from(inputs.video) => result.map_err(DownloadError::Io),
     }
-    let attempt = format!("{}/{}", RemuxWorkspace::OUTPUT_DIR, uuid::Uuid::new_v4());
-    let attempt_dir = workspace.root().join(&attempt);
-    tokio::fs::create_dir(&attempt_dir).await?;
-    let relative = format!("{attempt}/mux.{}", spec.ext);
-    let output = workspace.root().join(&relative);
+}
+
+async fn ffmpeg_attempt(
+    inputs: &MuxInputs<'_>,
+    workspace: &Arc<RemuxWorkspace>,
+    ffmpeg: &Path,
+    spec: &MuxSpec,
+    args: &[&str],
+) -> Result<(MuxFile, std::process::Output), DownloadError> {
+    let attempt = MuxAttempt::reserve(workspace, &spec.ext).await?;
     // Custom arguments resolve against the whole workspace. Check for side
     // outputs there, without mistaking existing plugin inputs for new outputs.
-    let before = {
+    let before = if spec.isolated {
         let workspace = Arc::clone(workspace);
-        tokio::task::spawn_blocking(move || {
-            let mut entries = HashMap::new();
-            walk_mux_workspace(workspace.root(), |path, file_type| {
-                entries.insert(path.to_owned(), mux_entry_stamp(path, file_type)?);
-                Ok(())
-            })?;
-            Ok::<_, DownloadError>(entries)
-        })
-        .await
-        .map_err(io::Error::other)??
+        Some(
+            tokio::task::spawn_blocking(move || {
+                let mut entries = HashMap::new();
+                walk_mux_workspace(workspace.root(), |path, file_type| {
+                    entries.insert(path.to_owned(), mux_entry_stamp(path, file_type)?);
+                    Ok(())
+                })?;
+                Ok::<_, DownloadError>(entries)
+            })
+            .await
+            .map_err(io::Error::other)??,
+        )
+    } else {
+        None
     };
-    ffmpeg_mux(
-        ffmpeg,
-        Path::new(workspace.video()),
-        inputs.audio.and(workspace.audio().map(Path::new)),
-        &output,
-        spec,
-        inputs.expected_bytes,
-        workspace.root(),
-        inputs.cancel,
-    )
-    .await?;
+    let (video, audio, work_dir) = if spec.isolated {
+        (
+            Path::new(workspace.video()),
+            inputs.audio.and(workspace.audio().map(Path::new)),
+            workspace.root(),
+        )
+    } else {
+        (inputs.video, inputs.audio, inputs.work_dir)
+    };
+    let cmd = ffmpeg_command(ffmpeg, video, audio, &attempt.file.path, args, work_dir);
+    let separate_audio = audio.is_some();
+    let (file, len, result) = attempt
+        .run(inputs.cancel, |cancel| {
+            run_ffmpeg(cmd, separate_audio, cancel)
+        })
+        .await?;
+    if !result.status.success() {
+        return Ok((file, result));
+    }
+    if len == 0 {
+        return Err(DownloadError::Other("muxer produced no media".into()));
+    }
+    let Some(before) = before else {
+        return Ok((file, result));
+    };
     let workspace_for_check = Arc::clone(workspace);
+    let output = file.path.clone();
     tokio::task::spawn_blocking(move || {
         walk_mux_workspace(workspace_for_check.root(), |path, file_type| {
             if path == output.as_path() {
@@ -588,13 +725,13 @@ async fn produce_isolated(
     })
     .await
     .map_err(io::Error::other)??;
-    let path = resolve_product(workspace, &relative)
-        .await
-        .map_err(DownloadError::Other)?;
-    Ok(Produced::File {
-        path,
-        ext: spec.ext.clone(),
-    })
+    if is_streaming_manifest(file.verified_path().await?, len).await? {
+        return Err(DownloadError::Other(
+            "muxer produced a streaming manifest; a single self-contained output file is required"
+                .into(),
+        ));
+    }
+    Ok((file, result))
 }
 
 fn walk_mux_workspace(
@@ -640,12 +777,6 @@ pub(crate) async fn record_warning(p: &DownloadParams, message: String) {
     }
 }
 
-fn temp_output(inputs: &MuxInputs<'_>, ext: &str) -> PathBuf {
-    inputs
-        .work_dir
-        .join(format!("{}.{ext}.mux{TEMP_EXT}", inputs.stem))
-}
-
 /// 流式重封装需要目标卷至少还有 `file_len`（产物 ≈ 源体积）+ 安全余量；无法探测按放行。
 fn remux_space_ok(avail: Option<u64>, file_len: u64) -> bool {
     match avail {
@@ -654,16 +785,11 @@ fn remux_space_ok(avail: Option<u64>, file_len: u64) -> bool {
     }
 }
 
-async fn remove_temp(path: &Path) {
-    if let Err(error) = tokio::fs::remove_file(path).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logger::report_warning("media-output", "remove_temporary_file", &error);
-    }
-}
-
 /// 纯 Rust TS → MP4：两遍顺序读，内存与文件体积无关。
-async fn streaming_mp4(inputs: &MuxInputs<'_>) -> Result<PathBuf, DownloadError> {
+async fn streaming_mp4(
+    inputs: &MuxInputs<'_>,
+    slot: &mut Option<Arc<RemuxWorkspace>>,
+) -> Result<MuxFile, DownloadError> {
     let file_len = tokio::fs::metadata(inputs.video).await?.len();
     let avail = crate::disk_space::available_space_checked(inputs.work_dir.to_path_buf()).await;
     if !remux_space_ok(avail, file_len) {
@@ -671,32 +797,29 @@ async fn streaming_mp4(inputs: &MuxInputs<'_>) -> Result<PathBuf, DownloadError>
             "insufficient disk space for remux: need ~{file_len}B + margin, have {avail:?}B"
         )));
     }
-    let tmp = temp_output(inputs, "mp4");
-    let src = inputs.video.to_path_buf();
-    let dst = tmp.clone();
-    let cancel = inputs.cancel.clone();
-    let joined =
-        tokio::task::spawn_blocking(move || crate::ts_remux::remux_file(&src, &dst, &cancel)).await;
-    match joined {
-        Ok(Ok(summary)) => {
-            log_streaming_remux(inputs.task_id, &summary);
-            Ok(tmp)
-        }
-        Ok(Err(error)) => {
-            remove_temp(&tmp).await;
-            if inputs.cancel.is_cancelled() {
-                Err(DownloadError::Cancelled)
-            } else {
-                Err(DownloadError::Io(error))
-            }
-        }
-        Err(error) => {
-            remove_temp(&tmp).await;
-            Err(DownloadError::Other(format!(
-                "remux worker failed: {error}"
-            )))
-        }
-    }
+    let workspace = inputs.acquire_workspace(slot).await?;
+    let attempt = MuxAttempt::reserve(workspace, "mp4").await?;
+    let src = inputs.video.to_owned();
+    let dst = attempt.permit.writers(&attempt.file.path)?;
+    let owner = Arc::clone(workspace);
+    let (file, _, summary) = attempt
+        .run(inputs.cancel, |cancel| async move {
+            tokio::task::spawn_blocking(move || {
+                let _owner = owner;
+                crate::ts_remux::remux_file(&src, dst, &cancel).map_err(|error| {
+                    if cancel.is_cancelled() {
+                        DownloadError::Cancelled
+                    } else {
+                        DownloadError::Io(error)
+                    }
+                })
+            })
+            .await
+            .map_err(|error| DownloadError::Other(format!("remux worker failed: {error}")))?
+        })
+        .await?;
+    log_streaming_remux(inputs.task_id, &summary);
+    Ok(file)
 }
 
 fn log_streaming_remux(task_id: &str, summary: &crate::ts_remux::Mp4Summary) {
@@ -741,33 +864,32 @@ fn copy_map_args(ext: &str, has_audio: bool) -> &'static [&'static str] {
     }
 }
 
-/// ffmpeg 封装到 `output`（任意临时扩展名，复用器由 `spec.format` 显式指定）。失败或取消时
-/// 清理 `output`。`expected_bytes` 为产物预估大小：封装期间输入与产物并存，空间不足时提前
-/// 返回错误，由调用方走降级路径。
-#[allow(clippy::too_many_arguments)]
+/// 只为自定义方案复制输入；所有方案的每次工具执行都单独签发候选件。
 async fn ffmpeg_mux(
+    inputs: &MuxInputs<'_>,
+    slot: &mut Option<Arc<RemuxWorkspace>>,
     ffmpeg: &Path,
-    video: &Path,
-    audio: Option<&Path>,
-    output: &Path,
     spec: &MuxSpec,
-    expected_bytes: u64,
-    work_dir: &Path,
-    cancel: &CancellationToken,
-) -> Result<(), DownloadError> {
-    if cancel.is_cancelled() {
-        return Err(DownloadError::Cancelled);
+) -> Result<MuxFile, DownloadError> {
+    if spec.isolated && inputs.workspace.is_none() {
+        return Err(DownloadError::Other(
+            "plugin mux requires a remux workspace".into(),
+        ));
     }
-    if let Some(parent) = output.parent() {
-        let avail = crate::disk_space::available_space_checked(parent.to_path_buf()).await;
-        if let Some(a) = avail
-            && a < expected_bytes.saturating_add(crate::disk_space::PRECHECK_MARGIN)
-        {
-            return Err(DownloadError::Other(format!(
-                "insufficient disk space for mux: need ~{expected_bytes}B + margin, have {a}B"
-            )));
-        }
+    let workspace = inputs.acquire_workspace(slot).await?;
+    if spec.isolated {
+        prepare_isolated(inputs, workspace, spec).await?;
     }
+    let expected_bytes = inputs.expected_bytes;
+    let avail = crate::disk_space::available_space_checked(workspace.root().to_owned()).await;
+    if let Some(a) = avail
+        && a < expected_bytes.saturating_add(crate::disk_space::PRECHECK_MARGIN)
+    {
+        return Err(DownloadError::Other(format!(
+            "insufficient disk space for mux: need ~{expected_bytes}B + margin, have {a}B"
+        )));
+    }
+    let audio = inputs.audio;
 
     let format = ["-f", spec.format.as_str()];
     let (first_args, aac_fallback): (Vec<&str>, bool) = match &spec.args {
@@ -785,28 +907,26 @@ async fn ffmpeg_mux(
     };
     // 不加 `+faststart`：它会在封装完成后把整份 mp4 再重写一遍（搬移 moov），本地播放
     // 不需要，只徒增一倍写盘。
-    let first = run_ffmpeg(ffmpeg, video, audio, output, &first_args, work_dir, cancel).await?;
+    let (file, first) = ffmpeg_attempt(inputs, workspace, ffmpeg, spec, &first_args).await?;
     if first.status.success() {
-        return Ok(());
+        return Ok(file);
     }
     let first_stderr = String::from_utf8_lossy(&first.stderr);
-    remove_temp(output).await;
 
     // 独立音轨编码 / 标签不被容器支持：视频直拷 + 音频转 AAC 再试一次，消除 QuickTime /
     // AVFoundation / Windows Media Player 无声及封装失败。
     let codec_incompatible = first_stderr.contains("Could not find tag for codec")
         || first_stderr.contains("codec not currently supported in container");
-    if aac_fallback && codec_incompatible && !cancel.is_cancelled() {
+    if !spec.isolated && aac_fallback && codec_incompatible && !inputs.cancel.is_cancelled() {
         tracing::debug!("Media copy mux codec incompatible; retrying with AAC");
         let mut args = copy_map_args(&spec.ext, true).to_vec();
         args.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]);
         args.extend(format);
-        let retry = run_ffmpeg(ffmpeg, video, audio, output, &args, work_dir, cancel).await?;
+        let (file, retry) = ffmpeg_attempt(inputs, workspace, ffmpeg, spec, &args).await?;
         if retry.status.success() {
             tracing::debug!("Media AAC mux fallback succeeded");
-            return Ok(());
+            return Ok(file);
         }
-        remove_temp(output).await;
         let retry_stderr = String::from_utf8_lossy(&retry.stderr);
         return Err(DownloadError::Other(format!(
             "ffmpeg copy failed with {}: {}; aac fallback failed with {}: {}",
@@ -823,28 +943,32 @@ async fn ffmpeg_mux(
     )))
 }
 
-/// 测试用：MP4 流复制（独立音轨不兼容时转 AAC），工作目录取产物所在目录。
+/// 测试用：MP4 流复制（独立音轨不兼容时转 AAC）。
 #[cfg(test)]
 pub(crate) async fn copy_to_mp4(
+    db: &Db,
     video: &Path,
     audio: Option<&Path>,
-    output: &Path,
     expected_bytes: u64,
     cancel: &CancellationToken,
     ffmpeg: &Path,
-) -> Result<(), DownloadError> {
-    let work_dir = output.parent().unwrap_or(Path::new("."));
-    ffmpeg_mux(
-        ffmpeg,
+) -> Result<MuxFile, DownloadError> {
+    let inputs = MuxInputs {
+        db,
+        task_id: "copy-to-mp4",
         video,
         audio,
-        output,
-        &MuxSpec::mp4(),
+        work_dir: video.parent().unwrap_or(Path::new(".")),
+        ffmpeg: Some(ffmpeg),
         expected_bytes,
-        work_dir,
         cancel,
-    )
-    .await
+        workspace: None,
+    };
+    let (produced, _) = produce(&inputs, &[Step::Ffmpeg(MuxSpec::mp4())]).await?;
+    let Produced::File { file, .. } = produced else {
+        return Err(DownloadError::Other("ffmpeg produced no file".into()));
+    };
+    Ok(file)
 }
 
 /// stderr 末尾的若干字符（错误原因在最后几行）。
@@ -856,16 +980,15 @@ fn stderr_tail(stderr: &str, max_chars: usize) -> String {
         .collect()
 }
 
-/// 运行一次 `ffmpeg -y -i <video> [-i <audio>] <args> <output>`；取消或无法启动时清理 `output`。
-async fn run_ffmpeg(
+/// 运行一次 `ffmpeg -y -i <video> [-i <audio>] <args> <output>`；由产物所有者清理。
+fn ffmpeg_command(
     ffmpeg: &Path,
     video: &Path,
     audio: Option<&Path>,
     output: &Path,
     args: &[&str],
     work_dir: &Path,
-    cancel: &CancellationToken,
-) -> Result<std::process::Output, DownloadError> {
+) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(ffmpeg);
     crate::proc::no_console_window(&mut cmd);
     cmd.current_dir(work_dir)
@@ -883,7 +1006,14 @@ async fn run_ffmpeg(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    cmd
+}
 
+async fn run_ffmpeg(
+    mut cmd: tokio::process::Command,
+    separate_audio: bool,
+    cancel: CancellationToken,
+) -> Result<std::process::Output, DownloadError> {
     let started = std::time::Instant::now();
     let result = async {
         use tokio::io::AsyncReadExt;
@@ -894,8 +1024,8 @@ async fn run_ffmpeg(
         let mut stderr = Vec::new();
         let status = tokio::select! {
             () = cancel.cancelled() => {
-                // Don't release the workspace until the process has stopped writing.
-                child.kill().await.map_err(process_error)?;
+                drop(pipe);
+                stop_ffmpeg(&mut child).await.map_err(process_error)?;
                 return Err(DownloadError::Cancelled);
             }
             result = async {
@@ -908,8 +1038,9 @@ async fn run_ffmpeg(
             } => match result {
                 Ok((status, ())) => status,
                 Err(error) => {
-                    if let Err(kill_error) = child.kill().await {
-                        tracing::debug!(%kill_error, "Failed to stop ffmpeg after process I/O error");
+                    drop(pipe);
+                    if let Err(stop_error) = stop_ffmpeg(&mut child).await {
+                        crate::logger::report_warning("media-output", "stop_ffmpeg", &stop_error);
                     }
                     return Err(process_error(error));
                 }
@@ -922,11 +1053,8 @@ async fn run_ffmpeg(
         })
     }
     .await;
-    if result.is_err() {
-        remove_temp(output).await;
-    }
     tracing::info!(
-        separate_audio = audio.is_some(),
+        separate_audio,
         outcome = match &result {
             Ok(output) if output.status.success() => "completed",
             Ok(_) => "nonzero_exit",
@@ -939,12 +1067,24 @@ async fn run_ffmpeg(
     result
 }
 
+// A failed kill request is not an exit acknowledgement. The tool may have
+// raced us to exit or may still be writing; reap it in either case.
+async fn stop_ffmpeg(child: &mut tokio::process::Child) -> io::Result<()> {
+    if let Err(error) = child.start_kill() {
+        tracing::debug!(%error, "Failed to signal ffmpeg; waiting for exit");
+    }
+    child.wait().await?;
+    Ok(())
+}
+
 /// 同目录其它未完成任务已登记的文件名（小写），占名换名时避开它们。
-pub(crate) async fn sibling_avoid(p: &DownloadParams) -> std::collections::HashSet<String> {
-    p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
-        .await
-        .map(|names| names.into_iter().map(|n| n.to_lowercase()).collect())
-        .unwrap_or_default()
+pub(crate) async fn sibling_avoid(
+    p: &DownloadParams,
+) -> Result<std::collections::HashSet<String>, DownloadError> {
+    let names =
+        p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
+            .await?;
+    Ok(names.into_iter().map(|n| n.to_lowercase()).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -968,112 +1108,19 @@ fn workspace_lock(scratch: &Path) -> Arc<WorkspaceLock> {
     lock
 }
 
-const SCRATCH_OWNER: &str = ".owner";
 pub(crate) const SCRATCH_RECEIPT_PREFIX: &str = "remux_workspace_";
 
 pub(crate) fn scratch_receipt_key(task_id: &str) -> String {
     format!("{SCRATCH_RECEIPT_PREFIX}{task_id}")
 }
 
-fn scratch_path(save_dir: &Path, nonce: uuid::Uuid) -> PathBuf {
-    save_dir.join(format!(".fdremux-{nonce}"))
-}
-
-#[derive(Deserialize, Serialize)]
-struct ScratchReceipt {
-    save_dir: PathBuf,
-    nonce: String,
-    owner: PersistentFileVersion,
-}
-
-pub(crate) async fn reclaim_scratch_receipt(receipt: &str) -> io::Result<()> {
-    let receipt: ScratchReceipt = serde_json::from_str(receipt).map_err(io::Error::other)?;
-    tokio::task::spawn_blocking(move || receipt.reclaim()).await?
-}
-
-impl ScratchReceipt {
-    fn reclaim(&self) -> io::Result<()> {
-        let nonce = uuid::Uuid::parse_str(&self.nonce).map_err(io::Error::other)?;
-        reclaim_scratch(&scratch_path(&self.save_dir, nonce), &self.owner)
-    }
-}
-
-fn create_scratch(path: &Path) -> io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(path)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir(path)?;
-    let marker = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path.join(SCRATCH_OWNER))?;
-    fs2::FileExt::try_lock_exclusive(&marker)?;
-    Ok(marker)
-}
-
-fn open_scratch_marker(path: &Path) -> io::Result<std::fs::File> {
-    if !std::fs::symlink_metadata(path)?.is_dir() {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    let marker = path.join(SCRATCH_OWNER);
-    if !std::fs::symlink_metadata(&marker)?.is_file() {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(marker)
-}
-
-fn remove_owned_scratch(path: &Path, owner: &std::fs::File) -> io::Result<()> {
-    let marker = open_scratch_marker(path)?;
-    if crate::file_hash::same_file(&marker, owner)? {
-        // Leave the ownership stamp in place if removing a staged copy fails.
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            if entry.file_name() != SCRATCH_OWNER {
-                if entry.file_type()?.is_dir() {
-                    std::fs::remove_dir_all(entry.path())?;
-                } else {
-                    std::fs::remove_file(entry.path())?;
-                }
-            }
-        }
-        std::fs::remove_file(path.join(SCRATCH_OWNER))?;
-        std::fs::remove_dir(path)?;
-    }
-    Ok(())
-}
-
-fn reclaim_scratch(path: &Path, expected: &PersistentFileVersion) -> io::Result<()> {
-    let marker = match open_scratch_marker(path) {
-        Ok(marker) => marker,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if &PersistentFileVersion::of(&marker)? != expected {
-        return Ok(());
-    }
-    // A second process may still be using the same workspace.
-    fs2::FileExt::try_lock_exclusive(&marker)?;
-    remove_owned_scratch(path, &marker)
-}
-
 /// Private tool working directory. Tracks are copied lazily and never linked
 /// into it. A same-task retry waits for any detached tool or copy to finish.
 #[derive(Debug)]
 pub struct RemuxWorkspace {
-    root: PathBuf,
-    scratch: PathBuf,
-    owner: std::fs::File,
+    scratch: scratch::Scratch,
     video: RemuxTrack,
     audio: Option<RemuxTrack>,
-    prepared: Mutex<bool>,
-    _lease: tokio::sync::OwnedMutexGuard<()>,
 }
 
 #[derive(Debug)]
@@ -1103,52 +1150,24 @@ impl RemuxWorkspace {
         let audio = audio.map(|path| track("audio", path)).transpose()?;
         let save_dir = tokio::fs::canonicalize(save_dir).await?;
         let lock_key = save_dir.join(format!(".fdremux-{}", hex::encode(Sha256::digest(task_id))));
+        let deadline = scratch::cleanup_deadline();
         let lease = tokio::select! {
             () = cancel.cancelled() => return Err(DownloadError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
             lease = workspace_lock(&lock_key).lock_owned() => lease,
         };
-        // Only a receipt in our task database can identify abandoned scratch.
-        let receipt = scratch_receipt_key(task_id);
-        let previous = db
-            .get_config(&receipt)
-            .await?
-            .map(|value| serde_json::from_str::<ScratchReceipt>(&value))
-            .transpose()
-            .map_err(io::Error::other)?;
-        let nonce = uuid::Uuid::new_v4();
-        let scratch = scratch_path(&save_dir, nonce);
-        let (workspace, new_receipt) = tokio::task::spawn_blocking(move || {
-            if let Some(previous) = previous {
-                previous.reclaim()?;
-            }
-            let owner = create_scratch(&scratch)?;
-            let workspace = Arc::new(Self {
-                root: scratch.join("work"),
-                scratch,
-                owner,
-                video,
-                audio,
-                prepared: Mutex::new(false),
-                _lease: lease,
-            });
-            std::fs::create_dir(&workspace.root)?;
-            std::fs::create_dir(workspace.root.join(Self::OUTPUT_DIR))?;
-            let new_receipt = serde_json::to_string(&ScratchReceipt {
-                save_dir,
-                nonce: nonce.to_string(),
-                owner: PersistentFileVersion::of(&workspace.owner)?,
-            })
-            .map_err(io::Error::other)?;
-            Ok::<_, io::Error>((workspace, new_receipt))
-        })
-        .await
-        .map_err(io::Error::other)??;
-        db.set_config(&receipt, &new_receipt).await?;
-        Ok(workspace)
+        let scratch = scratch::Scratch::create(db, task_id, save_dir, lease, deadline).await?;
+        Ok(Arc::new(Self {
+            scratch,
+            video,
+            audio,
+        }))
     }
 
     pub(crate) fn root(&self) -> &Path {
-        &self.root
+        self.scratch.root()
     }
 
     pub(crate) fn video(&self) -> &str {
@@ -1165,49 +1184,8 @@ impl RemuxWorkspace {
     }
 
     async fn prepare_from(self: &Arc<Self>, video: &Path) -> std::io::Result<()> {
-        if self.prepared.try_lock().is_ok_and(|prepared| *prepared) {
-            return Ok(());
-        }
-        let workspace = Arc::clone(self);
-        // HLS may have published the raw video under its final name before
-        // making a single-track attempt.
-        let video = (video != self.video.source).then(|| video.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let mut prepared = workspace
-                .prepared
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if !*prepared {
-                let stage = |track: &RemuxTrack, source: &Path| -> std::io::Result<()> {
-                    let destination = workspace.root.join(&track.relative);
-                    if let Some(parent) = destination.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::copy(source, destination)?;
-                    Ok(())
-                };
-                stage(
-                    &workspace.video,
-                    video.as_deref().unwrap_or(&workspace.video.source),
-                )?;
-                if let Some(audio) = &workspace.audio {
-                    stage(audio, &audio.source)?;
-                }
-                *prepared = true;
-            }
-            Ok(())
-        })
-        .await?
-    }
-}
-
-impl Drop for RemuxWorkspace {
-    fn drop(&mut self) {
-        if let Err(error) = remove_owned_scratch(&self.scratch, &self.owner)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::logger::report_warning("media-output", "remove_remux_scratch", &error);
-        }
+        // HLS may have already published the original video under another name.
+        self.scratch.prepare(self, video).await
     }
 }
 
@@ -1238,7 +1216,7 @@ pub(crate) enum StageOutcome {
 pub(crate) struct Product {
     pub path: PathBuf,
     pub file_name: String,
-    _workspace: Arc<RemuxWorkspace>,
+    workspace: Arc<RemuxWorkspace>,
 }
 
 /// 调用声明了 `remux` 的插件（无则直接返回全局方案）。`cancel` 取消（暂停 / 删除）返回
@@ -1288,11 +1266,11 @@ pub(crate) async fn plugin_stage(
             Ok(StageOutcome::Product(Product {
                 path,
                 file_name,
-                _workspace: workspace,
+                workspace,
             }))
         }
         Ok(drive::RemuxDecision::Plan(plan)) => Ok(StageOutcome::Plan {
-            workspace: plan.needs_workspace().then_some(workspace),
+            workspace: Some(workspace),
             plan,
         }),
         Ok(drive::RemuxDecision::Cancelled) => Err(DownloadError::Cancelled),
@@ -1336,10 +1314,14 @@ pub(crate) async fn resolve_product(
         .map_err(|e| format!("output '{rel}' 无法解析: {e}"))?;
     let within_output = output_local && resolved.starts_with(root.join(RemuxWorkspace::OUTPUT_DIR));
     let at_root = root_level && resolved.parent() == Some(root.as_path());
-    if !within_output && !at_root {
+    if (!within_output && !at_root) || resolved != joined {
         return Err(format!("output '{rel}' 位于输出目录之外"));
     }
-    if is_streaming_manifest(&resolved, meta.len())
+    let stamp = PersistentFileVersion::capture(&resolved)
+        .await
+        .map_err(|e| format!("output '{rel}' 无法读取: {e}"))?
+        .ok_or_else(|| format!("output '{rel}' 不是普通文件"))?;
+    if is_streaming_manifest(&resolved, stamp.len())
         .await
         .map_err(|e| format!("output '{rel}' 无法读取: {e}"))?
     {
@@ -1347,6 +1329,11 @@ pub(crate) async fn resolve_product(
             "output '{rel}' is a streaming manifest; a single self-contained output file is required"
         ));
     }
+    workspace
+        .scratch
+        .product(&resolved, stamp)
+        .await
+        .map_err(|error| format!("output '{rel}' 无法确认归属: {error}"))?;
     Ok(resolved)
 }
 
@@ -1493,89 +1480,21 @@ pub(crate) fn product_file_name(file_name: &str, output: &Path) -> String {
     }
 }
 
-/// Call under the publication lock. Invalidate before replacing the raw path:
-/// even a crash after rename must not let a same-length product resume as raw.
-pub(crate) async fn replace_dash_raw_track(
-    db: &Db,
-    checkpoint: &str,
-    src: &Path,
-    raw: &Path,
-) -> Result<(), DownloadError> {
-    let previous = db.get_config(checkpoint).await?;
-    db.set_config(checkpoint, Db::DASH_FINALIZED_CHECKPOINT)
-        .await?;
-    if let Err(error) = tokio::fs::rename(src, raw).await {
-        if let Some(previous) = previous {
-            db.set_config(checkpoint, &previous).await?;
-        } else {
-            db.delete_config(checkpoint).await?;
+impl Product {
+    pub(crate) async fn verified_source(
+        &self,
+        publication: &crate::download_manager::content_reuse::ReusePublication<'_>,
+    ) -> Result<&Path, DownloadError> {
+        if publication.is_protected(&self.path).await {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "remux product is used by another download",
+            )
+            .into());
         }
-        return Err(error.into());
+        self.workspace.scratch.product_size(&self.path).await?;
+        Ok(&self.path)
     }
-    Ok(())
-}
-
-/// 把插件成品定稿为最终文件。目标等于原始 DASH 视频轨时直接替换它；否则按不覆盖语义占名。
-/// 写回 DB 文件名与大小、删除临时目录，返回受保护的最终路径和大小；输入由调用方随后删除。
-pub(crate) async fn adopt_product(
-    p: &DownloadParams,
-    save_dir: &Path,
-    product: Product,
-    raw_track: Option<&Path>,
-    avoid: &std::collections::HashSet<String>,
-) -> Result<(std::sync::Arc<Path>, i64), DownloadError> {
-    let target = save_dir.join(&product.file_name);
-    let publication = crate::download_manager::content_reuse::ReusePublication::lock(&p.db).await;
-    if publication.is_protected(&product.path).await {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "remux product is used by another download",
-        )
-        .into());
-    }
-    if let Some(raw) = raw_track {
-        publication.ensure_not_moving(raw).await?;
-    }
-    let size = i64::try_from(tokio::fs::metadata(&product.path).await?.len()).unwrap_or(i64::MAX);
-    let checkpoint = raw_track.map(|_| format!("hls_resume_{}", p.task_id));
-    let name = if let Some(raw) = raw_track.filter(|raw| *raw == target.as_path()) {
-        if crate::download_manager::content_reuse::is_linked_path(&p.db, raw, &[]).await {
-            return Err(
-                io::Error::new(io::ErrorKind::AlreadyExists, "raw DASH track is shared").into(),
-            );
-        }
-        if let Some(key) = checkpoint.as_deref() {
-            replace_dash_raw_track(&p.db, key, &product.path, raw).await?;
-        }
-        product.file_name
-    } else {
-        crate::downloader::claim_output_name_locked(
-            &publication,
-            &product.path,
-            save_dir,
-            &product.file_name,
-            &p.overwrite,
-            avoid,
-            false,
-        )
-        .await?
-    };
-    let path = save_dir.join(&name);
-    let recorded = match checkpoint.as_deref() {
-        Some(checkpoint) => {
-            p.db.record_dash_final_output(&p.task_id, &name, size, checkpoint)
-                .await
-        }
-        None => p.db.update_task_file_info(&p.task_id, &name, size).await,
-    };
-    if let Err(error) = recorded {
-        // An alternate name still has no owner if publication was rejected.
-        if raw_track != Some(path.as_path()) {
-            remove_temp(&path).await;
-        }
-        return Err(error.into());
-    }
-    Ok((publication.protect_intermediate(path), size))
 }
 
 #[cfg(test)]
@@ -1836,12 +1755,10 @@ mod tests {
 
     #[tokio::test]
     async fn remux_product_excludes_staged_and_external_files() {
-        let save = std::env::temp_dir().join(format!("fd-media-output-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&save).unwrap();
+        let (_root, db, save) = Db::isolated_output().await;
         let video = save.join("input.ts");
         std::fs::write(&video, b"v").unwrap();
         let cancel = CancellationToken::new();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let workspace = RemuxWorkspace::new(&db, "product", &save, &video, None, &cancel)
             .await
             .unwrap();
@@ -1877,11 +1794,9 @@ mod tests {
 
     #[tokio::test]
     async fn remux_product_rejects_extensionless_flat_segment_lists() {
-        let save = std::env::temp_dir().join(format!("fd-remux-flat-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&save).unwrap();
+        let (_root, db, save) = Db::isolated_output().await;
         let input = save.join("input.ts");
         std::fs::write(&input, b"source").unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let cancel = CancellationToken::new();
         let workspace = RemuxWorkspace::new(&db, "flat", &save, &input, None, &cancel)
             .await
@@ -1907,52 +1822,284 @@ mod tests {
         std::fs::remove_dir_all(save).unwrap();
     }
 
+    // Preserve the real DB receipt and filesystem entries while releasing the
+    // live writer, just as a process exit would. No fabricated deletion grants.
+    fn abandon(workspace: Arc<RemuxWorkspace>) -> PathBuf {
+        let scratch = workspace.root().parent().unwrap().to_owned();
+        let held = scratch.with_extension("held");
+        std::fs::rename(&scratch, &held).unwrap();
+        drop(workspace);
+        std::fs::rename(held, &scratch).unwrap();
+        scratch
+    }
+
+    #[test]
+    fn remux_queued_retry_expires_with_lease_and_original_receipt_intact() {
+        use std::time::Duration;
+        use tokio::time::{Instant, timeout};
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (_root, db, save) = Db::isolated_output().await;
+                let video = save.join("input.ts");
+                std::fs::write(&video, b"source").unwrap();
+                let workspace = RemuxWorkspace::new(
+                    &db,
+                    "queued",
+                    &save,
+                    &video,
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                workspace.prepare_from(&video).await.unwrap();
+                let input = workspace.root().join(workspace.video());
+                let root = abandon(workspace);
+                let key = scratch_receipt_key("queued");
+                let receipt = db.get_config(&key).await.unwrap().unwrap();
+
+                // Saturate the actual blocking pool until the async waiter has timed out.
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+                ready.await.unwrap();
+                let lock = Arc::new(WorkspaceLock::default());
+                let lease = Arc::clone(&lock).lock_owned().await;
+                let deadline = Instant::now() + Duration::from_millis(250);
+                let error = scratch::Scratch::create(&db, "queued", save, lease, deadline)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert!(lock.try_lock().is_err());
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                // The lease comes back only once the expired job has actually run.
+                drop(timeout(Duration::from_secs(5), lock.lock()).await.unwrap());
+                assert_eq!(std::fs::read(input).unwrap(), b"source");
+                assert!(root.join(".owner").is_file());
+                assert_eq!(db.get_config(&key).await.unwrap().unwrap(), receipt);
+                reclaim_scratch_receipt(&db, &receipt, cleanup_deadline())
+                    .await
+                    .unwrap();
+                assert!(!root.try_exists().unwrap());
+                assert_eq!(std::fs::read(video).unwrap(), b"source");
+            });
+    }
+
+    #[tokio::test]
+    async fn remux_retirement_preserves_unknown_members_and_replaced_products() {
+        let (_root, db, save) = Db::isolated_output().await;
+        let video = save.join("clip.ts");
+        std::fs::write(&video, b"video").unwrap();
+        let cancel = CancellationToken::new();
+        let workspace = RemuxWorkspace::new(&db, "members", &save, &video, None, &cancel)
+            .await
+            .unwrap();
+        workspace.prepare_from(&video).await.unwrap();
+        let dir = workspace.root().join("output/nested");
+        std::fs::create_dir(&dir).unwrap();
+        let product = dir.join("out.mkv");
+        std::fs::write(&product, b"media").unwrap();
+        resolve_product(&workspace, "output/nested/out.mkv")
+            .await
+            .unwrap();
+        std::fs::rename(&product, save.join("moved")).unwrap();
+        std::fs::write(&product, b"other").unwrap();
+        assert!(
+            resolve_product(&workspace, "output/nested/out.mkv")
+                .await
+                .is_err()
+        );
+        let unknown = dir.join("unrelated");
+        std::fs::write(&unknown, b"keep").unwrap();
+        let scratch = workspace.root().parent().unwrap().to_owned();
+        drop(workspace);
+        let receipt = db
+            .get_config(&scratch_receipt_key("members"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reclaim_scratch_receipt(&db, &receipt, cleanup_deadline())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&product).unwrap(), b"other");
+        std::fs::remove_file(&product).unwrap();
+        assert!(
+            reclaim_scratch_receipt(&db, &receipt, cleanup_deadline())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"keep");
+        assert!(scratch.join(".owner").exists());
+        std::fs::remove_file(unknown).unwrap();
+        reclaim_scratch_receipt(&db, &receipt, cleanup_deadline())
+            .await
+            .unwrap();
+        assert!(!scratch.exists());
+        assert_eq!(std::fs::read(video).unwrap(), b"video");
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remux_marker_only_receipt_cannot_retire_unknown_files() {
+        let (_root, db, save) = Db::isolated_output().await;
+        let nonce = uuid::Uuid::new_v4();
+        let scratch = save.join(format!(".fdremux-{nonce}"));
+        std::fs::create_dir_all(scratch.join("work/output")).unwrap();
+        let owner = std::fs::File::create_new(scratch.join(".owner")).unwrap();
+        let receipt = serde_json::json!({
+            "save_dir": save,
+            "nonce": nonce.to_string(),
+            "owner": PersistentFileVersion::of(&owner).unwrap(),
+        });
+        drop(owner);
+        let user_file = scratch.join("work/output/mux.mp4");
+        std::fs::write(&user_file, b"not an engine candidate").unwrap();
+        assert!(
+            reclaim_scratch_receipt(&db, &receipt.to_string(), cleanup_deadline())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(user_file).unwrap(),
+            b"not an engine candidate"
+        );
+        assert!(scratch.join(".owner").is_file());
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remux_candidate_permit_does_not_transfer_to_same_name_replacement() {
+        let (_root, db, save) = Db::isolated_output().await;
+        let workspace = RemuxWorkspace::new(
+            &db,
+            "candidate",
+            &save,
+            Path::new("v.ts"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let relative = "output/attempt/mux.mp4";
+        let attempt = workspace.scratch.reserve_attempt(relative).await.unwrap();
+        let path = workspace.root().join(relative);
+        let (mut video, mut audio) = attempt.writers(&path).unwrap();
+        std::fs::rename(&path, save.join("moved")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(attempt.writers(&path).is_err());
+        std::io::Write::write_all(&mut video, b"video").unwrap();
+        std::io::Write::write_all(&mut audio, b"A").unwrap();
+        assert_eq!(std::fs::read(save.join("moved")).unwrap(), b"Aideo");
+        assert!(workspace.scratch.finish_attempt(attempt).await.is_err());
+        drop(workspace);
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remux_recovery_requires_original_directory_even_after_owner_unlink() {
+        let (_root, db, save) = Db::isolated_output().await;
+        let workspace = RemuxWorkspace::new(
+            &db,
+            "owner",
+            &save,
+            Path::new("v.ts"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let receipt = db
+            .get_config(&scratch_receipt_key("owner"))
+            .await
+            .unwrap()
+            .unwrap();
+        let scratch = abandon(workspace);
+        std::fs::remove_dir(scratch.join("work/output")).unwrap();
+        std::fs::remove_dir(scratch.join("work")).unwrap();
+        std::fs::remove_file(scratch.join(".owner")).unwrap();
+        let held = save.join("original");
+        std::fs::rename(&scratch, &held).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        assert!(
+            reclaim_scratch_receipt(&db, &receipt, cleanup_deadline())
+                .await
+                .is_err()
+        );
+        assert!(scratch.is_dir());
+        std::fs::remove_dir(&scratch).unwrap();
+        std::fs::rename(held, &scratch).unwrap();
+        reclaim_scratch_receipt(&db, &receipt, cleanup_deadline())
+            .await
+            .unwrap();
+        assert!(!scratch.exists());
+        std::fs::remove_dir(save).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remux_retirement_rejects_replaced_input_parent_and_linked_output() {
+        let (_root, db, save) = Db::isolated_output().await;
+        let video = save.join("clip.ts");
+        std::fs::write(&video, b"video").unwrap();
+        let workspace =
+            RemuxWorkspace::new(&db, "links", &save, &video, None, &CancellationToken::new())
+                .await
+                .unwrap();
+        workspace.prepare_from(&video).await.unwrap();
+        let input = workspace.root().join(workspace.video());
+        let dir = input.parent().unwrap();
+        std::fs::rename(dir, save.join("moved")).unwrap();
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(&input, b"other").unwrap();
+        let alias = workspace.root().join("output/alias.mkv");
+        std::fs::hard_link(&video, &alias).unwrap();
+        assert!(
+            resolve_product(&workspace, "output/alias.mkv")
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(alias).unwrap();
+        drop(workspace);
+        assert_eq!(std::fs::read(&input).unwrap(), b"other");
+        assert_eq!(std::fs::read(&video).unwrap(), b"video");
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
     #[tokio::test]
     async fn remux_retry_reclaims_only_its_abandoned_workspace() {
-        let save = std::env::temp_dir().join(format!("fd-remux-retry-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&save).unwrap();
+        let (_root, db, save) = Db::isolated_output().await;
         let video = save.join("input.ts");
         std::fs::write(&video, b"current").unwrap();
         let cancel = CancellationToken::new();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        let nonce = uuid::Uuid::new_v4();
         let save = std::fs::canonicalize(save).unwrap();
-        let abandoned = scratch_path(&save, nonce);
-        let marker = create_scratch(&abandoned).unwrap();
-        std::fs::write(abandoned.join("partial"), b"partial copy").unwrap();
-        db.set_config(
-            &scratch_receipt_key("retry"),
-            &serde_json::to_string(&ScratchReceipt {
-                save_dir: save.clone(),
-                nonce: nonce.to_string(),
-                owner: PersistentFileVersion::of(&marker).unwrap(),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        drop(marker);
+        let previous = RemuxWorkspace::new(&db, "retry", &save, &video, None, &cancel)
+            .await
+            .unwrap();
+        previous.prepare_from(&video).await.unwrap();
+        std::fs::write(previous.root().join("output/mux.mp4"), b"partial copy").unwrap();
+        resolve_product(&previous, "output/mux.mp4").await.unwrap();
+        let abandoned = abandon(previous);
         let unrelated = save.join(format!(".fdremux-{}", hex::encode(Sha256::digest("retry"))));
         std::fs::create_dir(&unrelated).unwrap();
         std::fs::write(unrelated.join("sentinel"), b"unrelated directory").unwrap();
-        let replaced_nonce = uuid::Uuid::new_v4();
-        let replaced = scratch_path(&save, replaced_nonce);
-        let original = create_scratch(&replaced).unwrap();
-        db.set_config(
-            &scratch_receipt_key("other task"),
-            &serde_json::to_string(&ScratchReceipt {
-                save_dir: save.clone(),
-                nonce: replaced_nonce.to_string(),
-                owner: PersistentFileVersion::of(&original).unwrap(),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        drop(original);
+        let original = RemuxWorkspace::new(&db, "other task", &save, &video, None, &cancel)
+            .await
+            .unwrap();
+        let replaced = abandon(original);
         std::fs::rename(&replaced, save.join("moved-scratch")).unwrap();
         std::fs::create_dir(&replaced).unwrap();
-        std::fs::write(replaced.join(SCRATCH_OWNER), []).unwrap();
+        std::fs::write(replaced.join(".owner"), []).unwrap();
         std::fs::write(replaced.join("sentinel"), b"replacement").unwrap();
         let other = RemuxWorkspace::new(&db, "other task", &save, &video, None, &cancel)
             .await
@@ -1980,7 +2127,7 @@ mod tests {
             std::fs::read(other.root().join(other.video())).unwrap(),
             b"current"
         );
-        let retry_scratch = retry.scratch.clone();
+        let retry_scratch = retry.root().parent().unwrap().to_owned();
         drop(retry);
         assert!(!retry_scratch.exists());
         drop(other);
@@ -1989,13 +2136,14 @@ mod tests {
 
     #[tokio::test]
     async fn remux_task_deletion_reclaims_stamped_scratch_and_retries_busy_cleanup() {
-        let save = std::env::temp_dir().join(format!("fd-remux-delete-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&save).unwrap();
+        let (_root, db, save) = Db::isolated_output().await;
         let save = std::fs::canonicalize(save).unwrap();
         let save_dir = save.to_str().unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let video = save.join("video-copy");
+        std::fs::write(&video, b"abandoned track").unwrap();
+        let cancel = CancellationToken::new();
         let mut scratch = Vec::new();
-        for id in ["single", "batch", "busy"] {
+        for id in ["single", "batch", "busy", "history"] {
             db.insert_task(
                 id,
                 "https://example.com/clip.mpd",
@@ -2010,25 +2158,42 @@ mod tests {
             )
             .await
             .unwrap();
-            let nonce = uuid::Uuid::new_v4();
-            let dir = scratch_path(&save, nonce);
-            let marker = create_scratch(&dir).unwrap();
-            std::fs::write(dir.join("video-copy"), b"abandoned track").unwrap();
-            let key = scratch_receipt_key(id);
-            let receipt = serde_json::to_string(&ScratchReceipt {
-                save_dir: save.clone(),
-                nonce: nonce.to_string(),
-                owner: PersistentFileVersion::of(&marker).unwrap(),
-            })
-            .unwrap();
-            db.set_config(&key, &receipt).await.unwrap();
-            let locked_marker = (id == "busy").then_some(marker);
-            scratch.push((key, dir, locked_marker));
+            let workspace = RemuxWorkspace::new(&db, id, &save, &video, None, &cancel)
+                .await
+                .unwrap();
+            workspace.prepare_from(&video).await.unwrap();
+            let dir = abandon(workspace);
+            let locked_marker = (id == "busy").then(|| {
+                let file = std::fs::File::open(dir.join(".owner")).unwrap();
+                fs2::FileExt::try_lock_exclusive(&file).unwrap();
+                file
+            });
+            scratch.push((scratch_receipt_key(id), dir, locked_marker));
         }
-        let unrelated = scratch_path(&save, uuid::Uuid::new_v4());
-        drop(create_scratch(&unrelated).unwrap());
+        let unrelated = save.join(format!(".fdremux-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join(".owner"), []).unwrap();
         std::fs::write(unrelated.join("sentinel"), b"unowned").unwrap();
 
+        let unregistered = Db::connect("sqlite::memory:").await.unwrap();
+        let receipt = db.get_config(&scratch[0].0).await.unwrap().unwrap();
+        assert!(
+            reclaim_scratch_receipt(&unregistered, &receipt, cleanup_deadline())
+                .await
+                .is_err()
+        );
+        assert!(scratch[0].1.join(".owner").exists());
+        assert!(
+            reclaim_scratch_receipt(&db, &receipt, tokio::time::Instant::now())
+                .await
+                .is_err()
+        );
+        assert!(scratch[0].1.join(".owner").exists());
+        sqlx::query("UPDATE tasks SET file_missing = 2 WHERE id = 'history'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.delete_task("history").await.unwrap();
         db.delete_task("single").await.unwrap();
         assert!(!scratch[0].1.exists());
         assert!(db.get_config(&scratch[0].0).await.unwrap().is_none());
@@ -2037,12 +2202,13 @@ mod tests {
             .unwrap();
         assert!(!scratch[1].1.exists());
         assert!(db.get_config(&scratch[1].0).await.unwrap().is_none());
-        assert!(scratch[2].1.join("video-copy").exists());
+        assert!(scratch[2].1.join("work/inputs/video/video-copy").exists());
         assert!(db.get_config(&scratch[2].0).await.unwrap().is_some());
 
         drop(scratch[2].2.take());
         db.recover_deleted_remux_scratch().await.unwrap();
         assert!(!scratch[2].1.exists());
+        assert!(scratch[3].1.join("work/inputs/video/video-copy").exists());
         assert!(db.get_config(&scratch[2].0).await.unwrap().is_none());
         assert_eq!(
             std::fs::read(unrelated.join("sentinel")).unwrap(),
@@ -2051,19 +2217,250 @@ mod tests {
         std::fs::remove_dir_all(save).unwrap();
     }
 
+    #[tokio::test]
+    async fn builtin_mux_streaming_failure_keeps_old_name_and_source() {
+        let (_root, db, save) = Db::isolated_output().await;
+        let video = save.join("clip.ts");
+        let old = save.join("clip.mp4.mux.fdownloading");
+        std::fs::write(&video, b"invalid transport stream").unwrap();
+        std::fs::write(&old, b"unrelated").unwrap();
+        let cancel = CancellationToken::new();
+        let inputs = MuxInputs {
+            db: &db,
+            task_id: "stream",
+            video: &video,
+            audio: None,
+            work_dir: &save,
+            ffmpeg: None,
+            expected_bytes: 24,
+            cancel: &cancel,
+            workspace: None,
+        };
+        let steps = plan_steps(&plan("mp4"), &plan("mp4"), SourceFormat::Ts, false, false);
+        let (result, warning) = produce(&inputs, &steps).await.unwrap();
+        assert!(matches!(result, Produced::Keep { ext: Some("ts") }));
+        assert!(warning.unwrap().contains("已改用 ts"));
+        assert_eq!(std::fs::read(video).unwrap(), b"invalid transport stream");
+        assert_eq!(std::fs::read(old).unwrap(), b"unrelated");
+        assert!(!std::fs::read_dir(save).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".fdremux-")
+        }));
+    }
+
+    #[tokio::test]
+    async fn builtin_mux_dropped_waiter_keeps_workspace_until_writer_exits() {
+        use tokio::sync::oneshot;
+        use tokio::time::{Duration, timeout};
+
+        let (_root, db, save) = Db::isolated_output().await;
+        let video = save.join("clip.ts");
+        let cancel = CancellationToken::new();
+        let workspace = RemuxWorkspace::new(&db, "pending", &save, &video, None, &cancel)
+            .await
+            .unwrap();
+        let attempt = MuxAttempt::reserve(&workspace, "mp4").await.unwrap();
+        let output = attempt.file.path.clone();
+        let root = workspace.root().parent().unwrap().to_owned();
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        drop(workspace);
+        {
+            let output = output.clone();
+            let waiter = attempt.run(&cancel, |token| async move {
+                std::fs::write(&output, b"partial")?;
+                started.send(()).unwrap();
+                token.cancelled().await;
+                blocked.await.unwrap();
+                std::fs::write(output, b"last write")?;
+                Ok(())
+            });
+            tokio::pin!(waiter);
+            tokio::select! {
+                result = &mut waiter => panic!("writer exited before release: {result:?}"),
+                result = ready => result.unwrap(),
+            }
+        }
+        assert_eq!(std::fs::read(&output).unwrap(), b"partial");
+        assert!(root.join(".owner").is_file());
+        release.send(()).unwrap();
+        let retry = timeout(
+            Duration::from_secs(5),
+            RemuxWorkspace::new(&db, "pending", &save, &video, None, &cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !root.exists(),
+            "the last write must be stamped before retirement"
+        );
+        drop(retry);
+    }
+
+    #[cfg(unix)]
+    fn mux_tool(save: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = save.join("ffmpeg");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\nset -eu\nfor output do :; done\n{script}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tool
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builtin_mux_aac_retry_gets_fresh_candidate_and_rechecks_handoff() {
+        let (_root, db, save) = Db::isolated_output().await;
+        let video = save.join("clip.ts");
+        let audio = save.join("clip.audio");
+        let legacy = save.join("clip.mp4.mux.fdownloading");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(&legacy, b"unrelated").unwrap();
+        let tool = mux_tool(
+            &save,
+            r#"
+            [ "$4" = "$PWD/clip.ts" ] && [ "$6" = "$PWD/clip.audio" ] || exit 2
+            [ -f "$output" ] && [ ! -s "$output" ] || exit 3
+            if [ ! -f first ]; then
+                printf %s "$output" > first
+                printf partial > "$output"
+                echo 'Could not find tag for codec' >&2
+                exit 1
+            fi
+            [ "$(cat first)" != "$output" ] || exit 4
+            case " $* " in *" -c:a aac "*) cat "$4" "$6" > "$output";; *) exit 5;; esac
+        "#,
+        );
+        let cancel = CancellationToken::new();
+        let workspace = RemuxWorkspace::new(&db, "aac", &save, &video, Some(&audio), &cancel)
+            .await
+            .unwrap();
+        let inputs = MuxInputs {
+            db: &db,
+            task_id: "aac",
+            video: &video,
+            audio: Some(&audio),
+            work_dir: &save,
+            ffmpeg: Some(&tool),
+            expected_bytes: 10,
+            cancel: &cancel,
+            workspace: Some(&workspace),
+        };
+        let (produced, warning) = produce(&inputs, &[Step::Ffmpeg(MuxSpec::mp4())])
+            .await
+            .unwrap();
+        assert_eq!(warning, None);
+        assert!(!workspace.root().join("inputs").exists());
+        let path = produced.verified_source(&video).await.unwrap().to_owned();
+        let first = PathBuf::from(std::fs::read_to_string(save.join("first")).unwrap());
+        assert!(path.starts_with(workspace.root()) && first.starts_with(workspace.root()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"videoaudio");
+        drop(workspace);
+        std::fs::rename(&path, save.join("saved")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(produced.verified_source(&video).await.is_err());
+        drop(produced);
+        assert!(!first.exists());
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(legacy).unwrap(), b"unrelated");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builtin_mux_cancel_reaps_tool_and_retires_partial_only() {
+        use tokio::time::{Duration, sleep, timeout};
+
+        let (_root, db, save) = Db::isolated_output().await;
+        let video = save.join("clip.ts");
+        let legacy = save.join("clip.mp4.mux.fdownloading");
+        std::fs::write(&video, b"source").unwrap();
+        std::fs::write(&legacy, b"unrelated").unwrap();
+        let tool = mux_tool(
+            &save,
+            r#"
+            printf partial > "$output"
+            printf %s "$output" > attempt
+            exec sleep 30
+        "#,
+        );
+        let cancel = CancellationToken::new();
+        let stop = async {
+            let started = save.join("attempt");
+            loop {
+                match std::fs::read_to_string(&started) {
+                    Ok(path) if !path.is_empty() => {
+                        cancel.cancel();
+                        break PathBuf::from(path);
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("cannot read mux signal: {error}"),
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (result, path) = timeout(Duration::from_secs(5), async {
+            tokio::join!(copy_to_mp4(&db, &video, None, 6, &cancel, &tool), stop)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(legacy).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(video).unwrap(), b"source");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builtin_mux_replacement_during_tool_is_neither_adopted_nor_deleted() {
+        for status in [0, 1] {
+            let (_root, db, save) = Db::isolated_output().await;
+            let video = save.join("clip.ts");
+            let legacy = save.join("clip.mp4.mux.fdownloading");
+            std::fs::write(&video, b"source").unwrap();
+            std::fs::write(&legacy, b"unrelated").unwrap();
+            let tool = mux_tool(
+                &save,
+                &format!(
+                    r#"
+                printf %s "$output" > attempt
+                mv "$output" original
+                printf replacement > "$output"
+                exit {status}
+            "#
+                ),
+            );
+            let cancel = CancellationToken::new();
+            let result = copy_to_mp4(&db, &video, None, 6, &cancel, &tool).await;
+            assert!(result.is_err(), "the reserved file was replaced");
+            let path = std::fs::read_to_string(save.join("attempt")).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(legacy).unwrap(), b"unrelated");
+            assert_eq!(std::fs::read(video).unwrap(), b"source");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn declarative_remux_rejects_sidecars_and_manifests() {
         use std::os::unix::fs::PermissionsExt;
 
-        let save = std::env::temp_dir().join(format!("fd-remux-plan-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&save).unwrap();
+        let (_root, db, save) = Db::isolated_output().await;
         let ffmpeg = save.join("ffmpeg");
         std::fs::write(
             &ffmpeg,
             "#!/bin/sh\n\
              for output do :; done\n\
-             cat \"$4\" > \"$output\" || exit 1\n\
+             if [ -f \"$0.list\" ]; then cat \"$0.list\" > \"$output\" || exit 1;\n\
+             else cat \"$4\" > \"$output\" || exit 1; fi\n\
              if [ \"$5\" = -vstats_file ]; then\n\
                  sidecar=\"$6\"\n\
                  if [ \"$sidecar\" = in-attempt ]; then sidecar=\"${output%/*}/stats.log\"; fi\n\
@@ -2078,7 +2475,6 @@ mod tests {
         std::fs::write(&temp, b"video").unwrap();
         std::fs::write(&shared, b"shared download").unwrap();
         let cancel = CancellationToken::new();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         let workspace = RemuxWorkspace::new(&db, "custom", &save, &temp, None, &cancel)
             .await
             .unwrap();
@@ -2091,11 +2487,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let inputs = MuxInputs {
+            db: &db,
             task_id: "custom",
             video: &published,
             audio: None,
             work_dir: &save,
-            stem: "movie",
             ffmpeg: Some(&ffmpeg),
             expected_bytes: 5,
             cancel: &cancel,
@@ -2107,10 +2503,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let Produced::File { path, .. } = result else {
+        let Produced::File { file, .. } = result else {
             panic!("custom mux did not produce a file");
         };
-        assert_eq!(std::fs::read(path).unwrap(), b"video");
+        assert_eq!(
+            std::fs::read(file.verified_path().await.unwrap()).unwrap(),
+            b"video"
+        );
+        drop(file);
         assert_eq!(
             std::fs::read(workspace.root().join("shared.bin")).unwrap(),
             b"scratch"
@@ -2142,6 +2542,7 @@ mod tests {
         // A muxer can reference already-staged files without writing a new
         // sidecar. The source is still usable when the workspace goes away.
         let staged = workspace.root().join(workspace.video());
+        let sidecar = workspace.root().join("output/stats.log");
         let segment = global
             .with_override(Some("txt"), Some("segment"), None, false)
             .unwrap()
@@ -2151,7 +2552,7 @@ mod tests {
             "\"segment,000.ts\",0.000000,1.500000\n",
             "segment000\nsegment001\n",
         ] {
-            std::fs::write(&staged, list).unwrap();
+            std::fs::write(ffmpeg.with_extension("list"), list).unwrap();
             let (result, warning) = produce(
                 &inputs,
                 &plan_steps(&segment, &global, SourceFormat::Mp4, false, true),
@@ -2182,7 +2583,7 @@ mod tests {
         assert!(!save.join("stats.log").exists());
         drop(workspace);
         assert!(!staged.exists());
+        assert_eq!(std::fs::read(sidecar).unwrap(), b"stats");
         assert_eq!(std::fs::read(&published).unwrap(), b"video");
-        std::fs::remove_dir_all(save).unwrap();
     }
 }

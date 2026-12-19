@@ -34,7 +34,7 @@ async fn serve(
         }
         let large;
         let body: &[u8] = match path {
-            "/large" => {
+            "/large" | "/file.m3u8" => {
                 large = MP4.repeat(110_000);
                 &large
             }
@@ -115,7 +115,7 @@ async fn single_track_hint_never_moves_unregistered_audio() {
     let db = Db::connect("sqlite::memory:").await.unwrap();
     let mut manager = sched_manager(&db, 1);
     let id = paused(&mut manager, &dir, "https://example.com", true).await;
-    let audio = crate::dash_downloader::build_audio_path(&dir.0.join("clip.mp4"));
+    let audio = crate::media::build_audio_path(&dir.0.join("clip.mp4"));
     let partial = std::path::PathBuf::from(format!("{}{TEMP_EXT}", audio.display()));
     for file in [&audio, &partial] {
         std::fs::write(file, b"foreign").unwrap();
@@ -139,8 +139,8 @@ async fn single_track_hint_never_moves_unregistered_audio() {
 }
 
 async fn check_replacement(captured: bool, partial: bool, direct: bool) {
-    let dir = FiletrackTestDir::new("hls_change");
-    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let (_root, db, output) = Db::isolated_output().await;
+    let dir = FiletrackTestDir(output);
     let mut manager = sched_manager(&db, 1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -220,9 +220,43 @@ async fn check_replacement(captured: bool, partial: bool, direct: bool) {
 }
 
 #[tokio::test]
-async fn queued_hls_starts_with_replacement_instead_of_stale_request() {
-    let dir = FiletrackTestDir::new("queued_hls_change");
+async fn ordinary_root_transfers_prefix_and_unread_body_without_replay() {
+    let dir = FiletrackTestDir::new("ordinary_root_handoff");
     let db = Db::connect("sqlite::memory:").await.unwrap();
+    let mut manager = sched_manager(&db, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file.m3u8", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve(listener, stopped));
+    let mut done_rx = manager.take_done_rx().unwrap();
+    let id = manager
+        .create_task(NewTaskSpec {
+            url,
+            save_dir: dir.0.to_string_lossy().into_owned(),
+            segments: 4,
+            unattended_selection: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(15), done_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    manager.on_task_done(&done).await;
+    stop.send(()).unwrap();
+    assert_eq!(server.await.unwrap(), ["GET /file.m3u8 HTTP/1.1"]);
+    let task = db.load_task_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(task.status, 3, "{}", task.error_message);
+    let body = std::fs::read(dir.0.join(task.file_name)).unwrap();
+    assert_eq!(body.len(), MP4.len() * 110_000);
+    assert!(body.chunks(MP4.len()).all(|chunk| chunk == MP4));
+}
+
+#[tokio::test]
+async fn queued_hls_starts_with_replacement_instead_of_stale_request() {
+    let (_root, db, output) = Db::isolated_output().await;
+    let dir = FiletrackTestDir(output);
     let mut manager = sched_manager(&db, 1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

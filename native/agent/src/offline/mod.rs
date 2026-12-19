@@ -21,6 +21,7 @@ mod resolve;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -203,7 +204,50 @@ pub struct OfflineService {
     state: Arc<tokio::sync::Mutex<AgentState>>,
     store: Arc<StateStore>,
     attempts: renew::Attempts,
-    renewal_attempt: tokio::sync::Mutex<()>,
+    // Serialize installs and remember ambiguous dispatches even if a restart
+    // frame retires the queue job or the observer itself is cancelled.
+    renewal_attempt: tokio::sync::Mutex<HashMap<String, i64>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct RenewalPlan<'a> {
+    revision: i64,
+    audio_only: bool,
+    exclude: Option<Cow<'a, str>>,
+}
+
+impl<'a> RenewalPlan<'a> {
+    fn from_target(
+        target: OfflineRenewalTarget,
+        binding: &'a OfflineBinding,
+        job: &renew::Job,
+    ) -> Option<Self> {
+        let failure = renew::classify(&target.error_message)?;
+        // Older daemons omitted failedAudio. An explicit track attribution
+        // always wins, even when the retained checkpoint changes the scope.
+        let failed_audio = target.failed_audio.unwrap_or(target.audio_only);
+        if ((target.audio_only || failed_audio) && binding.audio_file_idx.is_none())
+            || target.failure_revision < 0
+            || !job.match_revision(target.failure_revision)
+        {
+            return None;
+        }
+        let exclude = if failure == renew::Failure::Delivery {
+            // A prior install may have committed without updating the binding.
+            match target.domain {
+                Some(domain) => domain.id.map(Cow::Owned),
+                None if failed_audio => binding.audio_domain_id.as_deref().map(Cow::Borrowed),
+                None => binding.domain_id.as_deref().map(Cow::Borrowed),
+            }
+        } else {
+            None
+        };
+        Some(Self {
+            revision: target.failure_revision,
+            audio_only: target.audio_only,
+            exclude,
+        })
+    }
 }
 
 /// 一次取回共用的上下文。
@@ -250,7 +294,7 @@ impl OfflineService {
             state,
             store,
             attempts: renew::Attempts::default(),
-            renewal_attempt: tokio::sync::Mutex::new(()),
+            renewal_attempt: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1196,7 +1240,7 @@ impl OfflineService {
                 _ => false,
             }
         };
-        let renewal_target = || async {
+        let renewal_plan = || async {
             let target = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return None,
@@ -1215,15 +1259,13 @@ impl OfflineService {
                 }
                 return None;
             };
-            let failure = renew::classify(&target.error_message)?;
-            job.match_revision(target.failure_revision)
-                .then_some((target, failure))
+            RenewalPlan::from_target(target, &binding, job)
         };
         let mut delay = renew::FIRST_BUSY_RETRY_DELAY;
         let mut pending = None;
         let delivery = loop {
             // Only active attempts take the slot; a busy task releases it before backoff.
-            let slot = tokio::select! {
+            let mut unresolved = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return None,
                 () = failure_ended.cancelled() => return None,
@@ -1232,46 +1274,43 @@ impl OfflineService {
             if !still_current().await || cancel.is_cancelled() {
                 return None;
             }
+            if !unresolved.is_empty() {
+                let state = self.cloud.lock_epoch(epoch).await.ok()?;
+                unresolved.retain(|id, _| state.offline_bindings.contains_key(id));
+            }
+            let plan = renewal_plan().await?;
+            if unresolved
+                .get(local_id)
+                .is_some_and(|revision| *revision >= plan.revision)
+            {
+                return None;
+            }
             let (issued, refresh_at) = match pending.take() {
-                Some(issuance @ (_, refresh_at)) if Instant::now() < refresh_at => issuance,
+                Some((issued, refresh_at, prior))
+                    if Instant::now() < refresh_at && prior == plan =>
+                {
+                    (issued, refresh_at)
+                }
                 _ => {
-                    let (target, failure) = renewal_target().await?;
-                    let audio_only = target.audio_only;
-                    let failed_audio = target.failed_audio.unwrap_or(audio_only);
-                    let revision = target.failure_revision;
-                    let exclude = if failure == renew::Failure::Delivery {
-                        // The daemon may have committed an earlier renewal
-                        // whose reply (and binding update) was lost.
-                        match &target.domain {
-                            Some(domain) => domain.id.as_deref(),
-                            None if failed_audio => binding.audio_domain_id.as_deref(),
-                            None => binding.domain_id.as_deref(),
-                        }
-                    } else {
-                        None
-                    };
                     let issued = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return None,
                         () = failure_ended.cancelled() => return None,
-                        issued = self.issue_renewal(local_id, exclude, &binding, audio_only, revision, epoch) => issued,
+                        issued = self.issue_renewal(local_id, &binding, &plan, epoch) => issued,
                     };
                     let issued = match issued {
                         Ok(issued) => issued,
                         Err(removed) => return removed.then_some(true),
                     };
                     let refresh_at = Instant::now() + renew::MAX_PENDING_ISSUANCE_AGE;
+                    // Recheck every issuance, including single files. A changed
+                    // revision ends this job; a changed scope/domain needs fresh URLs.
+                    if renewal_plan().await? != plan {
+                        continue;
+                    }
                     (issued, refresh_at)
                 }
             };
-            if binding.audio_file_idx.is_some() {
-                let (target, _) = renewal_target().await?;
-                if target.audio_only != issued.primary.is_none() {
-                    // The retained track changed before submission. Discard these URLs
-                    // and spend another issuance only if the failure remains active.
-                    continue;
-                }
-            }
             if !still_current().await || cancel.is_cancelled() {
                 return None;
             }
@@ -1280,33 +1319,47 @@ impl OfflineService {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return None,
-                result = self.call_renewal_mutation(method::DAEMON_TASK_RENEW_OFFLINE, params, job) => result,
+                result = async {
+                    job.commit_possible.store(true, Ordering::Relaxed);
+                    unresolved.insert(local_id.to_owned(), plan.revision);
+                    self.daemon.call_optional(method::DAEMON_TASK_RENEW_OFFLINE, params).await
+                } => result,
             };
-            drop(slot);
-            match result {
-                Ok(Some(_)) => break issued,
-                Ok(None) => {
-                    job.commit_possible.store(false, Ordering::Relaxed);
+            let rejection = match result {
+                Ok(Some(_)) => {
+                    unresolved.remove(local_id);
+                    break issued;
+                }
+                Ok(None) => None,
+                Err(error)
+                    if renew::precommit_busy(&error)
+                        || (error.code == ApplicationErrorCode::Conflict
+                            && error.retryable
+                            && error.reason == Some(ErrorReason::OfflineTargetChanged))
+                        || (error.code == ApplicationErrorCode::Unavailable
+                            && error.retryable
+                            && error.reason == Some(ErrorReason::RpcRequestNotSubmitted)) =>
+                {
+                    error.reason
+                }
+                Err(_) => return None,
+            };
+            unresolved.remove(local_id);
+            drop(unresolved);
+            job.commit_possible.store(false, Ordering::Relaxed);
+            match rejection {
+                None => {
                     if still_current().await {
                         self.renewal_requires_upgrade(local_id, job);
                     }
                     return None;
                 }
-                Err(error)
-                    if error.code == ApplicationErrorCode::Conflict
-                        && error.retryable
-                        && error.reason == Some(ErrorReason::OfflineTargetChanged) =>
-                {
-                    job.commit_possible.store(false, Ordering::Relaxed);
-                    continue;
+                Some(ErrorReason::OfflineTargetChanged) => continue,
+                Some(ErrorReason::RpcRequestNotSubmitted) => {
+                    job.retry_on_reconnect.store(true, Ordering::Relaxed);
+                    return None;
                 }
-                Err(error) if renew::precommit_busy(&error) => {
-                    job.commit_possible.store(false, Ordering::Relaxed);
-                    pending = Some((issued, refresh_at));
-                }
-                // Only a transport rejection known to precede dispatch
-                // (recorded by call_renewal_mutation) can retry on reconnect.
-                Err(_) => return None,
+                Some(_) => pending = Some((issued, refresh_at, plan)),
             }
             tokio::select! {
                 biased;
@@ -1359,27 +1412,6 @@ impl OfflineService {
             })
     }
 
-    async fn call_renewal_mutation(
-        &self,
-        method: &str,
-        params: Value,
-        job: &renew::Job,
-    ) -> Result<Option<Value>, RpcErrorData> {
-        job.commit_possible.store(true, Ordering::Relaxed);
-        self.daemon
-            .call_optional(method, params)
-            .await
-            .inspect_err(|error| {
-                if error.code == ApplicationErrorCode::Unavailable
-                    && error.retryable
-                    && error.reason == Some(ErrorReason::RpcRequestNotSubmitted)
-                {
-                    job.commit_possible.store(false, Ordering::Relaxed);
-                    job.retry_on_reconnect.store(true, Ordering::Relaxed);
-                }
-            })
-    }
-
     fn renewal_requires_upgrade(&self, task_id: &str, job: &renew::Job) {
         tracing::warn!(task = task_id, "{RENEWAL_REQUIRES_UPGRADE}");
         self.events.annotate_task_failure(
@@ -1393,10 +1425,8 @@ impl OfflineService {
     async fn issue_renewal(
         &self,
         local_id: &str,
-        exclude: Option<&str>,
         binding: &OfflineBinding,
-        audio_only: bool,
-        revision: i64,
+        plan: &RenewalPlan<'_>,
         epoch: RequestEpoch,
     ) -> Result<RenewOfflineTaskParams, bool> {
         if !self.attempts.allow(local_id, Instant::now()) {
@@ -1406,7 +1436,8 @@ impl OfflineService {
             );
             return Err(false);
         }
-        let issued = if let Some(idx) = binding.audio_file_idx.filter(|_| audio_only) {
+        let exclude = plan.exclude.as_deref();
+        let issued = if let Some(idx) = binding.audio_file_idx.filter(|_| plan.audio_only) {
             self.issue_url(&binding.task_id, idx, exclude, epoch)
                 .await
                 .map(|audio| (None, Some(audio)))
@@ -1451,7 +1482,7 @@ impl OfflineService {
         };
         Ok(RenewOfflineTaskParams {
             task_id: local_id.to_owned(),
-            expected_failure_revision: Some(revision),
+            expected_failure_revision: Some(plan.revision),
             primary: primary.map(source),
             audio: audio.map(source),
         })

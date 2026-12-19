@@ -452,30 +452,44 @@ async fn uninstall_leaves_second_stage_unbound_and_resume_fails_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ignore_plugin_retry_is_refused_for_second_stage_tasks_only() {
+async fn ignore_plugin_retry_rejects_second_stage_and_only_admits_one_failed_request() {
     let mut fx = Fixture::new().await;
+    fx.engine.manager.load_queues().await.unwrap();
     fx.install_share_plugin("zzz@multi", true).await;
     fx.install_page_plugin("alpha@site").await;
-    let pm = fx.engine.manager.plugin_manager().unwrap();
-
     let group = fx.create_group("ignore", "zzz@multi").await;
     let member = fx.group_members(&group).await.remove(0);
-    let error = pm.clear_task_resolver(&member).await.unwrap_err();
+    fx.engine
+        .db
+        .update_task_status(&member, 4, "resolve failed")
+        .await
+        .unwrap();
     assert!(
-        matches!(
-            error,
-            fluxdown_engine::plugin::PluginError::InvalidSetting { .. }
-        ),
-        "{error:?}"
+        !fx.engine
+            .manager
+            .ignore_plugin_retry(&member)
+            .await
+            .unwrap()
     );
     assert_eq!(
         fx.engine.db.get_task_resolver(&member).await.unwrap(),
         "zzz@multi"
     );
 
-    // 普通任务保持原有逃生舱语义。
     let plain = fx.create_paused("plain.bin").await;
-    pm.clear_task_resolver(&plain).await.unwrap();
+    assert!(!fx.engine.manager.ignore_plugin_retry(&plain).await.unwrap());
+    assert_eq!(
+        fx.engine.db.get_task_resolver(&plain).await.unwrap(),
+        "alpha@site"
+    );
+    fx.engine
+        .db
+        .update_task_status(&plain, 4, "resolve failed")
+        .await
+        .unwrap();
+    assert!(fx.engine.manager.ignore_plugin_retry(&plain).await.unwrap());
+    assert!(!fx.engine.manager.ignore_plugin_retry(&plain).await.unwrap());
+    fx.pump_until_done(&plain).await;
     assert!(
         fx.engine
             .db
@@ -484,6 +498,13 @@ async fn ignore_plugin_retry_is_refused_for_second_stage_tasks_only() {
             .unwrap()
             .is_empty()
     );
+    assert_eq!(fx.status_and_error(&plain).await.0, 3);
+    assert_eq!(std::fs::read(fx.work.join("plain.bin")).unwrap(), FILE_BODY);
+    {
+        let paths = fx.requests.lock().unwrap();
+        assert!(paths.iter().any(|p| p == "/page"));
+        assert!(!paths.iter().any(|p| p == "/alpha@site.bin"));
+    }
     fx.cleanup().await;
 }
 

@@ -1,7 +1,10 @@
 //! daemon 进程装配、引擎启动顺序与控制面生命周期。
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod webhook_ipc;
+
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +17,7 @@ use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::selection::HostSelection;
 use fluxdown_engine::{Engine, EngineConfig};
 use fluxdown_protocol::{DaemonConfigSnapshot, DaemonSnapshot};
+use fluxdown_storage_guard::ScopeLease;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -58,17 +62,34 @@ fn remove_endpoint_file(path: &Path) {
     }
 }
 
-/// 退出时删除端点文件。
-struct EndpointGuard(PathBuf);
+/// Retire only the object we actually published. A failed startup owns nothing.
+struct EndpointGuard<'a> {
+    path: PathBuf,
+    published: File,
+    process: &'a DaemonProcessLease,
+}
 
-impl Drop for EndpointGuard {
+impl Drop for EndpointGuard<'_> {
     fn drop(&mut self) {
-        remove_endpoint_file(&self.0);
+        match self
+            .process
+            .verify()
+            .and_then(|()| fluxdown_storage_guard::verify_lock(&self.published, &self.path))
+        {
+            Ok(()) => remove_endpoint_file(&self.path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "daemon endpoint changed; preserving it"),
+        }
     }
 }
 
 /// 原子发布控制面真实地址（临时文件 + rename，权限同 daemon.token）。
-async fn publish_endpoint_file(path: &Path, bound: SocketAddr) -> std::io::Result<()> {
+async fn publish_endpoint_file<'a>(
+    process: &'a DaemonProcessLease,
+    path: &Path,
+    bound: SocketAddr,
+) -> std::io::Result<EndpointGuard<'a>> {
+    process.verify()?;
     let endpoint = fluxdown_protocol::local_service::LocalEndpoint {
         rpc_url: format!("ws://{bound}/rpc"),
         pipe: None,
@@ -76,34 +97,42 @@ async fn publish_endpoint_file(path: &Path, bound: SocketAddr) -> std::io::Resul
     let mut bytes = serde_json::to_vec(&endpoint).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
     let temp = crate::http::temporary_path(path);
-    if let Err(error) = write_private_file(&temp, &bytes).await {
-        if let Err(cleanup) = tokio::fs::remove_file(&temp).await
+    let mut file = tokio::fs::File::create_new(&temp).await?;
+    let written = async {
+        use tokio::io::AsyncWriteExt;
+        file.write_all(&bytes).await?;
+        file.sync_all().await
+    }
+    .await;
+    let published = file.into_std().await;
+    let result = async {
+        written?;
+        process.verify()?;
+        fluxdown_storage_guard::verify_lock(&published, &temp)?;
+        crate::http::set_private_file_permissions(&temp).await?;
+        process.verify()?;
+        fluxdown_storage_guard::verify_lock(&published, &temp)?;
+        tokio::fs::rename(&temp, path).await
+    }
+    .await;
+    if let Err(error) = result {
+        if let Err(cleanup) = process
+            .verify()
+            .and_then(|()| fluxdown_storage_guard::verify_lock(&published, &temp))
+            .and_then(|()| std::fs::remove_file(&temp))
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(path = %temp.display(), error = %cleanup, "failed to remove temporary endpoint file");
+            tracing::warn!(path = %temp.display(), error = %cleanup, "could not retire temporary endpoint file");
         }
         return Err(error);
     }
-    if let Err(error) = tokio::fs::rename(&temp, path).await {
-        if let Err(cleanup) = tokio::fs::remove_file(&temp).await
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(path = %temp.display(), error = %cleanup, "failed to remove temporary endpoint file");
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-async fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    let mut file = options.open(path).await?;
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    crate::http::set_private_file_permissions(path).await
+    process.verify()?;
+    fluxdown_storage_guard::verify_lock(&published, path)?;
+    Ok(EndpointGuard {
+        path: path.to_owned(),
+        published,
+        process,
+    })
 }
 
 /// 绑定控制面。`fallback` 为真且地址被占用 / 被系统保留（Windows WSAEACCES）时，
@@ -152,14 +181,151 @@ pub async fn run_with(
     cancel: CancellationToken,
     ready: Option<oneshot::Sender<DaemonReady>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if process_config.publish_endpoint {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        return run_registered(
+            process_config,
+            cancel,
+            ready,
+            fluxdown_storage_guard::Registry::managed()?,
+        )
+        .await;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        return Err("mobile hosts cannot publish standalone daemon endpoints".into());
+    }
+    if process_config.token_file_override.is_some() || process_config.database_url.is_some() {
+        return Err("external storage requires a registered daemon".into());
+    }
     let data_dir =
         fluxdown_engine::data_dir::resolve_data_dir(process_config.data_dir_override.as_deref())?;
-    #[cfg(target_os = "android")]
-    fluxdown_engine::logger::init_android(&data_dir, process_config.log_dir_override.as_deref())?;
-    #[cfg(not(target_os = "android"))]
-    fluxdown_engine::logger::init_with_dir(&data_dir)?;
+    run_host(process_config, cancel, ready, data_dir, None, None).await
+}
 
-    let _process_lease = match DaemonProcessLease::acquire(&data_dir)? {
+/// Run an embedded host with the native container handle retained through shutdown.
+pub async fn run_in_container(
+    config: DaemonConfig,
+    cancel: CancellationToken,
+    ready: oneshot::Sender<DaemonReady>,
+    container: &std::fs::File,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if config.publish_endpoint
+        || config.token_file_override.is_some()
+        || config.database_url.is_some()
+    {
+        return Err("private container requires a local embedded store".into());
+    }
+    let data = config
+        .data_dir_override
+        .clone()
+        .ok_or("missing private data root")?;
+    let workspace = fluxdown_storage_guard::Workspace::bind(&data, container)?;
+    run_host(config, cancel, Some(ready), data, None, Some(workspace)).await
+}
+
+/// Start a daemon with the deployment owner's pinned registry, held until shutdown.
+///
+/// ```no_run
+/// # async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// let registry = fluxdown_storage_guard::Registry::managed()?;
+/// let config = fluxdown_daemon::config::DaemonConfig::from_env()?;
+/// fluxdown_daemon::runtime::run_registered(config, Default::default(), None, registry).await
+/// # }
+/// ```
+pub async fn run_registered(
+    config: DaemonConfig,
+    cancel: CancellationToken,
+    ready: Option<oneshot::Sender<DaemonReady>>,
+    registry: Arc<fluxdown_storage_guard::Registry>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use fluxdown_storage_guard::Role;
+    let data = fluxdown_engine::data_dir::data_dir_candidate(config.data_dir_override.as_deref());
+    let daemon = match registry.acquire(&data, Role::Daemon) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && ready.is_none() => {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let engine = registry.acquire(&data, Role::Engine)?;
+    let (workspace, database) = match config
+        .database_url
+        .as_deref()
+        .map(Db::database_file)
+        .transpose()?
+        .flatten()
+    {
+        Some(file) => {
+            let parent = file.parent().ok_or("missing database directory")?;
+            if parent.canonicalize()? == data.canonicalize()? {
+                engine.check_member(&file)?;
+                (None, engine)
+            } else {
+                let external = registry.acquire(parent, Role::Engine)?;
+                external.check_member(&file)?;
+                (Some(engine), external)
+            }
+        }
+        None if config.database_url.is_none() => {
+            engine.check_member(&data.join("flux_down.db"))?;
+            (None, engine)
+        }
+        None => {
+            engine.postgres_target()?;
+            (None, engine)
+        }
+    };
+    let endpoint = match config.token_file_override.as_deref() {
+        None => None,
+        Some(path) if path == data.join("daemon.token") => None,
+        Some(path) => {
+            let parent = path
+                .parent()
+                .filter(|_| path.is_absolute() && path.file_name().is_some())
+                .ok_or("daemon token requires an absolute path")?;
+            if path == endpoint_file_path(&config, &data) {
+                return Err("daemon token collides with endpoint".into());
+            }
+            Some(registry.acquire(parent, Role::DaemonEndpoint)?)
+        }
+    };
+    let scopes = HostScopes {
+        daemon,
+        endpoint,
+        database: DatabaseScopes {
+            workspace,
+            member: database,
+        },
+    };
+    run_host(config, cancel, ready, data, Some(scopes), None).await
+}
+
+struct HostScopes {
+    daemon: ScopeLease,
+    endpoint: Option<ScopeLease>,
+    database: DatabaseScopes,
+}
+
+struct DatabaseScopes {
+    workspace: Option<ScopeLease>,
+    member: ScopeLease,
+}
+
+async fn run_host(
+    process_config: DaemonConfig,
+    cancel: CancellationToken,
+    ready: Option<oneshot::Sender<DaemonReady>>,
+    data_dir: PathBuf,
+    scopes: Option<HostScopes>,
+    workspace: Option<fluxdown_storage_guard::Workspace>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(scopes) = &scopes {
+        scopes.daemon.verify()?;
+        scopes.database.member.verify()?;
+        for scope in scopes.database.workspace.iter().chain(&scopes.endpoint) {
+            scope.verify()?;
+        }
+    }
+    let mut process = match DaemonProcessLease::acquire(&data_dir)? {
         Some(lease) => lease,
         None => {
             tracing::info!(
@@ -176,19 +342,65 @@ pub async fn run_with(
             return Ok(());
         }
     };
+    let database = if let Some(scopes) = scopes {
+        process.scopes = Some((scopes.daemon, scopes.endpoint));
+        Some(scopes.database)
+    } else {
+        process.verify()?;
+        crate::private_fs::secure_data_dir(&data_dir).await?;
+        None
+    };
+    let owner = Arc::new(process);
+    let process = owner.as_ref();
+    process.verify()?;
+    let log_owner = Arc::downgrade(&owner);
+    let verify_log = move || {
+        log_owner
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("daemon stopped"))?
+            .verify()
+    };
+    #[cfg(target_os = "android")]
+    let log = fluxdown_engine::logger::init_android(
+        &data_dir,
+        process_config.log_dir_override.as_deref(),
+        verify_log,
+    );
+    #[cfg(not(target_os = "android"))]
+    let log = fluxdown_engine::logger::init_guarded(&data_dir, verify_log);
+    let _log_session = match log {
+        Ok(session) => Some(session),
+        Err(error) => {
+            eprintln!("engine file diagnostics unavailable: {error}");
+            None
+        }
+    };
+
     let endpoint_path = process_config
         .publish_endpoint
         .then(|| endpoint_file_path(&process_config, &data_dir));
-    if let Some(path) = &endpoint_path {
-        remove_endpoint_file(path);
-    }
-    // 声明在租约之后：先于租约释放，覆盖所有返回路径。
-    let _endpoint_guard = endpoint_path.clone().map(EndpointGuard);
-    if let Err(error) = crate::private_fs::secure_data_dir(&data_dir).await {
-        tracing::warn!(error = %error, "failed to restrict data directory permissions");
-    }
+    // Retain the receipt through actor shutdown, not merely through serve().
+    let endpoint_guard = std::sync::OnceLock::new();
+    let publication = &endpoint_guard;
 
-    let (boot_db, write_guard) = open_database(&process_config, &data_dir).await?;
+    // Resolve fallible host resources before spawning any engine writers.
+    let listener =
+        bind_control_plane(process_config.bind_addr, process_config.bind_fallback).await?;
+    let bound_addr = listener.local_addr()?;
+    process.verify()?;
+    let token = load_or_create_token(
+        &data_dir,
+        process_config.token_file_override.as_deref(),
+        || process.verify(),
+    )
+    .await?;
+    process.verify()?;
+    let blobs = Arc::new(BlobStore::open(data_dir.join("daemon-blobs")).await?);
+    process.verify()?;
+    let (boot_db, write_guard) = match workspace {
+        Some(workspace) => Db::open_in_container(&data_dir, workspace).await?,
+        None => open_database(&process_config, &data_dir, database).await?,
+    };
     // `FLUXDOWN_SAVE_DIR` 只作为首次播种值：库中已有 `default_save_dir` 时以库为准。
     let default_save_dir = process_config
         .save_dir_seed
@@ -225,16 +437,19 @@ pub async fn run_with(
     .await?;
     apply_manager_settings(&mut engine, &all_config);
     // 引擎随后被 actor 独占：先取走租约句柄，供下面的心跳在引擎之外校验。
+    let retirement = engine.writer_retirement();
     let lease_guard = engine.write_guard();
 
+    let receivers = take_engine_receivers(&mut engine)?;
+    let _cancel_on_exit = cancel.clone().drop_guard();
     let activity_journal = engine.activity_journal();
-    let progress_task = engine.manager.take_progress_rx().map(|progress| {
-        tokio::spawn(download_manager::progress_reporter(
-            progress,
-            engine.db.clone(),
-            engine.activity_sink.clone(),
-        ))
-    });
+    let history_db = engine.db.clone();
+    let progress = engine
+        .manager
+        .take_ordered_progress()
+        .ok_or_else(|| std::io::Error::other("progress receiver already taken"))?;
+    let mut progress_task =
+        tokio::spawn(progress.report(engine.db.clone(), engine.activity_sink.clone()));
     let service_db = engine.db.clone();
     #[cfg(feature = "bt")]
     let service_bt_guard = engine.manager.bt_guard().clone();
@@ -243,8 +458,8 @@ pub async fn run_with(
     let service_plugin_manager = engine.manager.plugin_manager();
     #[cfg(feature = "plugins")]
     let host_plugin_manager = service_plugin_manager.clone();
-    let receivers = take_engine_receivers(&mut engine)?;
-    let (actor, mut actor_task) = crate::actor::spawn_actor(
+    let mut lease_task = spawn_lease_monitor(lease_guard.clone(), cancel.clone());
+    let (actor, mut actor_task, startup) = crate::actor::spawn_actor(
         engine,
         receivers,
         selections.clone(),
@@ -253,7 +468,11 @@ pub async fn run_with(
     );
     let maintenance_actor = actor.clone();
     let startup_config = all_config.clone();
+    let (start_maintenance, recovered) = oneshot::channel::<()>();
     let startup_maintenance_task = tokio::spawn(async move {
+        if recovered.await.is_err() {
+            return;
+        }
         if config_enabled(&startup_config, "bt_enabled", true)
             && config_enabled(&startup_config, "bt_tracker_sub_enabled", true)
         {
@@ -294,9 +513,6 @@ pub async fn run_with(
         }
     });
 
-    let token =
-        load_or_create_token(&data_dir, process_config.token_file_override.as_deref()).await?;
-    let blobs = Arc::new(BlobStore::open(data_dir.join("daemon-blobs")).await?);
     let hello = crate::service_hello(uuid::Uuid::new_v4().to_string(), runtime_capabilities(true));
     let service = DaemonService::new(
         hello,
@@ -312,44 +528,79 @@ pub async fn run_with(
     .with_demo_url(process_config.demo_url.clone());
     #[cfg(feature = "bt")]
     let service = service.with_bt_guard(service_bt_guard);
+    #[cfg(feature = "bt")]
+    let seed_jobs = service.seed_jobs.clone();
     let service = Arc::new(service);
-    service
-        .initialize_dynamic_projection()
-        .await
-        .map_err(|error| std::io::Error::other(error.message))?;
-    crate::disk_free::spawn_watcher(service.events().clone(), cancel.clone());
-    // 常驻插件宿主：先装好 `flux.tasks` 出口，再启动 background 宿主。宿主启动不阻塞
-    // 控制面就绪（单个插件的 main 初始化最长 30 s）。
-    #[cfg(feature = "plugins")]
-    if let Some(plugin_manager) = host_plugin_manager {
-        plugin_manager.set_task_port(Arc::new(crate::plugin_port::DaemonPluginPort::new(
-            Arc::downgrade(&service),
-        )));
-        tokio::spawn(async move {
-            plugin_manager.start_background_hosts().await;
-        });
-    }
-    let listener =
-        bind_control_plane(process_config.bind_addr, process_config.bind_fallback).await?;
-    let bound_addr = listener.local_addr()?;
-    if let Some(path) = &endpoint_path {
-        publish_endpoint_file(path, bound_addr).await?;
-    }
-    tracing::info!(address = %bound_addr, "fluxdownd control plane listening");
-    if let Some(ready) = ready
-        && ready
-            .send(DaemonReady {
-                addr: bound_addr,
-                token: token.clone(),
-            })
-            .is_err()
-    {
-        tracing::debug!("daemon embedder dropped the ready receiver before startup completed");
-    }
-
+    // Startup errors after actor handoff must follow the same join path as serve errors.
     let sweep_task = spawn_blob_sweeper(blobs.clone(), cancel.clone());
-    let mut lease_task = spawn_lease_monitor(lease_guard, cancel.clone());
-    let serve_fut = serve(listener, service, token, cancel.clone());
+    let serve_cancel = cancel.clone();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let history_actor = actor.clone();
+    let serve_fut = async move {
+        startup
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)?;
+        service
+            .initialize_dynamic_projection()
+            .await
+            .map_err(|error| std::io::Error::other(error.message))?;
+        tokio::time::timeout(Duration::from_secs(5), lease_guard.verify_lease())
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)?;
+        if serve_cancel.is_cancelled() {
+            return Ok(());
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let history = endpoint_path
+            .as_deref()
+            .and_then(|path| webhook_ipc::Listener::bind(path, &service.hello().instance_id));
+        if let Some(path) = &endpoint_path {
+            let guard = publish_endpoint_file(process, path, bound_addr).await?;
+            publication
+                .set(guard)
+                .map_err(|_| std::io::Error::other("duplicate endpoint publication"))?;
+        }
+        start_maintenance
+            .send(())
+            .map_err(|()| std::io::Error::other("startup maintenance stopped before recovery"))?;
+        crate::disk_free::spawn_watcher(service.events().clone(), serve_cancel.clone());
+        // 常驻插件宿主：先装好 `flux.tasks` 出口，再启动 background 宿主。宿主启动不阻塞
+        // 控制面就绪（单个插件的 main 初始化最长 30 s）。
+        #[cfg(feature = "plugins")]
+        if let Some(plugin_manager) = host_plugin_manager {
+            plugin_manager.set_task_port(Arc::new(crate::plugin_port::DaemonPluginPort::new(
+                Arc::downgrade(&service),
+            )));
+            tokio::spawn(async move {
+                plugin_manager.start_background_hosts().await;
+            });
+        }
+        process.verify()?;
+        tracing::info!(address = %bound_addr, "fluxdownd control plane listening");
+        if let Some(ready) = ready
+            && ready
+                .send(DaemonReady {
+                    addr: bound_addr,
+                    token: token.clone(),
+                })
+                .is_err()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "daemon embedder dropped startup",
+            ));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(history) = history {
+            return tokio::select! {
+                result = serve(listener, service, token, serve_cancel.clone()) => result,
+                () = history.serve_history(history_actor, serve_cancel.clone()) => Ok(()),
+            };
+        }
+        serve(listener, service, token, serve_cancel).await
+    };
     tokio::pin!(serve_fut);
     // actor 任务一旦意外结束，daemon 只剩只读快照可用（写操作全部 Unavailable）；
     // 此时主动退出，交给上层 supervisor 重拉进程。
@@ -403,8 +654,19 @@ pub async fn run_with(
             };
             if let Some(error) = error {
                 lease_lost = true;
+                // Do not let normal cancellation run write-side cleanup after
+                // lease loss. Dropping the actor also releases startup waiters.
+                actor_task.abort();
+                progress_task.abort();
+                startup_maintenance_task.abort();
                 cancel.cancel();
-                if let Err(serve_error) = serve_fut.await {
+                // Revoke admission before waiting on callers that may themselves
+                // be waiting for a seed job. Neither path writes shutdown state.
+                #[cfg(feature = "bt")]
+                let ((), served) = tokio::join!(biased; seed_jobs.shutdown(), serve_fut);
+                #[cfg(not(feature = "bt"))]
+                let served = serve_fut.await;
+                if let Err(serve_error) = served {
                     tracing::error!(%serve_error, "daemon control plane shutdown failed after lease loss");
                 }
                 Err(error)
@@ -413,13 +675,11 @@ pub async fn run_with(
             }
         }
     };
+    let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    // Close admission before waiting for any individual producer to retire.
+    cancel.cancel();
     if lease_lost {
         // 租约已丢失，不再执行会写库的常规收尾；仍回收任务，区分主动取消和 panic。
-        actor_task.abort();
-        if let Some(progress_task) = &progress_task {
-            progress_task.abort();
-        }
-        startup_maintenance_task.abort();
         sweep_task.abort();
         if !actor_finished {
             match actor_task.await {
@@ -430,14 +690,12 @@ pub async fn run_with(
                 Err(error) => tracing::error!(%error, "daemon actor failed after lease loss"),
             }
         }
-        if let Some(progress_task) = progress_task {
-            match progress_task.await {
-                Ok(()) => {}
-                Err(error) if error.is_cancelled() => {
-                    tracing::debug!("progress reporter aborted after lease loss")
-                }
-                Err(error) => tracing::error!(%error, "progress reporter failed after lease loss"),
+        match progress_task.await {
+            Ok(()) => {}
+            Err(error) if error.is_cancelled() => {
+                tracing::debug!("progress reporter aborted after lease loss")
             }
+            Err(error) => tracing::error!(%error, "progress reporter failed after lease loss"),
         }
         match startup_maintenance_task.await {
             Ok(()) => {}
@@ -455,8 +713,21 @@ pub async fn run_with(
         }
         return result.map_err(Into::into);
     }
+    #[cfg(feature = "bt")]
+    {
+        let retirement = seed_jobs.shutdown();
+        tokio::pin!(retirement);
+        if let Err(error) = tokio::time::timeout_at(shutdown_deadline, &mut retirement).await {
+            tracing::error!(%error, "seed jobs still active at shutdown deadline");
+            if result.is_ok() {
+                result = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error));
+            }
+            // A deadline is not proof that the blocking writer stopped.
+            retirement.await;
+        }
+    }
     if !actor_finished {
-        match tokio::time::timeout(Duration::from_secs(10), actor.shutdown()).await {
+        match tokio::time::timeout_at(shutdown_deadline, actor.shutdown()).await {
             Ok(Ok(())) => {}
             Ok(Err(crate::actor::ActorCallError::Unavailable)) => {
                 // actor 可能已响应外部取消而关闭；下面仍 join，不能把 panic 当正常关闭。
@@ -476,7 +747,6 @@ pub async fn run_with(
             }
         }
     }
-    cancel.cancel();
     match sweep_task.await {
         Ok(()) => {}
         Err(error) if error.is_cancelled() => {
@@ -510,7 +780,7 @@ pub async fn run_with(
         }
     }
     if !actor_finished {
-        match tokio::time::timeout(Duration::from_secs(10), &mut actor_task).await {
+        match tokio::time::timeout_at(shutdown_deadline, &mut actor_task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) if error.is_cancelled() => {
                 tracing::debug!("daemon actor cancelled during shutdown")
@@ -539,37 +809,56 @@ pub async fn run_with(
             }
         }
     }
-    if let Some(mut progress_task) = progress_task {
-        match tokio::time::timeout(Duration::from_secs(10), &mut progress_task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if error.is_cancelled() => {
-                tracing::debug!("progress reporter cancelled before journal flush")
+    if let Some(error) = actor.retirement_error()
+        && result.is_ok()
+    {
+        result = Err(std::io::Error::other(error.to_owned()));
+    }
+    match tokio::time::timeout_at(shutdown_deadline, &mut progress_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if error.is_cancelled() => {
+            tracing::debug!("progress reporter cancelled before journal flush")
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "progress reporter stopped before journal flush");
+            if result.is_ok() {
+                result = Err(std::io::Error::other(error));
             }
-            Ok(Err(error)) => {
-                tracing::error!(%error, "progress reporter stopped before journal flush");
-                if result.is_ok() {
-                    result = Err(std::io::Error::other(error));
-                }
+        }
+        Err(error) => {
+            tracing::error!(%error, "progress reporter did not drain before journal flush");
+            if result.is_ok() {
+                result = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error));
             }
-            Err(error) => {
-                tracing::error!(%error, "progress reporter did not drain before journal flush");
-                if result.is_ok() {
-                    result = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error));
+            progress_task.abort();
+            match progress_task.await {
+                Ok(()) => {}
+                Err(error) if error.is_cancelled() => {
+                    tracing::debug!("progress reporter aborted after shutdown timeout")
                 }
-                progress_task.abort();
-                match progress_task.await {
-                    Ok(()) => {}
-                    Err(error) if error.is_cancelled() => {
-                        tracing::debug!("progress reporter aborted after shutdown timeout")
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "progress reporter failed after shutdown timeout")
-                    }
+                Err(error) => {
+                    tracing::error!(%error, "progress reporter failed after shutdown timeout")
                 }
             }
         }
     }
-    match tokio::time::timeout(Duration::from_secs(10), activity_journal.flush()).await {
+    // The reporter can still accept queued samples after the actor stops.
+    match tokio::time::timeout_at(shutdown_deadline, history_db.flush_speed_history()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::error!(%error, "daemon speed history final flush failed");
+            if result.is_ok() {
+                result = Err(std::io::Error::other(error));
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, "daemon speed history final flush timed out");
+            if result.is_ok() {
+                result = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error));
+            }
+        }
+    }
+    match tokio::time::timeout_at(shutdown_deadline, activity_journal.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             tracing::error!(%error, "task activity journal final flush failed");
@@ -605,6 +894,22 @@ pub async fn run_with(
             result = Err(std::io::Error::other(error));
         }
     }
+    // The server future and reporter have exited. Release our last database
+    // handles but retain the process lock while observing detached writers.
+    drop(history_db);
+    drop(activity_journal);
+    #[cfg(feature = "bt")]
+    drop(seed_jobs);
+    if tokio::time::timeout_at(shutdown_deadline, retirement)
+        .await
+        .is_err()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "engine writer retirement unconfirmed",
+        )
+        .into());
+    }
     result.map_err(Into::into)
 }
 
@@ -612,29 +917,53 @@ pub async fn run_with(
 /// It is intentionally distinct from the engine writer lease: another host may legitimately hold
 /// the latter, which remains a startup error for this daemon.
 struct DaemonProcessLease {
-    _file: File,
+    file: File,
+    path: PathBuf,
+    scopes: Option<(ScopeLease, Option<ScopeLease>)>,
 }
 
 impl DaemonProcessLease {
-    fn acquire(data_dir: &Path) -> Result<Option<Self>, std::io::Error> {
-        std::fs::create_dir_all(data_dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(data_dir.join("daemon.lock"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(error),
+    fn verify(&self) -> std::io::Result<()> {
+        if let Some((daemon, endpoint)) = &self.scopes {
+            daemon.verify()?;
+            if let Some(endpoint) = endpoint {
+                endpoint.verify()?;
+            }
         }
+        fluxdown_storage_guard::verify_lock(&self.file, &self.path)
+    }
+
+    fn acquire(data_dir: &Path) -> Result<Option<Self>, std::io::Error> {
+        use fluxdown_storage_guard::{identity, open_directory, try_lock};
+
+        let directory = open_directory(data_dir)?;
+        let path = data_dir.join("daemon.lock");
+        let lock = try_lock(&path)?;
+        if identity(&directory)? != identity(&open_directory(data_dir)?)? {
+            return Err(std::io::Error::other("daemon directory changed"));
+        }
+        Ok(lock.map(|file| Self {
+            file,
+            path,
+            scopes: None,
+        }))
     }
 }
 async fn open_database(
     config: &DaemonConfig,
     data_dir: &std::path::Path,
+    database: Option<DatabaseScopes>,
 ) -> Result<(Db, EngineWriteGuard), fluxdown_engine::db::DbError> {
+    if let Some(DatabaseScopes { workspace, member }) = database {
+        if let Some(workspace) = workspace {
+            let url = config
+                .database_url
+                .as_deref()
+                .ok_or_else(|| DbError::InvalidConfig("missing external SQLite URL".into()))?;
+            return Db::open_registered_external(data_dir, url, workspace, member).await;
+        }
+        return Db::open_registered(data_dir, config.database_url.as_deref(), member).await;
+    }
     match &config.database_url {
         Some(url) => Db::connect_exclusive(url, data_dir).await,
         None => Db::open_exclusive(data_dir).await,
@@ -955,7 +1284,11 @@ where
         }
         let mut attempt = 1;
         loop {
-            match verify().await {
+            let checked = tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                checked = verify() => checked,
+            };
+            match checked {
                 Ok(()) => break,
                 Err(error @ DbError::WriterLeaseHeld(_)) => return Err(error),
                 Err(error) if attempt >= attempts => return Err(error),
@@ -1022,7 +1355,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        EndpointGuard, bind_control_plane, bootstrap_database, completed_record_retention_days,
+        bind_control_plane, bootstrap_database, completed_record_retention_days,
         endpoint_file_path, monitor_writer_lease, publish_endpoint_file,
     };
 
@@ -1030,6 +1363,36 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fluxdown-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[tokio::test]
+    async fn process_lease_contention_preserves_owner_and_rejects_aliases() -> std::io::Result<()> {
+        let dir = temp_dir("process-lease");
+        let name = dir.join("daemon.lock");
+        let config = || crate::config::DaemonConfig::embedded(dir.clone(), None);
+        let lease = super::DaemonProcessLease::acquire(&dir)?.unwrap();
+        super::run_with(config(), CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            super::run_with(config(), CancellationToken::new(), Some(ready))
+                .await
+                .is_err()
+        );
+        assert!(rx.await.is_err());
+        assert!(fluxdown_storage_guard::lock_held(&name)?);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        drop(lease);
+        assert!(super::DaemonProcessLease::acquire(&dir)?.is_some());
+
+        let other = dir.join("private");
+        std::fs::remove_file(&name)?;
+        std::fs::write(&other, b"keep")?;
+        std::fs::hard_link(&other, &name)?;
+        assert!(super::DaemonProcessLease::acquire(&dir).is_err());
+        assert_eq!(std::fs::read(&other)?, b"keep");
+        std::fs::remove_dir_all(dir)
     }
 
     #[tokio::test]
@@ -1071,15 +1434,48 @@ mod tests {
         std::fs::write(&path, "stale").expect("write stale file");
         let bound: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("addr");
 
-        publish_endpoint_file(&path, bound).await.expect("publish");
+        let process = super::DaemonProcessLease::acquire(&dir).unwrap().unwrap();
+        let guard = publish_endpoint_file(&process, &path, bound)
+            .await
+            .expect("publish");
         let endpoint: fluxdown_protocol::local_service::LocalEndpoint =
             serde_json::from_slice(&std::fs::read(&path).expect("read endpoint"))
                 .expect("parse endpoint");
         assert_eq!(endpoint.rpc_url, "ws://127.0.0.1:4321/rpc");
 
-        drop(EndpointGuard(path.clone()));
+        drop(guard);
         assert!(!path.exists());
+        let guard = publish_endpoint_file(&process, &path, bound)
+            .await
+            .expect("republish");
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        drop(process);
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lost_process_lease_cannot_publish_or_retire_endpoint() -> std::io::Result<()> {
+        let dir = temp_dir("lost-process-lock");
+        let path = dir.join("daemon-endpoint.json");
+        let process = super::DaemonProcessLease::acquire(&dir)?.unwrap();
+        let bound = "127.0.0.1:4321".parse().unwrap();
+        let receipt = publish_endpoint_file(&process, &path, bound).await?;
+        let original = std::fs::read(&path)?;
+        std::fs::rename(dir.join("daemon.lock"), dir.join("old"))?;
+        std::fs::write(dir.join("daemon.lock"), b"replacement")?;
+        drop(receipt);
+        assert!(
+            publish_endpoint_file(&process, &path, "127.0.0.1:4322".parse().unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path)?, original);
+        drop(process);
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]
@@ -1193,6 +1589,29 @@ mod tests {
             .expect("monitor stops on cancel")
             .expect("monitor task");
         assert!(result.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_monitor_cancellation_interrupts_pending_check() {
+        let cancel = CancellationToken::new();
+        let (started, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        let monitor = tokio::spawn(monitor_writer_lease(
+            move || {
+                started.send(()).unwrap();
+                std::future::pending()
+            },
+            cancel.clone(),
+            TICK,
+            TICK,
+            3,
+        ));
+        checks.recv().await.unwrap();
+        cancel.cancel();
+        tokio::time::timeout(TICK, monitor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

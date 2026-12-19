@@ -85,56 +85,78 @@ pub async fn serve(
 }
 
 /// 加载或创建 daemon token 文件。
-pub async fn load_or_create_token(
+pub(crate) async fn load_or_create_token(
     data_dir: &Path,
     override_path: Option<&Path>,
+    verify: impl Fn() -> std::io::Result<()>,
 ) -> Result<String, std::io::Error> {
+    verify()?;
+    let issued = data_dir.join("daemon.token.issued");
     let path = override_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| data_dir.join("daemon.token"));
-    match tokio::fs::read_to_string(&path).await {
-        Ok(existing) if !existing.trim().is_empty() => {
-            // 安装版旧 token 可能仍是宽松或仅授权单一 SID 的 ACL，每次启动按当前授权重新收紧
-            // （便携目录内为空操作）。
-            if let Err(error) = set_private_file_permissions(&path).await {
-                tracing::warn!(error = %error, "failed to restrict daemon token permissions");
-            }
-            return Ok(existing.trim().to_owned());
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        // 读不了（ACL 只授权给重装前的旧账户 SID、内容不是 UTF-8）：删掉后重建，agent 每次连接
-        // 前重读 token。删不掉时带上原因失败，不让 rename 报一个看不出缘由的拒绝访问。
-        Err(error) => {
-            tracing::warn!(path = %path.display(), error = %error, "daemon token is unreadable; replacing it");
-            if let Err(remove) = tokio::fs::remove_file(&path).await
-                && remove.kind() != std::io::ErrorKind::NotFound
-            {
+    let token = match fluxdown_storage_guard::open_regular(&path) {
+        Ok(file) => {
+            use tokio::io::AsyncReadExt as _;
+            let mut file = tokio::fs::File::from_std(file);
+            let mut existing = String::new();
+            file.read_to_string(&mut existing).await?;
+            if existing.trim().is_empty() {
                 return Err(std::io::Error::new(
-                    remove.kind(),
-                    format!(
-                        "daemon token {} is unreadable ({error}) and cannot be replaced: {remove}",
-                        path.display()
-                    ),
+                    std::io::ErrorKind::InvalidData,
+                    "empty daemon token",
                 ));
             }
+            let file = file.into_std().await;
+            verify()?;
+            fluxdown_storage_guard::verify_lock(&file, &path)?;
+            set_private_file_permissions(&path).await?;
+            fluxdown_storage_guard::verify_lock(&file, &path)?;
+            existing.trim().to_owned()
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if issued.try_exists()? || data_dir.join("daemon-blobs").try_exists()? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "previously issued daemon token missing",
+                ));
+            }
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let temp = temporary_path(&path);
+            let mut options = tokio::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            verify()?;
+            let mut file = options.open(&temp).await?;
+            set_private_file_permissions(&temp).await?;
+            use tokio::io::AsyncWriteExt;
+            file.write_all(token.as_bytes()).await?;
+            file.write_all(b"\n").await?;
+            file.sync_all().await?;
+            let file = file.into_std().await;
+            verify()?;
+            fluxdown_storage_guard::verify_lock(&file, &temp)?;
+            tokio::fs::hard_link(&temp, &path).await?;
+            verify()?;
+            tokio::fs::remove_file(&temp).await?;
+            fluxdown_storage_guard::verify_lock(&file, &path)?;
+            token
+        }
+        Err(error) => return Err(error),
+    };
+    verify()?;
+    match fluxdown_storage_guard::open_regular(&issued) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::File::create_new(&issued)
+                .await?
+                .sync_all()
+                .await?;
+        }
+        Err(error) => return Err(error),
     }
-    let parent = path.parent().unwrap_or(data_dir);
-    tokio::fs::create_dir_all(parent).await?;
-    set_private_dir_permissions(parent).await?;
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let temp = temporary_path(&path);
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    let mut file = options.open(&temp).await?;
-    use tokio::io::AsyncWriteExt;
-    file.write_all(token.as_bytes()).await?;
-    file.write_all(b"\n").await?;
-    file.sync_all().await?;
-    drop(file);
-    set_private_file_permissions(&temp).await?;
-    tokio::fs::rename(&temp, &path).await?;
+    verify()?;
     Ok(token)
 }
 
@@ -200,8 +222,24 @@ async fn upload_blob(
         Ok(body) => body,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
-    match state.service.blobs().put(kind, &body).await {
-        Ok(blob_id) => axum::Json(serde_json::json!({ "blobId": blob_id })).into_response(),
+    let Some(owner) = bearer_token(headers).and_then(|token| state.auth.http_owner(token)) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match state.service.blobs().put(&owner, kind, &body).await {
+        Ok(blob_id) => {
+            // The upload may finish after disconnect drained this session.
+            if bearer_token(headers)
+                .and_then(|token| state.auth.http_owner(token))
+                .as_deref()
+                != Some(owner.as_str())
+            {
+                if let Err(error) = state.service.blobs().release_session(&owner).await {
+                    tracing::warn!(%error, "late upload cleanup failed");
+                }
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            axum::Json(serde_json::json!({ "blobId": blob_id })).into_response()
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": format!("{error:#}") })),
@@ -215,44 +253,47 @@ async fn download_task_file(
     headers: HeaderMap,
     AxumPath(task_id): AxumPath<String>,
 ) -> Response {
-    if !authorized(&headers, &state.auth) {
+    let Some(revoked) =
+        bearer_token(&headers).and_then(|token| state.auth.delivery_revocation(token))
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let Some(task) = state.service.task(&task_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if task.status != 3 {
         return StatusCode::CONFLICT.into_response();
     }
-    let path = PathBuf::from(&task.save_dir).join(&task.file_name);
-    let file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let (file, length) = match state.service.read_delivery(&task).await {
+        Ok(delivery) => delivery,
+        Err(fluxdown_engine::db::DbError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
             return StatusCode::NOT_FOUND.into_response();
         }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => return StatusCode::CONFLICT.into_response(),
     };
-    let metadata = match file.metadata().await {
-        Ok(metadata) => metadata,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    // 多文件 BT 任务落盘为目录；对目录 open 在 Unix 上会成功，但读取必然失败，
-    // 需在发出 200 头之前明确拒绝。
-    if !metadata.is_file() {
-        return StatusCode::CONFLICT.into_response();
+    if revoked.is_cancelled() {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
-    let length = metadata.len();
     let disposition = attachment_disposition(&task.file_name);
     match Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, length)
         .header(header::CONTENT_DISPOSITION, disposition)
-        .body(Body::from_stream(ReaderStream::new(file)))
+        .body(delivery_body(file, revoked))
     {
         Ok(response) => response,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+fn delivery_body(
+    file: impl tokio::io::AsyncRead + Send + 'static,
+    revoked: CancellationToken,
+) -> Body {
+    Body::from_stream(ReaderStream::new(file).take_until(revoked.cancelled_owned()))
 }
 
 async fn download_plugin_image(
@@ -314,22 +355,18 @@ async fn download_export(
     headers: HeaderMap,
     AxumPath(export_id): AxumPath<String>,
 ) -> Response {
-    if !authorized(&headers, &state.auth) {
+    let Some(owner) = bearer_token(&headers).and_then(|token| state.auth.http_owner(token)) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let bytes = match state.service.blobs().read(&export_id, BlobKind::Logs).await {
+    };
+    let bytes = match state
+        .service
+        .blobs()
+        .take(&owner, &export_id, BlobKind::Logs)
+        .await
+    {
         Ok(bytes) => bytes,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    if state
-        .service
-        .blobs()
-        .consume(&export_id, BlobKind::Logs)
-        .await
-        .is_err()
-    {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
     (StatusCode::OK, bytes).into_response()
 }
 
@@ -450,6 +487,11 @@ async fn run_socket(
     finish_writer(out, writer).await;
     drop(events);
     session.disconnect();
+    let owner = session.connection_id().to_owned();
+    drop(session);
+    if let Err(error) = service.blobs().release_session(&owner).await {
+        tracing::warn!(%error, "disconnected session blob cleanup failed");
+    }
 }
 
 /// 应答序列化后放进出站通道；写端已退出时返回 `Err`。
@@ -503,17 +545,6 @@ pub(crate) fn temporary_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-async fn set_private_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await
-}
-
-#[cfg(not(unix))]
-async fn set_private_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
-    crate::private_fs::restrict_to_current_user(path, true).await
-}
-
-#[cfg(unix)]
 pub(crate) async fn set_private_file_permissions(path: &Path) -> Result<(), std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
     tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await
@@ -534,6 +565,31 @@ mod tests {
     use super::{attachment_disposition, authorized};
     use crate::rpc::DaemonAuth;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_does_not_change_shared_parent_or_replace_invalid_state() -> std::io::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+        let path = dir.join("daemon.token");
+        let load = || super::load_or_create_token(&dir, None, || Ok(()));
+        let first = load().await?;
+        assert_eq!(load().await?, first);
+        assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o750);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        for invalid in [b"".as_slice(), b"\xff"] {
+            fs::write(&path, invalid)?;
+            assert!(load().await.is_err());
+            assert_eq!(fs::read(&path)?, invalid);
+        }
+        fs::remove_file(&path)?;
+        assert!(load().await.is_err());
+        assert!(!path.try_exists()?);
+        fs::remove_dir_all(dir)
+    }
+
     #[test]
     fn attachment_disposition_carries_utf8_name_and_safe_ascii_fallback() {
         assert_eq!(
@@ -543,6 +599,23 @@ mod tests {
         let quoted = attachment_disposition("a\"b\r\n%.bin");
         assert!(quoted.starts_with("attachment; filename=\"a_b___.bin\""));
         assert!(quoted.ends_with("filename*=UTF-8''a%22b%0D%0A%25.bin"));
+    }
+
+    #[tokio::test]
+    async fn delivery_stops_before_reading_more_bytes_after_session_replacement() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let auth = DaemonAuth::new("legacy");
+        auth.register_http("owner", "old".into());
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let mut body = super::delivery_body(reader, auth.delivery_revocation("old").unwrap())
+            .into_data_stream();
+        writer.write_all(b"first").await.unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), b"first");
+        auth.register_http("owner", "new".into());
+        writer.write_all(b"second").await.unwrap();
+        assert!(body.next().await.is_none());
+        assert!(!auth.delivery_revocation("new").unwrap().is_cancelled());
     }
 
     #[test]

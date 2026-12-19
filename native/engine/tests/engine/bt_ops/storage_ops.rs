@@ -71,7 +71,11 @@ async fn check_shared_read_while_seeding(use_magnet: bool) {
                 std::fs::remove_file(parts).expect("simulate an older download without a sidecar");
             }
             host = host.restart(&tracker).await;
-            host.engine.manager.load_and_send_all_tasks().await;
+            host.engine
+                .manager
+                .load_and_send_all_tasks()
+                .await
+                .expect("load startup state");
         }
         wait_until("active seeder", || async {
             host.task(&id).await.seeding_status == SEEDING_STATUS_ACTIVE
@@ -266,7 +270,8 @@ async fn renamed_files_land_under_their_new_names() {
         seeder.index_of("sub/b.bin"),
         seeder.index_of("c.txt"),
     );
-    let mut leech = Downloader::start(&tracker).await;
+    let deployment = crate::managed_store::Work::new();
+    let mut leech = Downloader::managed(&tracker, &deployment).await;
     let id = leech.add(&seeder, &[], false).await;
     leech
         .wait_for_files(&id, "a.bin to make progress", |files| {
@@ -274,7 +279,7 @@ async fn renamed_files_land_under_their_new_names() {
         })
         .await;
 
-    // 会话里：librqbit 当场挪文件。
+    // 在线改名交回旧写代，再按新表挂载。
     let manager = &mut leech.engine.manager;
     manager
         .rename_bt_file(&id, b, "Renamed\\B.bin")
@@ -305,7 +310,8 @@ async fn renamed_files_land_under_their_new_names() {
     leech.engine.manager.pause_task(&id).await;
     let paused = leech.wait_done(&id).await;
     assert_eq!(paused.status, 2, "{}", paused.error_message);
-    let mut leech = leech.restart(&tracker).await;
+    leech.stop_managed().await;
+    let mut leech = Downloader::managed(&tracker, &deployment).await;
     assert_eq!(path_of(&leech.files(&id).await, b), "Renamed/B.bin");
     leech
         .engine
@@ -356,7 +362,8 @@ async fn renamed_files_land_under_their_new_names() {
         leech.engine.manager.rename_bt_file(&id, a, "z.bin").await,
         Err(BtTaskOpError::StateConflict(_))
     ));
-    leech.shutdown().await;
+    leech.stop_managed().await;
+    deployment.remove().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -490,7 +497,8 @@ async fn moving_a_download_and_a_seed_keeps_them_going() {
     let tracker = Tracker::start().await;
     let seeder = Seeder::start(&pack(), &tracker, Some(SLOW)).await;
     let a = seeder.index_of("a.bin");
-    let mut leech = Downloader::start(&tracker).await;
+    let deployment = crate::managed_store::Work::new();
+    let mut leech = Downloader::managed(&tracker, &deployment).await;
     let id = leech.add(&seeder, &[], false).await;
     leech
         .wait_for_files(&id, "a.bin to make progress", |files| {
@@ -577,11 +585,12 @@ async fn moving_a_download_and_a_seed_keeps_them_going() {
     }
     // 搬完重新挂载做种（本地数据校验通过后）。
     wait_until("the moved task to seed again", || seeding(&leech)).await;
-    leech.shutdown().await;
+    leech.stop_managed().await;
+    deployment.remove().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_interrupted_move_is_finished_on_the_next_start() {
+async fn a_legacy_split_without_member_proof_preserves_both_sides_on_restart() {
     let tracker = Tracker::start().await;
     let seeder = Seeder::start(&pack(), &tracker, Some(SLOW)).await;
     let a = seeder.index_of("a.bin");
@@ -595,9 +604,7 @@ async fn an_interrupted_move_is_finished_on_the_next_start() {
     leech.engine.manager.pause_task(&id).await;
     let paused = leech.wait_done(&id).await;
     assert_eq!(paused.status, 2, "{}", paused.error_message);
-    let have = downloaded(&leech.files(&id).await, a);
-
-    // 模拟搬到一半进程退出：日志已写，staging 里的一个文件已在新目录。
+    // Legacy journals do not prove that the other side is still ours.
     let from = leech.work.clone();
     let to = from.join("target");
     let stage_name = format!(".bt_stage_{id}");
@@ -622,38 +629,32 @@ async fn an_interrupted_move_is_finished_on_the_next_start() {
         .expect("write journal");
 
     let mut leech = leech.restart(&tracker).await;
-    leech.engine.manager.load_and_send_all_tasks().await;
-    let task = leech.task(&id).await;
-    assert_eq!(task.save_dir, to.to_string_lossy());
-    assert!(!from.join(&stage_name).exists());
-    assert!(to.join(&stage_name).join("a.bin").is_file());
-    assert!(to.join(&stage_name).join("c.txt").is_file());
-    assert_eq!(
+    leech
+        .engine
+        .manager
+        .load_and_send_all_tasks()
+        .await
+        .expect("load startup state");
+    for _ in 0..2 {
+        let task = leech.task(&id).await;
+        assert_eq!(task.save_dir, from.to_string_lossy());
+        assert!(from.join(&stage_name).join("a.bin").is_file());
+        assert!(!to.join(&stage_name).join("a.bin").exists());
+        assert!(to.join(&stage_name).join("c.txt").is_file());
+        assert!(matches!(
+            leech.move_storage(&id, &from.join("other")).await,
+            Err(BtTaskOpError::StateConflict(_))
+        ));
+        assert_eq!(
+            leech.engine.db.get_config(&journal_key(&id)).await.unwrap(),
+            Some(journal.encode())
+        );
         leech
             .engine
-            .db
-            .get_config(&journal_key(&id))
+            .manager
+            .load_and_send_all_tasks()
             .await
-            .expect("read"),
-        None,
-        "the journal is gone"
-    );
-    assert_eq!(
-        downloaded(&leech.files(&id).await, a),
-        have,
-        "the progress survived the move"
-    );
-
-    leech.engine.manager.resume_task(&id).await;
-    seeder.unthrottle();
-    let task = leech.wait_done(&id).await;
-    assert_eq!(task.status, 3, "download failed: {}", task.error_message);
-    for rel in ["a.bin", "sub/b.bin", "c.txt"] {
-        assert_eq!(
-            leech.landed(&task, rel).await.as_deref(),
-            Some(seeder.content_of(rel)),
-            "{rel}"
-        );
+            .unwrap();
     }
     leech.shutdown().await;
 }
@@ -676,7 +677,8 @@ async fn bt_archive_moves_only_the_single_selected_file_and_preserves_torrent_la
         ("outside.bin", patterned(PIECE_LEN as usize + 19, 9)),
     ];
     let seeder = Seeder::start(&files, &tracker, None).await;
-    let mut downloader = Downloader::start(&tracker).await;
+    let deployment = crate::managed_store::Work::new();
+    let mut downloader = Downloader::managed(&tracker, &deployment).await;
     downloader.install_archive_plugin(ARCHIVE).await;
     let route = CategoryRoute {
         base_dir: downloader.work.to_string_lossy().into_owned(),
@@ -722,8 +724,14 @@ async fn bt_archive_moves_only_the_single_selected_file_and_preserves_torrent_la
         "original torrent root should have moved"
     );
 
-    let mut downloader = downloader.restart(&tracker).await;
-    downloader.engine.manager.load_and_send_all_tasks().await;
+    downloader.stop_managed().await;
+    let mut downloader = Downloader::managed(&tracker, &deployment).await;
+    downloader
+        .engine
+        .manager
+        .load_and_send_all_tasks()
+        .await
+        .expect("load startup state");
     let restored = downloader.task(&task_id).await;
     assert_eq!(restored.save_dir, destination.to_string_lossy());
     assert_eq!(
@@ -741,7 +749,8 @@ async fn bt_archive_moves_only_the_single_selected_file_and_preserves_torrent_la
         downloaded(&downloader.files(&task_id).await, selected),
         u64::try_from(png.len()).expect("PNG size")
     );
-    downloader.shutdown().await;
+    downloader.stop_managed().await;
+    deployment.remove().await;
 
     let mut downloader = Downloader::start(&tracker).await;
     downloader.install_archive_plugin(ARCHIVE).await;

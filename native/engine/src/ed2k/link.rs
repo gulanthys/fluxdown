@@ -23,7 +23,7 @@ pub struct Ed2kLink {
 
 /// URL 是否为 `ed2k://` 链接（前缀大小写不敏感）。
 ///
-/// 镜像 `download_manager::is_ftp_url` 的写法，仅判前缀，不做完整解析。
+/// 镜像 `source_kind::is_ftp_url` 的写法，仅判前缀，不做完整解析。
 ///
 /// # Examples
 ///

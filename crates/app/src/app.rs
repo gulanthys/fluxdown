@@ -91,7 +91,7 @@ pub(crate) enum AppError {
 }
 
 enum LaunchDisposition {
-    Primary(launch::InstanceLock),
+    Primary(Arc<launch::InstanceLock>),
     Activated,
     NoPrimary,
 }
@@ -165,7 +165,8 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
     let mut launch = LaunchOptions::from_args(env::args().skip(1));
     let plain = launch.is_plain();
     let token_path = agent_token_path();
-    let instance_dir = launch::instance_dir(&token_path);
+    let registry = fluxdown_storage_guard::Registry::managed().map_err(AppError::InstanceLock)?;
+    let instance_dir = launch::instance_dir(&token_path).map_err(AppError::InstanceLock)?;
     let endpoint = Endpoint::for_instance_dir(&instance_dir);
     let lock_wait = if launch.after_update || launch.relaunch {
         Some(AFTER_UPDATE_LOCK_WAIT)
@@ -175,7 +176,8 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         None
     };
     let mut message = take_launch_activation(&mut launch);
-    let _instance_lock = match acquire_or_activate(
+    let instance_lock = match acquire_or_activate(
+        &registry,
         &instance_dir,
         &endpoint,
         &message,
@@ -192,11 +194,12 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             return Ok(RunOutcome::NoPrimary);
         }
     };
+    crate::logging::init(&registry, &instance_lock);
     let (activate_tx, mut activate_rx) = mpsc::channel::<ActivationRequest>(16);
     // Unix sockets can bind before Tokio starts, so parallel starters are queued immediately.
     #[cfg(unix)]
-    let listener =
-        instance_ipc::Listener::bind(endpoint.clone()).map_err(AppError::ActivationListener)?;
+    let listener = instance_ipc::Listener::bind(instance_lock.clone())
+        .map_err(AppError::ActivationListener)?;
     let agent_config = AgentClientConfig {
         rpc_url: match env::var("FLUXDOWN_AGENT_URL") {
             Ok(url) => Some(url),
@@ -218,9 +221,13 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
     let (agent_client, mut agent_events) =
         AgentClient::start(agent_config, bootstrap.clone()).map_err(AppError::AgentClient)?;
     #[cfg(unix)]
-    agent_client.spawn_background(listener.listen(activate_tx));
+    agent_client.spawn_background(
+        listener
+            .listen(activate_tx)
+            .map_err(AppError::ActivationListener)?,
+    );
     #[cfg(windows)]
-    start_windows_listener(&agent_client, endpoint, activate_tx)
+    start_windows_listener(&agent_client, endpoint, instance_lock.clone(), activate_tx)
         .map_err(AppError::ActivationListener)?;
     let captures = take_message_captures(&mut message);
     let capture_batch = captures.as_ref().is_some_and(|captures| captures.batch);
@@ -558,6 +565,7 @@ fn take_launch_activation(launch: &mut LaunchOptions) -> ActivateMessage {
 /// 释放锁，而不是把请求转发给正在退出的旧主实例（它不会再处理请求）；超时后回退到常规的转发 /
 /// 重试路径。
 fn acquire_or_activate(
+    registry: &Arc<fluxdown_storage_guard::Registry>,
     instance_dir: &Path,
     endpoint: &Endpoint,
     message: &ActivateMessage,
@@ -567,7 +575,9 @@ fn acquire_or_activate(
     if let Some(wait) = lock_wait {
         let deadline = Instant::now() + wait;
         loop {
-            match launch::InstanceLock::try_acquire(instance_dir).map_err(AppError::InstanceLock)? {
+            match launch::InstanceLock::try_acquire(registry, instance_dir)
+                .map_err(AppError::InstanceLock)?
+            {
                 Some(_lock) if activate_existing => return Ok(LaunchDisposition::NoPrimary),
                 Some(lock) => return Ok(LaunchDisposition::Primary(lock)),
                 None if Instant::now() < deadline => {
@@ -584,7 +594,9 @@ fn acquire_or_activate(
     }
     let deadline = Instant::now() + ACTIVATION_RETRY_TIMEOUT;
     loop {
-        match launch::InstanceLock::try_acquire(instance_dir).map_err(AppError::InstanceLock)? {
+        match launch::InstanceLock::try_acquire(registry, instance_dir)
+            .map_err(AppError::InstanceLock)?
+        {
             Some(_lock) if activate_existing => return Ok(LaunchDisposition::NoPrimary),
             Some(lock) => return Ok(LaunchDisposition::Primary(lock)),
             None => match instance_ipc::send_to_primary(endpoint, message) {
@@ -602,11 +614,15 @@ fn acquire_or_activate(
 fn start_windows_listener(
     client: &Arc<AgentClient>,
     endpoint: Endpoint,
+    lock: Arc<launch::InstanceLock>,
     tx: mpsc::Sender<ActivationRequest>,
 ) -> Result<(), std::io::Error> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     client.spawn_background(async move {
-        match instance_ipc::Listener::bind(endpoint) {
+        match lock
+            .verify()
+            .and_then(|()| instance_ipc::Listener::bind(endpoint))
+        {
             Ok(listener) => {
                 if ready_tx.send(Ok(())).is_err() {
                     // 启动方已结束等待，不留下无人拥有的激活监听任务。
@@ -2019,30 +2035,78 @@ mod tests {
 
     #[test]
     fn activate_existing_never_claims_a_free_lock() {
-        let dir = test_dir("activate-only");
-        let endpoint = Endpoint::for_instance_dir(&dir);
-        let outcome = acquire_or_activate(&dir, &endpoint, &ActivateMessage::default(), true, None)
-            .expect("coordinate launch");
+        let dir = launch::instance_test_dir("activate-only");
+        let (registry, root) = launch::fixture(&dir);
+        let endpoint = Endpoint::for_instance_dir(&root);
+        let outcome = acquire_or_activate(
+            &registry,
+            &root,
+            &endpoint,
+            &ActivateMessage::default(),
+            true,
+            None,
+        )
+        .expect("coordinate launch");
         assert!(matches!(outcome, LaunchDisposition::NoPrimary));
+        drop(registry);
         if let Err(error) = std::fs::remove_dir_all(dir) {
             log::warn!("could not remove activate-only test fixture: {error}");
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn busy_desktop_scope_forwards_to_the_primary() {
+        let dir = launch::instance_test_dir("forward");
+        let (registry, root) = launch::fixture(&dir);
+        let endpoint = Endpoint::for_instance_dir(&root);
+        let held = launch::InstanceLock::try_acquire(&registry, &root)
+            .unwrap()
+            .unwrap();
+        let listener = instance_ipc::Listener::bind(held).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let task = runtime.spawn(listener.listen(tx).unwrap());
+        let ui = runtime.spawn(async move {
+            let (message, ack) = rx.recv().await.unwrap().into_parts();
+            ack.send(()).unwrap();
+            message
+        });
+        let message = ActivateMessage {
+            settings: true,
+            ..Default::default()
+        };
+        let outcome = acquire_or_activate(&registry, &root, &endpoint, &message, false, None)
+            .expect("forward while the primary holds the role");
+        assert!(matches!(outcome, LaunchDisposition::Activated));
+        assert_eq!(runtime.block_on(ui).unwrap(), message);
+        task.abort();
+        assert!(runtime.block_on(task).unwrap_err().is_cancelled());
+        drop(listener);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn retries_and_claims_lock_after_previous_primary_exits() {
-        let dir = test_dir("takeover");
-        let endpoint = Endpoint::for_instance_dir(&dir);
-        let held = launch::InstanceLock::try_acquire(&dir)
+        let dir = launch::instance_test_dir("takeover");
+        let (registry, root) = launch::fixture(&dir);
+        let endpoint = Endpoint::for_instance_dir(&root);
+        let held = launch::InstanceLock::try_acquire(&registry, &root)
             .expect("acquire initial lock")
             .expect("initial primary");
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
             drop(held);
         });
-        let outcome =
-            acquire_or_activate(&dir, &endpoint, &ActivateMessage::default(), false, None)
-                .expect("take over after release");
+        let outcome = acquire_or_activate(
+            &registry,
+            &root,
+            &endpoint,
+            &ActivateMessage::default(),
+            false,
+            None,
+        )
+        .expect("take over after release");
         releaser.join().expect("release thread");
         match outcome {
             LaunchDisposition::Primary(lock) => drop(lock),
@@ -2050,6 +2114,7 @@ mod tests {
                 panic!("expected primary takeover")
             }
         }
+        drop(registry);
         if let Err(error) = std::fs::remove_dir_all(dir) {
             log::warn!("could not remove takeover test fixture: {error}");
         }
@@ -2057,9 +2122,10 @@ mod tests {
 
     #[test]
     fn after_update_waits_for_the_old_primary_instead_of_forwarding() {
-        let dir = test_dir("after-update");
-        let endpoint = Endpoint::for_instance_dir(&dir);
-        let held = launch::InstanceLock::try_acquire(&dir)
+        let dir = launch::instance_test_dir("after-update");
+        let (registry, root) = launch::fixture(&dir);
+        let endpoint = Endpoint::for_instance_dir(&root);
+        let held = launch::InstanceLock::try_acquire(&registry, &root)
             .expect("acquire initial lock")
             .expect("initial primary");
         let releaser = std::thread::spawn(move || {
@@ -2068,7 +2134,8 @@ mod tests {
         });
         // 旧主实例没有激活监听：若转发则会以 Activation 错误失败。
         let outcome = acquire_or_activate(
-            &dir,
+            &registry,
+            &root,
             &endpoint,
             &ActivateMessage::default(),
             false,
@@ -2082,6 +2149,7 @@ mod tests {
                 panic!("expected primary after waiting")
             }
         }
+        drop(registry);
         if let Err(error) = std::fs::remove_dir_all(dir) {
             log::warn!("could not remove after-update test fixture: {error}");
         }

@@ -21,13 +21,18 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use super::managed_store::Work;
+
 struct NoopTestSink;
 impl EventSink for NoopTestSink {
     fn emit(&self, _event: EngineEvent) {}
 }
 
 fn segment_body(sequence: u64) -> Vec<u8> {
-    format!("S{sequence}-{}", "x".repeat(sequence as usize + 1)).into_bytes()
+    let mut packet = vec![0xff; 188];
+    packet[..13].copy_from_slice(&[0x47, 0x41, 0, 0x10, 0, 0, 1, 0xe0, 0, 178, 0x80, 0, 0]);
+    packet[13..21].copy_from_slice(&sequence.to_be_bytes());
+    packet
 }
 
 fn concat_segments(sequences: &[u64]) -> Vec<u8> {
@@ -162,11 +167,10 @@ fn make_params(
     }
 }
 
-async fn setup(tag: &str, url: &str) -> (std::path::PathBuf, Db) {
-    let work_dir =
-        std::env::temp_dir().join(format!("fluxdown-hls-live-{tag}-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&work_dir).await.unwrap();
-    let db = Db::connect("sqlite::memory:").await.expect("db");
+async fn setup(url: &str) -> (Work, std::path::PathBuf, Db) {
+    let work = Work::new();
+    let (db, _guard) = work.open(["out"]).await;
+    let work_dir = work.0.join("out");
     db.insert_task(
         "tlive",
         url,
@@ -181,7 +185,7 @@ async fn setup(tag: &str, url: &str) -> (std::path::PathBuf, Db) {
     )
     .await
     .expect("insert_task");
-    (work_dir, db)
+    (work, work_dir, db)
 }
 
 /// 断言任务以"完成"收尾,返回输出文件字节。
@@ -207,7 +211,7 @@ async fn hls_live_recording_runs_until_endlist() {
         playlist(2, 2, true),
     ])
     .await;
-    let (work_dir, db) = setup("endlist", &url).await;
+    let (_store, work_dir, db) = setup(&url).await;
     let (tx, mut rx) = mpsc::channel::<ProgressUpdate>(1024);
     let statuses = Arc::new(Mutex::new(Vec::<(i32, i64)>::new()));
     let seen = Arc::clone(&statuses);
@@ -261,7 +265,7 @@ async fn hls_live_recording_runs_until_endlist() {
 async fn hls_live_user_stop_finalizes_recorded_content() {
     // 播放列表永不结束;录到两个分片后用户暂停/取消(令牌取消)。
     let url = start_live_server(vec![playlist(0, 2, false)]).await;
-    let (work_dir, db) = setup("stop", &url).await;
+    let (_store, work_dir, db) = setup(&url).await;
     let (tx, mut rx) = mpsc::channel::<ProgressUpdate>(1024);
     let cancel = CancellationToken::new();
     let watcher_cancel = cancel.clone();
@@ -291,62 +295,100 @@ async fn hls_live_user_stop_finalizes_recorded_content() {
 
 #[tokio::test]
 async fn hls_live_delete_discards_recording_without_output() {
-    assert_live_delete(false, false).await;
-    assert_live_delete(true, false).await;
+    assert_live_delete(false, Refusal::None).await;
+    assert_live_delete(true, Refusal::None).await;
 }
 
 #[tokio::test]
 async fn hls_live_batch_delete_plan_failure_preserves_recording() {
-    assert_live_delete(true, true).await;
+    assert_live_delete(true, Refusal::Plan).await;
 }
 
-async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Refusal {
+    None,
+    Plan,
+    Single,
+    All,
+    Partial,
+    Commit,
+}
+
+#[tokio::test]
+async fn hls_live_retirement_publishes_only_kept_rows_after_cleanup_refusal() {
+    for fault in [
+        Refusal::Single,
+        Refusal::All,
+        Refusal::Partial,
+        Refusal::Commit,
+    ] {
+        assert_live_delete(true, fault).await;
+    }
+}
+
+#[derive(Default)]
+struct RecordingSink(Mutex<Vec<EngineEvent>>);
+
+impl EventSink for RecordingSink {
+    fn emit(&self, event: EngineEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+async fn assert_live_delete(delete_files: bool, fault: Refusal) {
     let url = start_live_server(vec![playlist(0, 2, false)]).await;
-    let work_dir =
-        std::env::temp_dir().join(format!("fluxdown-hls-delete-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&work_dir)
-        .await
-        .expect("work directory");
-    let db_url = format!(
-        "sqlite:{}?mode=rwc",
-        work_dir
-            .join("tasks.db")
-            .to_string_lossy()
-            .replace('\\', "/")
-    );
-    let db = Db::connect(&db_url).await.expect("database");
+    let store = Work::new();
+    let (db, guard) = store.open(["out"]).await;
+    let work_dir = store.0.join("out");
+    let data = store.data();
     let config = DownloadManagerConfig {
         max_concurrent: 1,
         speed_limit_bps: 0,
         upload_limit_bps: 0,
         default_save_dir: work_dir.to_string_lossy().into_owned(),
-        app_data_dir: work_dir.to_string_lossy().into_owned(),
-        data_dir: work_dir.clone(),
+        app_data_dir: data.to_string_lossy().into_owned(),
+        data_dir: data.clone(),
         bt_config: Default::default(),
         proxy_config: ProxyConfig::default(),
         user_agent: String::new(),
     };
+    let sink = Arc::new(RecordingSink::default());
     let mut manager = DownloadManager::new(
         db.clone(),
         config,
-        Arc::new(NoopTestSink),
+        sink.clone(),
         Arc::new(fluxdown_engine::NoopSelection),
     )
     .expect("download manager");
     let mut progress = manager.take_progress_rx().expect("progress receiver");
+    let mut done = manager.take_done_rx().expect("terminal receiver");
+    let (tx, rx) = mpsc::channel(64);
+    let reporter = tokio::spawn(fluxdown_engine::download_manager::progress_reporter(
+        rx,
+        db.clone(),
+        sink.clone(),
+    ));
+    let has_artifact = matches!(fault, Refusal::Single | Refusal::Partial | Refusal::All);
     let id = manager
         .create_task(NewTaskSpec {
             url,
             file_name: "live.ts".into(),
             save_dir: work_dir.to_string_lossy().into_owned(),
+            start_paused: has_artifact,
             ..Default::default()
         })
         .await
-        .expect("start recording");
+        .expect("create recording");
+    if has_artifact {
+        db.add_task_artifact(&id, "blocked.bin").await.unwrap();
+        manager.resume_task(&id).await;
+    }
     let recorded = concat_segments(&[0, 1]);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(update) = progress.recv().await {
-            if update.status == 1 && update.downloaded_bytes == recorded.len() as i64 {
+            let ready = update.status == 1 && update.downloaded_bytes == recorded.len() as i64;
+            tx.send(update).await.unwrap();
+            if ready {
                 return;
             }
         }
@@ -355,33 +397,72 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
     .await
     .expect("recorded both segments");
 
-    if fail_plan {
-        let raw = sqlx::any::AnyPoolOptions::new()
+    let kept = fault != Refusal::None;
+    if matches!(fault, Refusal::Plan | Refusal::Commit) {
+        let raw = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
-            .connect(&db_url)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("flux_down.db")),
+            )
             .await
             .expect("fault injection connection");
-        sqlx::query("ALTER TABLE task_artifacts RENAME TO unavailable_artifacts")
-            .execute(&raw)
-            .await
-            .expect("make deletion plan fail");
+        let (inject, restore) = if fault == Refusal::Plan {
+            (
+                "ALTER TABLE task_artifacts RENAME TO unavailable_artifacts",
+                "ALTER TABLE unavailable_artifacts RENAME TO task_artifacts",
+            )
+        } else {
+            (
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON tasks BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                "DROP TRIGGER reject_delete",
+            )
+        };
+        sqlx::query(inject).execute(&raw).await.unwrap();
         assert!(
             manager
                 .delete_tasks_batch(std::slice::from_ref(&id), true)
                 .await
                 .is_err()
         );
-        sqlx::query("ALTER TABLE unavailable_artifacts RENAME TO task_artifacts")
-            .execute(&raw)
-            .await
-            .expect("restore artifacts table");
+        sqlx::query(restore).execute(&raw).await.unwrap();
         raw.close().await;
-        let task = db
-            .load_task_by_id(&id)
+    } else if kept {
+        let blocked = work_dir.join("blocked.bin");
+        tokio::fs::create_dir(&blocked).await.unwrap();
+        tokio::fs::write(blocked.join("keep"), b"other")
             .await
-            .expect("read task")
-            .expect("kept task");
-        assert_eq!(task.status, 2, "the stopped recording must remain paused");
+            .unwrap();
+        if fault == Refusal::Single {
+            assert!(manager.delete_task(&id, true).await.is_err());
+        } else {
+            let mut ids = vec![id.clone()];
+            if fault == Refusal::Partial {
+                db.insert_task(
+                    "other",
+                    "https://example.org/other",
+                    "other.bin",
+                    &work_dir.to_string_lossy(),
+                    1,
+                    0,
+                    "",
+                    "",
+                    "",
+                    2,
+                )
+                .await
+                .unwrap();
+                ids.push("other".into());
+            }
+            let outcome = manager.delete_tasks_batch(&ids, true).await.unwrap();
+            assert_eq!(
+                (outcome.deleted, outcome.failed),
+                (usize::from(fault == Refusal::Partial), 1)
+            );
+        }
+        assert_eq!(
+            tokio::fs::read(blocked.join("keep")).await.unwrap(),
+            b"other"
+        );
     } else {
         let outcome = manager
             .delete_tasks_batch(std::slice::from_ref(&id), delete_files)
@@ -398,12 +479,12 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
         );
     }
     let partial = work_dir.join("live.ts.fdownloading");
-    if fail_plan {
+    if fault == Refusal::Plan {
         assert_eq!(
             tokio::fs::read(partial).await.expect("retained recording"),
             recorded
         );
-    } else {
+    } else if !kept {
         assert!(
             !partial.exists(),
             "successful deletion must clean the owned recording"
@@ -414,13 +495,89 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
             .await
             .expect("read checkpoint")
             .is_some(),
-        fail_plan,
+        kept,
     );
+    let late = tokio::time::timeout(std::time::Duration::from_secs(3), done.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(manager.redownload_worker_generation(&id).is_none());
+    manager.on_task_done(&late).await;
+    manager.on_task_done(&late).await;
+    while let Ok(update) = progress.try_recv() {
+        tx.send(update).await.unwrap();
+    }
+    drop(tx);
+    reporter.await.unwrap();
+    manager.send_tasks_snapshot().await;
+    let row = db.load_task_by_id(&id).await.unwrap();
+    {
+        let events = sink.0.lock().unwrap();
+        let snapshot = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                EngineEvent::TasksSnapshot(rows) => Some(rows),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(snapshot.iter().find(|t| t.task_id == id), row.as_ref());
+        assert!(!snapshot.iter().any(|t| t.task_id == "other"));
+        let deleted: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::TasksDeleted(ids) => Some(ids.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let expected = match fault {
+            Refusal::None => vec![id.as_str()],
+            Refusal::Partial => vec!["other"],
+            _ => vec![],
+        };
+        assert_eq!(deleted, expected);
+        if kept {
+            let row = row.as_ref().unwrap();
+            assert_eq!(
+                (row.status, row.downloaded_bytes),
+                (2, recorded.len() as i64)
+            );
+            let terminal: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    EngineEvent::TaskProgress {
+                        task_id,
+                        status,
+                        downloaded_bytes,
+                        total_bytes,
+                        speed,
+                        ..
+                    } if task_id == &id && matches!(*status, 2..=4) => {
+                        Some((*status, *downloaded_bytes, *total_bytes, *speed))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                terminal,
+                [(row.status, row.downloaded_bytes, row.total_bytes, 0)]
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event,
+                EngineEvent::TaskChanged(task) if task.as_ref() == row))
+                    .count(),
+                1
+            );
+        }
+    }
     manager.shutdown().await;
     drop(manager);
     db.close().await;
     drop(db);
-    tokio::fs::remove_dir_all(&work_dir)
-        .await
-        .expect("remove fixture");
+    drop(guard);
+    store.remove().await;
 }

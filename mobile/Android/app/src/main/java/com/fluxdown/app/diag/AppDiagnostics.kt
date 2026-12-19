@@ -10,6 +10,10 @@ import android.os.Process
 import androidx.annotation.RequiresApi
 import android.util.Log
 import com.fluxdown.app.update.ApkInstaller
+import com.fluxdown.bridge.FluxBridge
+import com.fluxdown.bridge.FluxBridge.DiagnosticSource
+import android.system.Os
+import android.system.OsConstants
 import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -36,13 +40,9 @@ private const val EXIT_REASONS_MAX = 32
  * 外置事件只记录状态、异常类型和代码栈，不记录异常消息；不上传。
  */
 object AppDiagnostics {
-    private const val DIR = "diagnostics"
     private const val EVENTS = "app-events.log"
-
-    var externalLogRoot: File? = null
-        private set
-
-    private lateinit var privateDir: File
+    private var app: Context? = null
+    private var external = true
     @Volatile
     private var dir: File? = null
     private var sharedLogs: SharedDiagnosticLogs? = null
@@ -52,18 +52,8 @@ object AppDiagnostics {
 
     /** 进程启动时调用一次：定位目录、记录启动、安装未捕获异常记录（之后交回原处理器，崩溃语义不变）。 */
     fun install(context: Context) {
-        // Separate from older private event logs, which could contain exception messages.
-        privateDir = File(context.noBackupFilesDir, "$DIR/redacted")
-        externalLogRoot = try {
-            context.getExternalFilesDir(null)?.let { File(it, "logs/diagnostics") }
-        } catch (e: SecurityException) {
-            Log.w(TAG, "external diagnostics storage unavailable", e)
-            null
-        }
-        dir = externalLogRoot?.let { File(it, "android") } ?: privateDir
-        val shared = SharedDiagnosticLogs(
-            context.applicationContext, externalLogRoot, File(context.filesDir, "fluxdown/diagnostic-logs"),
-        )
+        app = context.applicationContext
+        val shared = SharedDiagnosticLogs(context.applicationContext)
         sharedLogs = shared
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
@@ -85,35 +75,46 @@ object AppDiagnostics {
     fun event(message: String) {
         Log.i(TAG, message)
         synchronized(this) {
-            val root = dir ?: return
-            try {
-                appendEvent(root, message)
-                sharedLogs?.publishHostLater(root)
-            } catch (e: IOException) {
-                Log.w(TAG, "event log write failed", e)
-                if (root == privateDir) return
-                dir = privateDir
+            val context = app ?: return
+            while (true) {
                 try {
-                    appendEvent(privateDir, message)
-                    sharedLogs?.publishHostLater(privateDir)
-                } catch (fallback: IOException) {
-                    Log.w(TAG, "private event log write failed", fallback)
+                    val path = FluxBridge.withDiagnostics(context, DiagnosticSource.HOST, external) {
+                        appendEvent(it, message)
+                    }
+                    dir = path
+                    sharedLogs?.publishHostLater(path)
+                    return
+                } catch (error: IOException) {
+                    Log.w(TAG, "event log write failed", error)
+                    dir = null
+                    if (!external) return
+                    external = false
                 }
             }
         }
     }
 
-    private fun appendEvent(root: File, message: String) = try {
-        if (!root.mkdirs() && !root.isDirectory) throw IOException("cannot create diagnostics directory")
+    private fun appendEvent(root: File, message: String) {
         val file = File(root, EVENTS)
         if (file.length() > EVENT_LOG_MAX_BYTES) {
-            val rotated = File(root, "$EVENTS.1")
-            if (rotated.exists() && !rotated.delete()) throw IOException("cannot remove previous event log")
-            if (!file.renameTo(rotated)) throw IOException("cannot rotate event log")
+            Os.rename(file.path, File(root, "$EVENTS.1").path)
         }
-        file.appendText("${timestamp(System.currentTimeMillis())} $message\n")
-    } catch (e: SecurityException) {
-        throw IOException("diagnostics storage access denied", e)
+        val flags = OsConstants.O_WRONLY or OsConstants.O_APPEND or OsConstants.O_CREAT or
+            OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
+        val fd = Os.open(file.path, flags, 0b110000000)
+        try {
+            val stat = Os.fstat(fd)
+            if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1L) throw IOException("Invalid event log")
+            val bytes = "${timestamp(System.currentTimeMillis())} $message\n".toByteArray()
+            var offset = 0
+            while (offset < bytes.size) {
+                val written = Os.write(fd, bytes, offset, bytes.size - offset)
+                if (written <= 0) throw IOException("Event log write stalled")
+                offset += written
+            }
+        } finally {
+            Os.close(fd)
+        }
     }
 
     /**

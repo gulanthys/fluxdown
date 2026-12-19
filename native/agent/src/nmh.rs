@@ -864,28 +864,10 @@ impl NmhService {
             Ok(request) => request,
             Err(error) => return PipeResponse::error(msg_id, error.to_string()),
         };
-        let task = match self
-            .daemon
-            .call::<Value, TaskDto>(
-                fluxdown_protocol::method::DAEMON_TASK_GET,
-                Some(serde_json::json!({"taskId": request.task_id})),
-            )
-            .await
-        {
-            Ok(task) => task,
-            Err(error) => return PipeResponse::error(msg_id, format!("{:?}", error.code)),
-        };
-        if task.status != 3 {
-            return PipeResponse::error(msg_id, "task is not completed");
-        }
-        let outcome = if reveal {
-            crate::platform::reveal_task(&task)
-        } else {
-            crate::platform::open_task(&task)
-        };
-        match outcome {
+        let action = crate::gateway::GatewayService::task_action;
+        match action(&self.daemon, request.task_id, reveal, true).await {
             Ok(()) => PipeResponse::ok(msg_id, "ok"),
-            Err(error) => PipeResponse::error(msg_id, error.to_string()),
+            Err(error) => PipeResponse::error(msg_id, format!("{:?}", error.code)),
         }
     }
 }
@@ -3363,6 +3345,25 @@ mod tests {
         assert_eq!(message.msg_id, 7);
         assert_eq!(message.payload["url"], "https://example.com/a");
         assert_eq!(MAX_BATCH_ITEMS, 1000);
+    }
+
+    #[tokio::test]
+    async fn platform_action_requires_saved_task_before_open_or_reveal() {
+        let (daemon, calls) = crate::daemon_client::DaemonClient::recording();
+        let (service, _) = service_with(Arc::new(daemon));
+        for reveal in [false, true] {
+            let reply = service
+                .platform_action(42, json!({"taskId": "old"}), reveal)
+                .await;
+            assert!(!reply.success);
+            assert_eq!(reply.msg_id, 42);
+        }
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        for (method, params) in calls.iter() {
+            assert_eq!(method, fluxdown_protocol::method::DAEMON_TASK_GET);
+            assert_eq!(params, &Some(json!({"taskId": "old", "persisted": true})));
+        }
     }
 
     fn service_with(

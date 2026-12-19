@@ -17,6 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const MIB: usize = 1024 * 1024;
+// The measuring slot is process-wide, even for separate embedded engines.
+static MEASUREMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Server {
     url: String,
@@ -85,27 +87,30 @@ async fn serve(
         .lines()
         .find_map(|line| line.strip_prefix("range: bytes="))
         .and_then(|range| range.trim().trim_end_matches('-').parse::<usize>().ok());
-    let (status, start, extra) = match offset {
+    let (status, data, extra) = match offset {
         Some(start) if honor_range && start < body.len() => {
+            // A fast first connection must not be able to satisfy the budget
+            // before all four requests arrive. Four replies slightly exceed it.
+            let end = (start + MIB / 2 + 1).min(body.len());
             ranged_requests.fetch_add(1, Ordering::SeqCst);
             (
                 "206 Partial Content",
-                start,
+                &body[start..end],
                 format!(
                     "Content-Range: bytes {start}-{}/{}\r\nAccept-Ranges: bytes\r\n",
-                    body.len() - 1,
+                    end - 1,
                     body.len()
                 ),
             )
         }
-        _ => ("200 OK", 0, String::new()),
+        _ => ("200 OK", body.as_slice(), String::new()),
     };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
-        body.len() - start
+        data.len()
     );
     stream.write_all(response.as_bytes()).await?;
-    for chunk in body[start..].chunks(64 * 1024) {
+    for chunk in data.chunks(64 * 1024) {
         stream.write_all(chunk).await?;
     }
     stream.shutdown().await
@@ -160,6 +165,7 @@ async fn cleanup(engine: Engine, work: &std::path::Path) {
 /// 同一时刻只允许一次测量；测量结束后释放。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ranged_source_uses_parallel_connections_and_stops_at_byte_budget() {
+    let _measurement = MEASUREMENT.lock().await;
     let server = start_server(8 * MIB, true).await;
     let (engine, work) = engine("ranged").await;
     let budget = 2 * MIB as u64;
@@ -189,13 +195,12 @@ async fn ranged_source_uses_parallel_connections_and_stops_at_byte_budget() {
         assert_eq!(route.connections_used, 4, "{route:?}");
         assert_eq!(route.per_connection_bytes_per_sec.len(), 4);
         assert_eq!(route.stopped_by, "bytes", "{route:?}");
-        assert!(route.bytes >= budget, "{route:?}");
-        assert!(route.bytes < 8 * MIB as u64, "{route:?}");
+        assert_eq!(route.bytes, budget, "{route:?}");
         assert!(route.avg_bytes_per_sec > 0);
         assert_eq!(route.timing_target, "origin");
         assert!(route.connect_ms.is_some());
     }
-    assert!(server.ranged_requests.load(Ordering::SeqCst) >= 8);
+    assert_eq!(server.ranged_requests.load(Ordering::SeqCst), 8);
 
     // 锁已释放：下一次测量可以开始。
     let again = engine
@@ -212,6 +217,7 @@ async fn ranged_source_uses_parallel_connections_and_stops_at_byte_budget() {
 /// 不支持 Range 的来源：只开一条连接，读完整个来源即停（`eof`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_without_range_falls_back_to_one_connection_until_eof() {
+    let _measurement = MEASUREMENT.lock().await;
     let server = start_server(MIB, false).await;
     let (engine, work) = engine("plain").await;
     let mut request = request(&server.url, 8, 64 * MIB as u64);

@@ -93,7 +93,7 @@ export function WebhooksPage() {
                 runWrite={runWrite}
                 onTryCloud={cloudEnabled ? () => setPicked('cloud') : null}
               />
-              <DeliveryLogGroup disabled={disconnected} runWrite={runWrite} />
+              <DeliveryLogGroup disabled={disconnected} />
             </>
           )}
         </div>

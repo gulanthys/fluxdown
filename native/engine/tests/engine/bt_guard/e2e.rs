@@ -535,7 +535,9 @@ async fn a_failed_startup_load_is_retried_when_the_next_bt_session_starts() {
         "sqlite:{}?mode=rwc",
         dir.join("guard.db").to_string_lossy().replace('\\', "/")
     );
-    let db = fluxdown_engine::db::Db::connect(&url).await.expect("db");
+    let (db, guard) = fluxdown_engine::db::Db::connect_exclusive(&url, &dir)
+        .await
+        .expect("db");
     // 库里已有一条手动封禁。
     let seeding = fluxdown_engine::bt_guard::BtGuard::new(loopback_config(RuleMode::Off));
     seeding.add_entry(ban_entry()).expect("add");
@@ -574,7 +576,9 @@ async fn a_failed_startup_load_is_retried_when_the_next_bt_session_starts() {
     drop(seed);
     drop(fx);
     raw.close().await;
+    db.close().await;
     drop(db);
+    drop(guard);
     let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         match std::fs::remove_dir_all(&dir) {

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct RequestPath {
-    redirect_target: StdMutex<Option<String>>,
+    redirect_target: StdMutex<Option<(u64, String)>>,
     reuse_disabled: AtomicBool,
     /// 请求建立延迟 EWMA（微秒）；0 = 尚无样本。
     setup_micros: AtomicU64,
@@ -24,25 +24,29 @@ pub(super) struct RequestPath {
 
 impl RequestPath {
     /// 已学到且仍可复用的重定向终点；`None` = 使用原始 URL。
-    pub(super) fn redirect_target(&self) -> Option<String> {
+    pub(super) fn redirect_target(&self, generation: u64) -> Option<String> {
         if self.reuse_disabled.load(Ordering::Relaxed) {
             return None;
         }
-        self.redirect_target
-            .lock()
-            .ok()
-            .and_then(|target| target.clone())
+        self.redirect_target.lock().ok().and_then(|target| {
+            target
+                .as_ref()
+                .filter(|(rev, _)| *rev == generation)
+                .map(|(_, url)| url.clone())
+        })
     }
 
     /// 发往原始 URL 的请求最终落在 `final_url`：记住终点供后续分段直连。
-    pub(super) fn learn_redirect(&self, origin: &str, final_url: &str) {
+    pub(super) fn learn_redirect(&self, generation: u64, origin: &str, final_url: &str) {
         if final_url == origin || self.reuse_disabled.load(Ordering::Relaxed) {
             return;
         }
         if let Ok(mut target) = self.redirect_target.lock()
-            && target.as_deref() != Some(final_url)
+            && target.as_ref().is_none_or(|(rev, url)| {
+                *rev < generation || (*rev == generation && url != final_url)
+            })
         {
-            *target = Some(final_url.to_owned());
+            *target = Some((generation, final_url.to_owned()));
         }
     }
 
@@ -83,20 +87,20 @@ mod tests {
     #[test]
     fn learned_target_is_reused_until_abandoned_for_good() {
         let path = RequestPath::default();
-        assert_eq!(path.redirect_target(), None);
-        path.learn_redirect("https://a/x", "https://a/x");
-        assert_eq!(path.redirect_target(), None, "未跳转不产生终点");
-
-        path.learn_redirect("https://a/x", "https://cdn/x?sig=1");
+        assert_eq!(path.redirect_target(0), None);
+        path.learn_redirect(0, "https://a/x", "https://a/x");
+        assert_eq!(path.redirect_target(0), None, "未跳转不产生终点");
+        path.learn_redirect(1, "https://a/x", "https://cdn/x?sig=1");
+        path.learn_redirect(0, "https://a/x", "https://cdn/x?sig=old");
         assert_eq!(
-            path.redirect_target().as_deref(),
+            path.redirect_target(1).as_deref(),
             Some("https://cdn/x?sig=1")
         );
-
+        assert_eq!(path.redirect_target(2), None);
         path.abandon_redirect();
-        assert_eq!(path.redirect_target(), None);
-        path.learn_redirect("https://a/x", "https://cdn/x?sig=2");
-        assert_eq!(path.redirect_target(), None, "失败过的任务不再复用终点");
+        assert_eq!(path.redirect_target(1), None);
+        path.learn_redirect(2, "https://a/x", "https://cdn/x?sig=2");
+        assert_eq!(path.redirect_target(2), None, "失败过的任务不再复用终点");
     }
 
     #[test]

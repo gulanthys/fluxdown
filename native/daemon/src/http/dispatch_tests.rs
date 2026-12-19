@@ -110,9 +110,7 @@ async fn ordinary_actor_wait_drains_events_without_reordering_commands() {
         write_request(&mut socket, 2, method::DAEMON_TASK_CREATE, json!({
             "request": {"url": "https://example.test/a.bin", "startPaused": true},
         })).await;
-        let DaemonCommand::Execute { operation, ack: create_ack } = commands.recv().await.expect("create command") else {
-            panic!("expected create operation");
-        };
+        let DaemonCommand { operation, ack: create_ack } = commands.recv().await.expect("create command");
         assert!(matches!(operation, ActorOperation::CreateTask { .. }));
         write_request(&mut socket, 3, method::DAEMON_TASK_PAUSE_ALL, Value::Null).await;
 
@@ -130,9 +128,7 @@ async fn ordinary_actor_wait_drains_events_without_reordering_commands() {
         let created = read_message(&mut socket).await;
         assert_eq!(created["id"], 2);
         assert!(created.get("error").is_none(), "{created}");
-        let DaemonCommand::Execute { operation, ack: pause_ack } = commands.recv().await.expect("pause command") else {
-            panic!("expected pause operation");
-        };
+        let DaemonCommand { operation, ack: pause_ack } = commands.recv().await.expect("pause command");
         assert!(matches!(operation, ActorOperation::PauseAll));
         assert!(pause_ack.send(Ok(ActorResult::Unit)).is_ok());
         let paused = read_message(&mut socket).await;

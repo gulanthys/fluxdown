@@ -88,6 +88,25 @@
 | **Android**（arm64-v8a / armeabi-v7a / x86_64） | ABI ごとの `.apk` · ユニバーサル `.apk` |
 | **NAS / サーバー**（ヘッドレス、x64 / ARM64） | [Docker](https://ghcr.io/zerx-lab/fluxdown-server) · Synology DSM 6/7 `.spk` · QNAP `.qpkg` · OpenWrt `.apk`（25.12 以降）/ `.ipk` · Unraid CA のテンプレート · CasaOS / ZimaOS のアプリストア |
 
+### デスクトップ・サーバーの起動前に
+
+インストーラー、ポータブル ZIP、ドラッグ＆ドロップ、AppImage、deb、tar、NAS パッケージのいずれも、信頼できる管理者による明示的なストレージ登録が必要です。インストールや Web ウィザードでは登録されません。検証済みで管理者の管理下にある `fluxdownd` を使い、ユーザーが書き換えられる場所や未確認のパッケージにあるバイナリを昇格実行しないでください。Docker は下記の専用手順を使います。
+
+1. 全クライアントと書き込みプロセスを停止し、旧バージョンと他ホストからの書き込みを遮断します。バックアップを取り、SQLite のチェックポイントを完了して閉じます。残った WAL、SHM、journal は削除せずオフラインで処理してください。全プロセスから同じファイルとロックが見えることが前提です。既存の正規化された絶対パスで、エンジン `DATA`、エージェント `AGENT`、ダウンロード `PRODUCT` と、これらから独立した管理者保護下の空の `CONTROL` を指定します。`AGENT` は `FLUXDOWN_AGENT_DATA_DIR`、明示した `FLUXDOWN_DATA_DIR/agent`、アプリデータディレクトリ（`ProjectDirs("dev", "zerx", "FluxDown")`）配下の `agent` の順で決まり、必ずしもエンジン配下ではありません。
+2. Windows ポータブル版は実行ファイルの横に通常ファイル `portable` を残し、`portable_data` とその下の `agent` を使い、両コマンドに `--portable` を付けます。ルート直下の旧ファイル、途中の移行、以前のエージェント状態は先にオフラインで整理し、空の DB で隠さないでください。
+3. 新規の空の環境と確認できた場合だけ、他のデータを置く前に `DATA/flux_down.db` を排他的に空ファイルとして新規作成します。既存ファイルを切り詰めないでください。この場合と識別子のない旧 FluxDown DB と確認済みの場合は `fresh`、それ以外は信頼できる別の記録にある既存の UUID を指定します。`CONTROL/libraries` を排他的に新規作成し、`FluxDown-Libraries:1` と LF 1 個だけを BOM なしで書き込みます。以下のパスと識別子は実際の値に置き換えます。`--isolated` は管理者による隔離の表明であり、隔離を実施する機能ではありません。
+
+```text
+fluxdownd --provision-storage CONTROL DATA AGENT PRODUCT fresh|UUID --isolated [--portable]
+```
+
+4. この操作は登録ファイルの準備のみです。制御ディレクトリ、索引、ロック名を置換から保護し、実行ユーザーには参照・読み取り・ロックと `libraries` の読み書きを許可します。管理者が `CONTROL/storage.json` を**上書きせず**手動で公開します。Unix では `/etc/fluxdown/storage.json`（macOS は `/private/etc/fluxdown/storage.json`）に単一リンクの通常ファイルとしてコピーします。ファイルと全親ディレクトリは root 所有で、シンボリックリンクやグループ・その他の書き込み権限は不可です。Windows では管理者保護下の **64 ビット** `HKLM\SOFTWARE\FluxDown` に `REG_SZ` 値 `StorageDeployment` を新規作成し、パスではなく JSON 本文を設定します。
+5. 起動前と更新時は実行ユーザーで検証します。欠落、破損、祖先ディレクトリを含む識別情報の変化があれば停止し、再登録や上書きをせずオフラインで調査してください。
+
+```text
+fluxdownd --verify-storage DATA AGENT PRODUCT [--portable]
+```
+
 ### ブラウザの拡張機能
 
 拡張機能をインストールすると、FluxDown がブラウザのダウンロードを自動的に引き継ぎます：
@@ -102,11 +121,25 @@
 
 現在のヘッドレスのサービスは **`fluxdown-agent --server` + `fluxdownd`** で、Web UI が組み込まれています。Docker イメージの名前は `ghcr.io/zerx-lab/fluxdown-server` のままです。
 
-チェックアウトから、付属の [Compose の設定](docker/docker-compose.yml)を使います：
+**Docker の新規導入専用：** イメージと [Compose 設定](docker/docker-compose.yml)を検証し、各ボリューム名が未使用で他の書き込みがないことを確認します。管理者が作成済み・起動前の**本番コンテナ**に一回限りの登録要求を渡します。実行時と祖先を含むディレクトリの識別情報が一致する必要があるため、`compose run` や別コンテナは使わないでください。
 
 ```shell
-docker compose -f docker/docker-compose.yml up -d
+cd docker
+mkdir downloads
+docker volume create fluxdown-data
+docker volume create fluxdown-control
+docker volume create fluxdown-pin
+docker compose create
+request=$(mktemp)
+printf 'new\n' > "$request"
+docker cp "$request" fluxdown-server:/app/provision-storage.once
+rm "$request"
+docker compose start
 ```
+
+既存環境の**初回**登録は上記のオフライン処理が前提です。データボリュームとダウンロード先は新規作成せず、`FLUXDOWN_DATA_VOLUME` に元の名前（旧 Compose プロジェクトの接頭辞を含む）を指定し、ダウンロードのマウントを維持します。`/data/agent` を準備し、UID/GID `65532:65532` にデータとダウンロードへの書き込み権限をオフラインで付与してください。`new` を独立に検証した UUID に置き換えます。空でない識別子なしの旧 DB と確認した場合だけ `legacy` を使います。登録済み環境の修復には使えません。
+
+再起動・更新（`docker compose up -d`）では検証のみ行います。全マウントと識別情報を維持してください。コンテナの再作成だけでも祖先が変わる場合があります。検証に失敗したら停止してオフラインで調査し、登録要求を再送しないでください。
 
 `http://<server>:17800/` を開き、初回起動時のウィザードを完了します。ウィザードはまずワンタイムのセットアップコードを求め、その後アクセスキーを設定します。Docker では `docker logs <container>` またはデータボリューム内の `agent/setup-bootstrap` からコードを確認できます。Synology・fnOS・QNAP のパッケージはダウンロード用（QNAP は Public）共有フォルダーに `FluxDown-setup-code.txt` を置き、OpenWrt は LuCI に表示します。キーは 8〜128 文字の表示可能な ASCII 文字で、英字と数字の両方を含む必要があります。サービスを公開する前に、信頼できるネットワーク上で設定してください。リモートからアクセスする場合は、HTTPS のリバースプロキシを使ってください。
 
@@ -116,7 +149,7 @@ docker compose -f docker/docker-compose.yml up -d
 
 - サーバーモードは、デフォルトで `[::]:17800`（IPv4 + IPv6。IPv6 がない場合は `0.0.0.0` にフォールバック）で待ち受けます。`FLUXDOWN_BIND` で上書きできます。
 - 無人でセットアップする場合は、コミットするファイルではなく、デプロイの環境変数やシークレットマネージャーを通じて `FLUXDOWN_TOKEN` を渡してください。キーがまだ設定されていない場合にのみ、キーを初期化します。
-- データベース、ログ、アクセスキーのために `/data` を、ダウンロードのために `/root/Downloads` を永続化してください。付属の Compose ファイルは、名前付きのデータボリュームと、ホストの `docker/downloads/` を使います。
+- `/data`（DB、ログ、キー）、`/root/Downloads`（ホストの `docker/downloads/`）、独立した保護ボリューム `/control` と `/etc/fluxdown`（システムの `storage.json`）を永続化し、他の書き込み元と共有しないでください。
 - ダウンロード用のディスクをスリープさせる必要がある場合は、`/data` には SSD/キャッシュのストレージを使うことをおすすめします。
 - ネイティブのデプロイでは、`fluxdown-agent` と `fluxdownd` を同じディレクトリに置く必要があります。
 

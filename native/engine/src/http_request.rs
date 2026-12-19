@@ -12,25 +12,25 @@
 //!   Referer 时以上一跳 URL 作 Referer（与浏览器一致）；
 //! - 捕获的 Cookie 只与**本条跳转链内**服务器下发的同站 Cookie 按名合并（新值优先）；
 //!   jar 跨任务、跨刷新的旧值从不覆盖捕获值；
-//! - 方法与请求体按 Fetch 规范改写：301 / 302 的 POST 与 303 的非 HEAD 改为无体 GET，
-//!   307 / 308 原样重放；
-//! - 超过 [`MAX_REDIRECTS`] 跳或跳往非 http(s) 时报错；`Location` 缺失或无法解析时
-//!   把该 3xx 原样交给调用方。
+//! - 方法与请求体按 Fetch 规范改写：301 / 302 的 POST 与 303 的非 GET/HEAD 改为无体 GET，
+//!   保留方法的重定向不得再次提交一次性事务；
+//! - 非 HTTP(S)、无效重定向、超过 [`MAX_REDIRECTS`] 跳或用尽整条链的期限都报错。
 
-use std::borrow::Cow;
+mod redirect;
+
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use redirect::{Decision, Plan};
 use reqwest::cookie::Jar;
-use reqwest::header::{COOKIE, HeaderMap, HeaderValue, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
-use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode, Url};
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, SET_COOKIE, USER_AGENT};
+use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, Url};
 use tokio::time::Instant;
 
 use crate::credential_scope;
 use crate::downloader::{
     DEFAULT_BROWSER_UA, DEFAULT_UA, DownloadError, RequestBodyDecoded, RequestSpec,
 };
-use crate::logger::log_info;
 
 /// 单个请求最多跟随的重定向跳数（与此前 reqwest `Policy::limited(30)` 一致）。
 pub(crate) const MAX_REDIRECTS: usize = 30;
@@ -43,7 +43,7 @@ pub(crate) const MAX_REDIRECTS: usize = 30;
 static VERIFIED_COOKIE_JAR: LazyLock<Arc<Jar>> = LazyLock::new(|| Arc::new(Jar::default()));
 static INSECURE_COOKIE_JAR: LazyLock<Arc<Jar>> = LazyLock::new(|| Arc::new(Jar::default()));
 
-/// 给下载 client 装上逐跳重定向所需的配置：关闭 reqwest 自动跟随、按证书策略挂 jar。
+/// 逐跳授权不能被库内重定向或协议级重试绕过；按证书策略隔离 jar。
 pub(crate) fn configure_download_client(
     builder: ClientBuilder,
     ignore_tls_errors: bool,
@@ -55,6 +55,7 @@ pub(crate) fn configure_download_client(
     };
     builder
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .cookie_provider(Arc::clone(jar))
 }
 
@@ -66,10 +67,10 @@ pub(crate) struct RequestTrace {
     pub(crate) non_neutral_site_ua: bool,
     pub(crate) last_site_browser_ua: bool,
     pub(crate) last_origin_user_agent: bool,
+    pub(crate) last_neutral_ua: bool,
 }
 
-/// 一个待发送的下载请求。构造见 [`crate::downloader::build_request`]；`header` /
-/// `timeout` 与 `reqwest::RequestBuilder` 同义，作用于每一跳。
+/// 一个待发送的下载请求。构造见 [`crate::downloader::build_request`]；各跳共用首头截止。
 pub(crate) struct HttpRequest<'s> {
     client: Client,
     url: String,
@@ -78,7 +79,7 @@ pub(crate) struct HttpRequest<'s> {
     user_agent_spec: Option<&'s RequestSpec>,
     anchor: Option<Anchor>,
     headers: Vec<(String, String)>,
-    timeout: Option<Duration>,
+    header_deadline: Result<Option<Instant>, &'static str>,
 }
 
 enum Anchor {
@@ -96,7 +97,7 @@ impl<'s> HttpRequest<'s> {
             user_agent_spec: None,
             anchor: None,
             headers: Vec::new(),
-            timeout: None,
+            header_deadline: Ok(None),
         }
     }
 
@@ -113,9 +114,12 @@ impl<'s> HttpRequest<'s> {
         self
     }
 
-    /// 整条跳转链（含最终响应体读取）的总时限，与 `RequestBuilder::timeout` 同义。
+    /// 从授予预算起，限制选路、发送及所有重定向，直至最终响应头。正文另计停滞时间。
     pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.header_deadline = Instant::now()
+            .checked_add(timeout)
+            .map(Some)
+            .ok_or("invalid HTTP request timeout");
         self
     }
 
@@ -142,8 +146,7 @@ impl<'s> HttpRequest<'s> {
     }
 
     /// 发送并跟随重定向，返回最后一跳的响应（`Response::url` 为最终 URL）。
-    /// 超过 [`MAX_REDIRECTS`] 跳或跳往非 http(s) 地址时报错；`Location` 缺失或无法解析
-    /// 时把该 3xx 原样返回（与 reqwest 一致）。
+    /// 无法安全跟随时返回错误，不能把重定向响应体交给文件消费者。
     pub(crate) async fn send(self) -> Result<Response, DownloadError> {
         self.send_inner(None).await
     }
@@ -155,18 +158,12 @@ impl<'s> HttpRequest<'s> {
         self.send_inner(Some(trace)).await
     }
 
-    async fn send_inner(
-        self,
-        mut trace: Option<&mut RequestTrace>,
-    ) -> Result<Response, DownloadError> {
-        let Ok(mut url) = Url::parse(&self.url) else {
-            // 交给 reqwest 产出与直接发送一致的 URL 构建错误。
-            return Ok(self
-                .client
-                .request(self.method.clone(), self.url.as_str())
-                .send()
-                .await?);
-        };
+    async fn send_inner(self, trace: Option<&mut RequestTrace>) -> Result<Response, DownloadError> {
+        let deadline = self
+            .header_deadline
+            .map_err(|reason| DownloadError::Other(reason.into()))?;
+        let url = Url::parse(&self.url)
+            .map_err(|_| DownloadError::Other("invalid HTTP request URL".into()))?;
         let anchor = self.credential_anchor(&url);
         let delivery_source = match &self.anchor {
             Some(Anchor::CachedRedirect(_)) => anchor.as_ref(),
@@ -180,72 +177,17 @@ impl<'s> HttpRequest<'s> {
         let delivery = delivery
             .map(|source| &source.headers)
             .zip(delivery_url.as_ref());
-        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
-        let mut method = self.method.clone();
-        let mut keeps_body = true;
-        let mut previous: Option<Url> = None;
-        // 本条跳转链里服务器下发的 Cookie（下发方 URL, `name=value`）：只在本链内覆盖捕获值。
-        let mut learned: Vec<(Url, String)> = Vec::new();
-        let mut hops = 0;
-        loop {
-            let hop = Hop {
-                url: &url,
-                method: &method,
-                keeps_body,
-                anchor: anchor.as_ref(),
-                delivery,
-                previous: previous.as_ref(),
-                learned: &learned,
-                deadline,
-            };
-            // 站点代理规则：命中与发送方出口不同的规则时换用规则 client。重定向由本循环
-            // 逐跳跟随（下载 client 用 `Policy::none()`），所以每一跳都经过这里。
-            let routed = match &self.spec.egress {
-                Some(router) => router.client_for(&url).await?,
-                None => None,
-            };
-            let client = routed.as_ref().unwrap_or(&self.client);
-            let resp = self.hop(client, &hop, trace.as_deref_mut()).send().await?;
-            let status = resp.status();
-            if !is_redirect(status) {
-                return Ok(resp);
-            }
-            let Some(next) = resp
-                .headers()
-                .get(LOCATION)
-                .and_then(|location| redirect_target(&url, location))
-            else {
-                log_info!(
-                    "[redirect] {} 的 {} 没有可跟随的 Location，停止跟随",
-                    url,
-                    status
-                );
-                return Ok(resp);
-            };
-            if !matches!(next.scheme(), "http" | "https") {
-                return Err(DownloadError::Other(format!(
-                    "redirect to unsupported scheme `{}`: {}",
-                    next.scheme(),
-                    next
-                )));
-            }
-            if hops == MAX_REDIRECTS {
-                return Err(DownloadError::Other(format!(
-                    "too many redirects (> {MAX_REDIRECTS}) from {}",
-                    self.url
-                )));
-            }
-            if let Some(trace) = &mut trace {
-                trace.redirected = true;
-            }
-            hops += 1;
-            learned.extend(set_cookie_pairs(&resp).map(|pair| (url.clone(), pair)));
-            if rewrites_to_get(status, &method) {
-                method = Method::GET;
-                keeps_body = false;
-            }
-            drop(resp);
-            previous = Some(std::mem::replace(&mut url, next));
+        let chain = Chain {
+            anchor: anchor.as_ref(),
+            delivery,
+            deadline,
+        };
+        let send = chain.follow(&self, url, Plan::first(&self.method), trace);
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, send)
+                .await
+                .map_err(|_| header_timeout())?,
+            None => send.await,
         }
     }
 
@@ -258,18 +200,58 @@ impl<'s> HttpRequest<'s> {
             &self.client,
             &Hop {
                 url: &url,
-                method: &self.method,
-                keeps_body: true,
-                anchor: anchor.as_ref(),
-                delivery: None,
+                plan: Plan::first(&self.method),
+                chain: &Chain {
+                    anchor: anchor.as_ref(),
+                    delivery: None,
+                    deadline: None,
+                },
                 previous: None,
                 learned: &[],
-                deadline: None,
             },
             None,
         )
         .build()
         .unwrap()
+    }
+
+    /// 一次授权只允许提交一次原事务。改写后的 GET 和子资源可以继续取，
+    /// 但凭据锚点或缓存终点不能成为重发根请求的捷径。
+    fn authorize(&self, hop: &Hop<'_>) -> Result<(), DownloadError> {
+        if !matches!(hop.url.scheme(), "http" | "https") {
+            return Err(DownloadError::Other(
+                "unsupported scheme for HTTP request".into(),
+            ));
+        }
+        // 只核对原事务；POST 经 303 改写的 GET 不再带体，不是丢失了捕获正文。
+        if self.spec.body.is_some() && matches!(self.spec.method, Method::GET | Method::HEAD) {
+            return Err(DownloadError::Other(
+                "cannot send a captured GET or HEAD with a request body".into(),
+            ));
+        }
+        if self.spec.is_get_like() && matches!(self.method, Method::GET | Method::HEAD) {
+            return Ok(());
+        }
+        let allowed = if hop.previous.is_none() && self.anchor.is_none() {
+            self.method == self.spec.method
+                && !self.headers.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case("range") || name.eq_ignore_ascii_case("if-range")
+                })
+        } else {
+            // 片段和 URL 中的登录信息都不属于 HTTP 请求目标；查询串则必须保留。
+            hop.plan.method() == Method::GET
+                && hop.chain.anchor.is_some_and(|root| {
+                    !credential_scope::same_origin(root, hop.url)
+                        || root.path() != hop.url.path()
+                        || root.query() != hop.url.query()
+                })
+        };
+        if !allowed {
+            return Err(DownloadError::Other(
+                "cannot replay a single-use HTTP request".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// 构造一跳。
@@ -281,16 +263,20 @@ impl<'s> HttpRequest<'s> {
     ) -> RequestBuilder {
         let Hop {
             url,
-            method,
-            keeps_body,
-            anchor,
-            delivery,
+            plan,
+            chain,
             previous,
             learned,
-            deadline,
         } = *hop;
+        let Chain {
+            anchor, delivery, ..
+        } = *chain;
         let spec = self.spec;
-        let mut req = client.request(method.clone(), url.clone());
+        let keeps_body_headers = plan.keeps_body_headers()
+            && (plan.allows_body() || (spec.is_get_like() && spec.body.is_none()));
+        let keep_header = |name: &str| keeps_body_headers || !is_body_header(name);
+        let body = spec.body.as_ref().filter(|_| plan.allows_body());
+        let mut req = client.request(plan.method(), url.clone());
         let headers = HopHeaders::new(spec, url);
         let request_ua = self
             .headers
@@ -301,7 +287,13 @@ impl<'s> HttpRequest<'s> {
             None => headers.user_agent(request_ua),
         };
         if let Some(trace) = trace {
-            trace.last_origin_user_agent = matches!(&user_agent, Some(UserAgent::OriginHeader(_)));
+            trace.last_origin_user_agent = matches!(
+                &user_agent,
+                Some(UserAgent::OriginHeader(_) | UserAgent::SiteDefault(_))
+            );
+            trace.last_neutral_ua = user_agent
+                .as_ref()
+                .is_some_and(|ua| ua.value().as_bytes() == DEFAULT_UA.as_bytes());
             trace.last_site_browser_ua = if let Some(UserAgent::SiteRule(value)) = &user_agent {
                 trace.site_ua = true;
                 trace.non_neutral_site_ua =
@@ -318,7 +310,7 @@ impl<'s> HttpRequest<'s> {
                 let key = name.as_str();
                 if name != REFERER
                     && name != USER_AGENT
-                    && (keeps_body || !is_body_header(key))
+                    && keep_header(key)
                     && !spec
                         .extra_headers
                         .keys()
@@ -334,7 +326,8 @@ impl<'s> HttpRequest<'s> {
         }
 
         let captured = header_value(spec, "cookie").unwrap_or(&spec.cookies).trim();
-        if !captured.is_empty() && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url)) {
+        let cookies_allowed = || anchor.is_some_and(|a| credential_scope::cookies_apply(a, url));
+        if !captured.is_empty() && cookies_allowed() {
             // 手动 Cookie 头会让 reqwest 跳过 jar：并入本链内下发、作用于本跳的 Cookie。
             let fresh = learned
                 .iter()
@@ -348,7 +341,16 @@ impl<'s> HttpRequest<'s> {
             );
         }
 
-        let referer = header_value(spec, "referer").unwrap_or(&spec.referrer);
+        let referer = header_value(spec, "referer").unwrap_or_else(|| {
+            if spec.automatic.referrer
+                && !spec.pins.referrer
+                && defaults.is_some_and(|h| h.contains_key(REFERER))
+            {
+                ""
+            } else {
+                &spec.referrer
+            }
+        });
         if crate::downloader::is_valid_referrer(referer) {
             if credential_scope::referer_applies(referer, url) {
                 req = req.header(REFERER, referer.trim());
@@ -360,7 +362,8 @@ impl<'s> HttpRequest<'s> {
             {
                 req = req.header(REFERER, value.clone());
             }
-        } else if let Some(previous) = previous
+        } else if !spec.pins.referrer
+            && let Some(previous) = previous
             && (delivery.is_none() || credential_scope::same_origin(previous, url))
         {
             // 无原始来源页时与浏览器 / 原 reqwest 一致：以上一跳 URL 作 Referer。
@@ -379,60 +382,166 @@ impl<'s> HttpRequest<'s> {
         }
 
         let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
-        let form_encoded_body = keeps_body
-            && *method != Method::GET
-            && *method != Method::HEAD
-            && matches!(
-                spec.body,
-                Some(RequestBodyDecoded::Form(_) | RequestBodyDecoded::Urlencoded(_))
-            );
+        let form_encoded_body = matches!(
+            body,
+            Some(RequestBodyDecoded::Form(_) | RequestBodyDecoded::Urlencoded(_))
+        );
         req = crate::downloader::apply_extra_headers_where(req, &spec.extra_headers, |name| {
             is_not_user_agent(name)
                 && !name.eq_ignore_ascii_case("cookie")
                 && !name.eq_ignore_ascii_case("referer")
                 && (authorized || !credential_scope::is_authorization_header(name))
-                && (keeps_body || !is_body_header(name))
+                && keep_header(name)
                 && (!form_encoded_body || !name.eq_ignore_ascii_case("content-type"))
         });
-        for origin in headers.origin_headers() {
-            req = crate::downloader::apply_extra_headers_where(req, origin, is_not_user_agent);
-        }
-        if let Some((headers, issued)) = delivery
-            && credential_scope::same_origin(issued, url)
-        {
-            req = crate::downloader::apply_extra_headers_where(req, headers, is_not_user_agent);
+        let delivery_headers = delivery
+            .filter(|(_, issued)| credential_scope::same_origin(issued, url))
+            .map(|(headers, _)| headers);
+        for scoped in headers.origin_headers().chain(delivery_headers) {
+            req = crate::downloader::apply_extra_headers_where(req, scoped, |name| {
+                is_not_user_agent(name)
+                    && keep_header(name)
+                    && (!name.eq_ignore_ascii_case("referer")
+                        || credential_scope::referer_applies(&scoped[name], url))
+            });
         }
 
-        if keeps_body
-            && *method != Method::GET
-            && *method != Method::HEAD
-            && let Some(body) = &spec.body
-        {
+        if let Some(body) = body {
             req = attach_body(req, body);
         }
         for (name, value) in &self.headers {
-            req = req.header(name.as_str(), value.as_str());
-        }
-        if let Some(deadline) = deadline {
-            req = req.timeout(deadline.saturating_duration_since(Instant::now()));
+            if keep_header(name)
+                && (!name.eq_ignore_ascii_case("cookie") || cookies_allowed())
+                && (authorized || !credential_scope::is_authorization_header(name))
+                && (!name.eq_ignore_ascii_case("referer")
+                    || credential_scope::referer_applies(value, url))
+            {
+                req = req.header(name.as_str(), value.as_str());
+            }
         }
         req
     }
 }
 
-/// 一跳的上下文（[`HttpRequest::hop`] 的入参）。
+/// 整条链沿用同一个凭据锚点、交付来源和截止时间。
+struct Chain<'a> {
+    anchor: Option<&'a Url>,
+    delivery: Option<(&'a std::collections::HashMap<String, String>, &'a Url)>,
+    deadline: Option<Instant>,
+}
+
+fn header_timeout() -> DownloadError {
+    DownloadError::Other(crate::net_failure::append_tag(
+        "HTTP response headers timed out".into(),
+        Some(crate::net_failure::NetFailure::Timeout),
+    ))
+}
+
+impl Chain<'_> {
+    fn check_deadline(&self) -> Result<(), DownloadError> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(header_timeout());
+        }
+        Ok(())
+    }
+
+    async fn follow(
+        &self,
+        sender: &impl HopSender,
+        mut url: Url,
+        mut plan: Plan<'_>,
+        mut trace: Option<&mut RequestTrace>,
+    ) -> Result<Response, DownloadError> {
+        let mut previous = None;
+        let mut learned = Vec::new();
+        loop {
+            let hop = Hop {
+                url: &url,
+                plan,
+                chain: self,
+                previous: previous.as_ref(),
+                learned: &learned,
+            };
+            let resp = sender.send_hop(&hop, trace.as_deref_mut()).await?;
+            // timeout_at 会先轮询内部 future；已经到期时不接纳迟到的响应或下一跳。
+            self.check_deadline()?;
+            match plan.decide(resp.url(), resp.status(), resp.headers()) {
+                Decision::Return => return Ok(resp),
+                Decision::UnusableLocation => {
+                    return Err(DownloadError::Other(format!(
+                        "{} without a usable redirect Location",
+                        resp.status()
+                    )));
+                }
+                Decision::UnsupportedScheme => {
+                    return Err(DownloadError::Other(
+                        "redirect to unsupported scheme".into(),
+                    ));
+                }
+                Decision::LimitExceeded => {
+                    return Err(DownloadError::Other(format!(
+                        "too many redirects (> {MAX_REDIRECTS})"
+                    )));
+                }
+                Decision::Follow { target, plan: next } => {
+                    if let Some(trace) = &mut trace {
+                        trace.redirected = true;
+                    }
+                    if resp.url() != &url {
+                        url.clone_from(resp.url());
+                    }
+                    learned.extend(set_cookie_pairs(&resp).map(|pair| (url.clone(), pair)));
+                    drop(resp);
+                    previous = Some(url);
+                    url = target;
+                    plan = next;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Hop<'a> {
     url: &'a Url,
-    method: &'a Method,
-    keeps_body: bool,
-    anchor: Option<&'a Url>,
-    delivery: Option<(&'a std::collections::HashMap<String, String>, &'a Url)>,
+    plan: Plan<'a>,
+    chain: &'a Chain<'a>,
     /// 上一跳 URL：无原始 Referer 时作为 Referer。
     previous: Option<&'a Url>,
     /// 本链内服务器下发的 Cookie（下发方 URL, `name=value`）。
     learned: &'a [(Url, String)],
-    deadline: Option<Instant>,
+}
+
+/// 只执行当前一跳。下一跳的目标与请求方法由重定向策略决定。
+trait HopSender {
+    async fn send_hop(
+        &self,
+        hop: &Hop<'_>,
+        trace: Option<&mut RequestTrace>,
+    ) -> Result<Response, DownloadError>;
+}
+
+impl HopSender for HttpRequest<'_> {
+    async fn send_hop(
+        &self,
+        hop: &Hop<'_>,
+        trace: Option<&mut RequestTrace>,
+    ) -> Result<Response, DownloadError> {
+        self.authorize(hop)?;
+        hop.chain.check_deadline()?;
+        let routed = match &self.spec.egress {
+            Some(router) => router.client_for(hop.url).await?,
+            None => None,
+        };
+        let client = routed.as_ref().unwrap_or(&self.client);
+        let request = self.hop(client, hop, trace);
+        // 选路和装配都可能耗尽预算；RequestBuilder::timeout 会误伤后续流式正文。
+        hop.chain.check_deadline()?;
+        Ok(request.send().await.map_err(reqwest::Error::without_url)?)
+    }
 }
 
 struct HopHeaders<'a> {
@@ -512,6 +621,19 @@ impl<'a> HopHeaders<'a> {
                 }
             }
             if let Some(ua) = ua {
+                if !scoped && self.spec.automatic.user_agent && !self.spec.pins.user_agent {
+                    if let Some(site) = self.defaults.and_then(|headers| headers.get(USER_AGENT)) {
+                        return Some(UserAgent::SiteDefault(site));
+                    }
+                    if let Some(rule) = self
+                        .spec
+                        .site_user_agent_rules
+                        .as_ref()
+                        .and_then(|rules| rules.for_url(self.url))
+                    {
+                        return Some(UserAgent::SiteRule(rule));
+                    }
+                }
                 return Some(if scoped {
                     UserAgent::OriginHeader(ua)
                 } else {
@@ -541,6 +663,22 @@ impl<'a> HopHeaders<'a> {
 // UA is installed separately so plugin snapshots and HTTP hops use the same precedence.
 fn is_not_user_agent(name: &str) -> bool {
     !name.eq_ignore_ascii_case("user-agent")
+}
+
+pub(crate) fn has_referrer_override(spec: &RequestSpec, url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return true;
+    };
+    let hop = HopHeaders::new(spec, &url);
+    hop.defaults.is_some_and(|h| h.contains_key(REFERER))
+        || hop
+            .origin_headers()
+            .chain([&spec.extra_headers])
+            .any(|headers| {
+                headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("referer"))
+            })
 }
 
 pub(crate) fn snapshot_user_agent(spec: &RequestSpec, url: &str, client_ua: &str) -> String {
@@ -583,54 +721,11 @@ fn is_body_header(name: &str) -> bool {
         "content-language",
         "content-location",
         "content-encoding",
+        "content-length",
+        "transfer-encoding",
     ]
     .iter()
     .any(|body| name.eq_ignore_ascii_case(body))
-}
-
-fn is_redirect(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
-}
-
-/// Fetch 规范 HTTP-redirect fetch 第 12 步：301 / 302 的 POST、303 的非 GET/HEAD 改为 GET。
-fn rewrites_to_get(status: StatusCode, method: &Method) -> bool {
-    match status.as_u16() {
-        301 | 302 => *method == Method::POST,
-        303 => *method != Method::GET && *method != Method::HEAD,
-        _ => false,
-    }
-}
-
-/// 解析 `Location`（相对地址按当前 URL 解析）；只跟随 http(s)。非 UTF-8 的原始字节
-/// （GBK 等未编码的文件名）逐字节百分号编码后再解析。scheme 由调用方判定。
-fn redirect_target(current: &Url, location: &HeaderValue) -> Option<Url> {
-    let raw = location.as_bytes();
-    let text = match std::str::from_utf8(raw) {
-        Ok(text) => Cow::Borrowed(text),
-        Err(_) => Cow::Owned(percent_encode_high_bytes(raw)),
-    };
-    current.join(text.trim()).ok()
-}
-
-fn percent_encode_high_bytes(raw: &[u8]) -> String {
-    fn hex(nibble: u8) -> char {
-        char::from(if nibble < 10 {
-            b'0' + nibble
-        } else {
-            b'A' + nibble - 10
-        })
-    }
-    let mut out = String::with_capacity(raw.len() * 3);
-    for &byte in raw {
-        if byte.is_ascii() {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(hex(byte >> 4));
-            out.push(hex(byte & 0x0F));
-        }
-    }
-    out
 }
 
 fn attach_body(req: RequestBuilder, body: &RequestBodyDecoded) -> RequestBuilder {
@@ -862,6 +957,65 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["/video", "/media", "/media", "/media"]
         );
+    }
+
+    #[tokio::test]
+    async fn restored_automatic_fields_yield_to_site_defaults_but_not_after_pin()
+    -> anyhow::Result<()> {
+        let (port, log) = serve(|_, _| response("200 OK", "", "")).await;
+        let client = client(port, &["files.rules.test"]);
+        let origin = format!("http://files.rules.test:{port}");
+        let url = format!("{origin}/file");
+        let raw = serde_json::json!([{
+            "origin": origin, "headers": {"Referer":"http://source.rules.test/page", "User-Agent":"Exact"}
+        }]);
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        db.insert_task("resume", &url, "file", "", 1, 0, "", "", "", 1)
+            .await?;
+        let before = RequestSpec::empty_get();
+        let mut adapted = before.clone();
+        adapted.referrer = format!("{origin}/");
+        adapted
+            .extra_headers
+            .insert("User-Agent".into(), crate::downloader::DEFAULT_UA.into());
+        let run = db.claim_run("resume", 1).await?;
+        crate::downloader::persist_adapted_spec(&run, "resume", &before, &adapted).await;
+        run.release_run().await?;
+        let resumed = db.claim_run("resume", 2).await?;
+        let (cookies, referrer, raw_headers) =
+            db.load_task_request_context("resume").await?.unwrap();
+        let mut spec = RequestSpec::from_captured(
+            None,
+            cookies,
+            referrer,
+            serde_json::from_str(&raw_headers)?,
+            None,
+        );
+        (spec.automatic.user_agent, spec.automatic.referrer) = resumed.automatic_request_fields();
+        spec.site_request_headers = Some(Arc::new(
+            crate::site_request_headers::SiteRequestHeaders::parse(&raw.to_string())
+                .map_err(anyhow::Error::msg)?,
+        ));
+        for pinned in [false, true] {
+            spec.pins.user_agent = pinned;
+            spec.pins.referrer = pinned;
+            build_request(&client, &url, reqwest::Method::GET, &spec)
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+        let seen = hops(&log);
+        assert_eq!(seen[0].header("user-agent"), Some("Exact"));
+        assert_eq!(
+            seen[0].header("referer"),
+            Some("http://source.rules.test/page")
+        );
+        assert_eq!(
+            seen[1].header("user-agent"),
+            Some(crate::downloader::DEFAULT_UA)
+        );
+        assert_eq!(seen[1].header("referer"), Some(spec.referrer.as_str()));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1243,8 +1397,9 @@ mod tests {
             .await
             .unwrap();
         let (_, _, original_headers) = db.load_task_request_context("t").await.unwrap().unwrap();
+        let run_db = db.claim_run("t", 1).await.unwrap();
         let adapted = adapted.expect("held probe used the neutral UA");
-        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        crate::downloader::persist_adapted_spec(&run_db, "t", &spec, &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert_eq!(headers, original_headers);
 
@@ -1253,7 +1408,7 @@ mod tests {
                 .await
                 .unwrap();
         let adapted = adapted.expect("ranged probe used the neutral UA");
-        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        crate::downloader::persist_adapted_spec(&run_db, "t", &spec, &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert_eq!(headers, original_headers);
 
@@ -1264,7 +1419,7 @@ mod tests {
             .await
             .unwrap();
         let neutral = run
-            .escape_bot_challenge(&spec, &rejected, &trace, &db, "t")
+            .escape_bot_challenge(&run.current(), &rejected, &trace, &run_db, "t")
             .await
             .expect("data request requires a neutral retry");
         let retried = build_request(&client, &url, reqwest::Method::GET, &neutral)
@@ -1287,7 +1442,9 @@ mod tests {
             .await
             .unwrap();
         let adapted = adapted.expect("captured UA also retried with a neutral UA");
-        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        run_db.release_run().await.unwrap();
+        let run_db = db.claim_run("t", 2).await.unwrap();
+        crate::downloader::persist_adapted_spec(&run_db, "t", &captured, &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert!(headers.contains(r#""User-Agent":"FluxDown/"#));
 
@@ -1494,7 +1651,9 @@ mod tests {
                 seen.iter().any(|hop| hop.host == "denied.ua.test"
                     && hop.header("user-agent") != Some("Site-UA"))
             );
-            persist_adapted_spec(&db, "redirect-ua", &adapted).await;
+            let run = db.claim_run("redirect-ua", 1).await.unwrap();
+            persist_adapted_spec(&run, "redirect-ua", &spec, &adapted).await;
+            run.release_run().await.unwrap();
             let (_, _, headers) = db
                 .load_task_request_context("redirect-ua")
                 .await
@@ -1569,7 +1728,7 @@ mod tests {
                 },
             );
             let fresh = fresh.unwrap().unwrap();
-            assert_eq!(worker.route_url(&url).as_deref(), rewritten_url);
+            assert_eq!(worker.snapshot(&url).1.as_deref(), rewritten_url);
             let (published, _) = match rewritten_url {
                 Some(rewritten_url) => {
                     assert!(identity.current_for(&source).is_none());
@@ -1635,6 +1794,10 @@ mod tests {
             tokio::fs::create_dir_all(&dir).await?;
             params.client = client.clone();
             params.save_dir = dir.to_string_lossy().into_owned();
+            params
+                .db
+                .set_task_location(&params.task_id, &params.save_dir, &params.file_name)
+                .await?;
             params.segment_count = 1;
             params.is_resume = resume;
             params.spec.site_user_agent_rules = crate::site_user_agent::Rules::parse(
@@ -1750,6 +1913,10 @@ mod tests {
             tokio::fs::create_dir_all(&dir).await?;
             params.client = client.clone();
             params.save_dir = dir.to_string_lossy().into_owned();
+            params
+                .db
+                .set_task_location(&params.task_id, &params.save_dir, &params.file_name)
+                .await?;
             params.segment_count = 1;
             params.range_verified = false;
             params.hint_file_size = 4;
@@ -1823,6 +1990,10 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await?;
         params.client = client(port, &["single.refresh.test"]);
         params.save_dir = dir.to_string_lossy().into_owned();
+        params
+            .db
+            .set_task_location(&params.task_id, &params.save_dir, &params.file_name)
+            .await?;
         params.segment_count = 1;
         params.range_verified = false;
         params.hint_file_size = 4;
@@ -1913,6 +2084,7 @@ mod tests {
             }
         }
 
+        let _measurement = crate::net_probe::MEASUREMENT_TEST.lock().await;
         let work = WorkDir(
             std::env::temp_dir().join(format!("fluxdown-site-ua-{}", uuid::Uuid::new_v4())),
         );
@@ -2102,15 +2274,36 @@ mod tests {
                 .unwrap();
             set(&mut engine, "New-Default-UA");
 
-            let measured = measure_ua(&engine, &id, &log).await.unwrap();
-            assert_eq!(measured.len(), 2);
-            for hop in measured {
-                let ua = hop.header("user-agent").unwrap();
-                if hint_file_size == 0 {
-                    assert_eq!(ua, "Global-UA");
-                } else {
-                    assert!(ua.starts_with("FluxDown/"), "{ua}");
-                }
+            if hint_file_size == 0 {
+                let measured = measure_ua(&engine, &id, &log).await.unwrap();
+                assert_eq!(measured.len(), 2);
+                assert!(
+                    measured
+                        .iter()
+                        .all(|hop| hop.header("user-agent") == Some("Global-UA"))
+                );
+            } else {
+                // The hinted request owns its response. Check the actual data hop and
+                // generation snapshot without replaying the URL to read its UA.
+                let identity = engine.manager.probe_active_identity(&id).unwrap();
+                let (spec, client_ua) = identity.current_for(&source).unwrap();
+                let url = format!("http://localhost:{port}/{file_name}");
+                let ua = super::snapshot_user_agent(&spec, &url, client_ua);
+                assert!(ua.starts_with("FluxDown/"), "{ua}");
+                assert!(hops(&log).iter().any(|hop| {
+                    hop.path == "/data-fallback.bin"
+                        && hop.header("user-agent") == Some(ua.as_str())
+                }));
+                assert!(matches!(
+                    engine
+                        .manager
+                        .measure_routes_future(crate::net_probe::MeasureRequest {
+                            task_id: Some(id.clone()),
+                            ..Default::default()
+                        })
+                        .await,
+                    Err(crate::net_probe::MeasureError::InvalidArgument(_))
+                ));
             }
             let (_, _, headers) = engine
                 .db
@@ -2121,6 +2314,20 @@ mod tests {
             assert!(!headers.to_ascii_lowercase().contains("user-agent"));
 
             engine.manager.on_task_done(&event).await;
+            if hint_file_size != 0 {
+                assert!(engine.manager.probe_active_identity(&id).is_none());
+                assert!(matches!(
+                    engine
+                        .manager
+                        .measure_routes_future(crate::net_probe::MeasureRequest {
+                            task_id: Some(id.clone()),
+                            ..Default::default()
+                        })
+                        .await,
+                    Err(crate::net_probe::MeasureError::InvalidArgument(_))
+                ));
+                continue;
+            }
             let measured = measure_ua(&engine, &id, &log).await.unwrap();
             assert_eq!(measured.len(), 2);
             assert!(
@@ -2218,13 +2425,13 @@ mod tests {
         assert_eq!(hops(&log)[1].header("cookie"), Some("sid=1; ticket=new"));
     }
 
-    /// 302 把 POST 改为无体 GET（连同请求体描述头），307 原样重放方法与请求体。
     #[tokio::test]
-    async fn redirect_status_decides_method_and_body() {
+    async fn post_redirects_rewrite_to_get_without_consuming_a_new_root_submission() {
         fn route(seen: &Seen, _: u16) -> String {
             match seen.path.as_str() {
-                "/found" => redirect("302 Found", "/landing", ""),
-                "/temporary" => redirect("307 Temporary Redirect", "/landing", ""),
+                "/301" => redirect("301 Moved Permanently", "/landing", ""),
+                "/302" => redirect("302 Found", "/landing", ""),
+                "/303" => redirect("303 See Other", "/landing", ""),
                 _ => response("200 OK", "", "ok"),
             }
         }
@@ -2235,21 +2442,327 @@ mod tests {
             body: Some(RequestBodyDecoded::Urlencoded("k=v".to_string())),
             ..RequestSpec::empty_get()
         };
-        for path in ["/found", "/temporary"] {
-            let url = format!("http://form.method.test:{port}{path}");
+        for status in [301, 302, 303] {
+            let url = format!("http://form.method.test:{port}/{status}");
             build_request(&client, &url, reqwest::Method::POST, &spec)
                 .send()
                 .await
                 .unwrap();
         }
         let seen = hops(&log);
-        let after_302 = &seen[1];
-        assert_eq!(after_302.method, "GET");
-        assert_eq!(after_302.body, "");
-        assert_eq!(after_302.header("content-type"), None);
-        let after_307 = &seen[3];
-        assert_eq!(after_307.method, "POST");
-        assert_eq!(after_307.body, "k=v");
+        assert_eq!(seen.len(), 6);
+        for [submission, redirect] in seen.as_chunks::<2>().0 {
+            assert_eq!(submission.method, "POST");
+            assert_eq!(submission.body, "k=v");
+            assert_eq!(redirect.path, "/landing");
+            assert_eq!(redirect.method, "GET");
+            assert_eq!(redirect.body, "");
+            assert_eq!(redirect.header("content-type"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_redirects_keep_the_method_but_rescope_per_request_credentials() {
+        use reqwest::Method;
+
+        fn route(seen: &Seen, port: u16) -> String {
+            match seen.path.as_str() {
+                "/start" => redirect(
+                    "307 Temporary Redirect",
+                    &format!("http://target.other.test:{port}/next"),
+                    "",
+                ),
+                "/next" => redirect("308 Permanent Redirect", "/end", ""),
+                _ => response("200 OK", "", ""),
+            }
+        }
+        let (port, log) = serve(route).await;
+        let client = client(port, &["start.safe.test", "target.other.test"]);
+        let url = format!("http://start.safe.test:{port}/start");
+        let spec = RequestSpec::empty_get();
+        for method in [Method::GET, Method::HEAD] {
+            build_request(&client, &url, method.clone(), &spec)
+                .header("Authorization", "Bearer source")
+                .header("Cookie", "root=source")
+                .send()
+                .await
+                .unwrap();
+            let seen = std::mem::take(&mut *log.lock().unwrap());
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[0].header("authorization"), Some("Bearer source"));
+            assert_eq!(seen[0].header("cookie"), Some("root=source"));
+            for hop in &seen[1..] {
+                assert_eq!(hop.method, method.as_str());
+                assert_eq!(hop.header("authorization"), None);
+                assert_eq!(hop.header("cookie"), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn preserving_redirects_never_replay_a_non_get_transaction() {
+        use reqwest::Method;
+
+        fn route(seen: &Seen, _: u16) -> String {
+            let status = match seen.path.as_str() {
+                "/301" => "301 Moved Permanently",
+                "/302" => "302 Found",
+                "/307" => "307 Temporary Redirect",
+                "/308" => "308 Permanent Redirect",
+                _ => return response("200 OK", "", "unexpected replay"),
+            };
+            redirect(status, "/landing", "")
+        }
+        let (port, log) = serve(route).await;
+        let client = client(port, &["preserve.method.test"]);
+        for (status, method, with_body) in [
+            (301, Method::PUT, true),
+            (302, Method::PATCH, true),
+            (307, Method::POST, true),
+            (308, Method::POST, true),
+            (307, Method::DELETE, false),
+        ] {
+            let spec = RequestSpec {
+                method,
+                body: with_body.then(|| RequestBodyDecoded::Urlencoded("k=v".into())),
+                ..RequestSpec::empty_get()
+            };
+            let url = format!("http://preserve.method.test:{port}/{status}");
+            let error = build_request(&client, &url, spec.method.clone(), &spec)
+                .send()
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("single-use"), "{error}");
+            let sent = std::mem::take(&mut *log.lock().unwrap());
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, spec.method.as_str());
+            assert_eq!(sent[0].body, if with_body { "k=v" } else { "" });
+        }
+    }
+
+    #[tokio::test]
+    async fn one_shot_root_is_not_a_child_or_cached_redirect_target() {
+        use reqwest::Method;
+
+        fn route(seen: &Seen, _: u16) -> String {
+            match (seen.method.as_str(), seen.path.as_str()) {
+                ("POST", "/form?key=private") => redirect("303 See Other", "?key=next", ""),
+                ("GET", "/form?key=next") => {
+                    redirect("308 Permanent Redirect", "?key=private#b", "")
+                }
+                _ => response("200 OK", "", "unexpected replay"),
+            }
+        }
+        let (port, log) = serve(route).await;
+        let client = client(port, &["return.method.test"]);
+        let root = format!("http://return.method.test:{port}/form?key=private#a");
+        let child = format!("http://return.method.test:{port}/form?key=next");
+        let spec = RequestSpec {
+            method: Method::POST,
+            body: Some(RequestBodyDecoded::Urlencoded("k=v".into())),
+            ..RequestSpec::empty_get()
+        };
+        for request in [
+            build_request(&client, &root, Method::POST, &spec),
+            build_request(&client, &child, Method::GET, &spec).anchor(&root),
+            build_request(&client, &child, Method::GET, &spec).cached_redirect_from(&root),
+        ] {
+            let error = request.send().await.unwrap_err().to_string();
+            assert!(error.contains("single-use"), "{error}");
+            assert!(!error.contains("private"));
+        }
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0].method, "POST");
+        for hop in &seen[1..] {
+            assert_eq!(hop.path, "/form?key=next");
+            assert_eq!(hop.method, "GET");
+            assert!(hop.body.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_bodies_probes_and_expired_budgets_stop_before_the_first_send() {
+        use reqwest::Method;
+
+        let (port, log) = serve(|_, _| response("200 OK", "", "unexpected send")).await;
+        let client = client(port, &["guard.method.test"]);
+        let url = format!("http://guard.method.test:{port}/submit");
+        let mut spec = RequestSpec {
+            body: Some(RequestBodyDecoded::Urlencoded("k=v".into())),
+            ..RequestSpec::empty_get()
+        };
+        for method in [Method::GET, Method::HEAD] {
+            spec.method = method.clone();
+            let error = build_request(&client, &url, method, &spec)
+                .send()
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("request body"), "{error}");
+        }
+        spec.method = Method::POST;
+        for request in [
+            build_request(&client, &url, Method::GET, &spec),
+            build_request(&client, &url, Method::HEAD, &spec),
+            build_request(&client, &url, Method::POST, &spec).header("Range", "bytes=0-0"),
+        ] {
+            let error = request.send().await.unwrap_err();
+            assert!(error.to_string().contains("single-use"), "{error}");
+        }
+        let error = build_request(&client, &url, Method::POST, &spec)
+            .timeout(std::time::Duration::ZERO)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::net_failure::classify_download_error(&error),
+            Some(crate::net_failure::NetFailure::Timeout)
+        );
+        assert!(hops(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delayed_first_poll_cannot_renew_the_header_budget() {
+        let (port, log) = serve(|_, _| response("200 OK", "", "unexpected send")).await;
+        let client = client(port, &["late.method.test"]);
+        let url = format!("http://late.method.test:{port}/file");
+        let spec = RequestSpec::empty_get();
+        let budget = std::time::Duration::from_millis(10);
+        let request = build_request(&client, &url, reqwest::Method::GET, &spec).timeout(budget);
+        tokio::time::sleep(budget).await;
+        let error = request.send().await.unwrap_err();
+        assert_eq!(
+            crate::net_failure::classify_download_error(&error),
+            Some(crate::net_failure::NetFailure::Timeout)
+        );
+        assert!(hops(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_held_response_outlives_the_header_budget_without_resending() {
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = client(port, &["held.method.test"]);
+        let url = format!("http://held.method.test:{port}/once");
+        let spec = RequestSpec {
+            method: reqwest::Method::POST,
+            ..RequestSpec::empty_get()
+        };
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"POST /once "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            stream
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let budget = Duration::from_millis(500);
+            let send = build_request(&client, &url, reqwest::Method::POST, &spec)
+                .timeout(budget)
+                .send();
+            let (mut stream, response) = tokio::join!(server, send);
+            let response = response.unwrap();
+            tokio::time::sleep(budget).await;
+            stream.write_all(b"body").await.unwrap();
+            assert_eq!(response.bytes().await.unwrap().as_ref(), b"body");
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            listener.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_rewrite_survives_later_method_preserving_hops() {
+        fn route(seen: &Seen, _: u16) -> String {
+            match seen.path.as_str() {
+                "/dir/put" => redirect("303 See Other", "get", ""),
+                "/dir/get" => redirect("308 Permanent Redirect", "../end", ""),
+                _ => response("200 OK", "", "done"),
+            }
+        }
+        let (port, log) = serve(route).await;
+        let client = client(port, &["rewrite.method.test"]);
+        let spec = RequestSpec {
+            method: reqwest::Method::PUT,
+            body: Some(RequestBodyDecoded::Urlencoded("k=v".into())),
+            extra_headers: HashMap::from([("Content-Language".into(), "en".into())]),
+            origin_headers: vec![crate::downloader::OriginHeaders {
+                origin: format!("http://rewrite.method.test:{port}"),
+                headers: HashMap::from([("Content-Location".into(), "/input".into())]),
+            }],
+            ..RequestSpec::empty_get()
+        };
+        let url = format!("http://rewrite.method.test:{port}/dir/put");
+        let resp = build_request(&client, &url, reqwest::Method::PUT, &spec)
+            .header("Content-Encoding", "identity")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.url().path(), "/end");
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].method, "PUT");
+        assert_eq!(seen[0].body, "k=v");
+        assert_eq!(seen[0].header("content-language"), Some("en"));
+        assert_eq!(seen[0].header("content-location"), Some("/input"));
+        assert_eq!(seen[0].header("content-encoding"), Some("identity"));
+        for hop in &seen[1..] {
+            assert_eq!(hop.method, "GET");
+            assert!(hop.body.is_empty());
+            assert_eq!(hop.header("content-type"), None);
+            assert_eq!(hop.header("content-language"), None);
+            assert_eq!(hop.header("content-location"), None);
+            assert_eq!(hop.header("content-encoding"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_redirects_never_return_a_successful_body() {
+        fn route(seen: &Seen, _: u16) -> String {
+            match seen.path.as_str() {
+                "/missing" => response("302 Found", "", "missing"),
+                "/empty" => redirect("307 Temporary Redirect", " ", ""),
+                "/duplicate" => redirect("302 Found", "/one", "Location: /two\r\n"),
+                "/invalid" => redirect("303 See Other", "https://[", ""),
+                "/userinfo" => redirect("302 Found", "//user:private@invalid.test/", ""),
+                _ => response("300 Multiple Choices", "", "choose"),
+            }
+        }
+        let (port, log) = serve(route).await;
+        let client = client(port, &["unusable.location.test"]);
+        let spec = RequestSpec::empty_get();
+        let paths = [
+            "missing",
+            "empty",
+            "duplicate",
+            "invalid",
+            "userinfo",
+            "other",
+        ];
+        for path in paths {
+            let url = format!("http://unusable.location.test:{port}/{path}");
+            let mut trace = super::RequestTrace::default();
+            let error = build_request(&client, &url, reqwest::Method::GET, &spec)
+                .send_tracked(&mut trace)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!trace.redirected);
+            assert!(error.contains("Location"), "{error}");
+            assert!(!error.contains("private"));
+        }
+        assert_eq!(hops(&log).len(), paths.len());
     }
 
     /// 重定向环在上限处、跳往非 http(s) 地址时都报错，绝不把 3xx 交给调用方当成数据响应。
@@ -2278,6 +2791,35 @@ mod tests {
         assert!(ftp.to_string().contains("unsupported scheme"), "{ftp}");
     }
 
+    #[tokio::test]
+    async fn redirect_respects_explicit_referrer_removal() -> anyhow::Result<()> {
+        let (port, log) = serve(|seen, _| match seen.path.as_str() {
+            "/start" => redirect("302 Found", "/file", ""),
+            _ => response("200 OK", "", "ok"),
+        })
+        .await;
+        let client = client(port, &["source.rules.test"]);
+        let base = format!("http://source.rules.test:{port}");
+        let start = format!("{base}/start");
+        let page = format!("{base}/page");
+        let mut spec = RequestSpec::empty_get();
+        for (locked, source, expected) in [
+            (false, "", Some(start.as_str())),
+            (true, "", None),
+            (true, page.as_str(), Some(page.as_str())),
+        ] {
+            spec.pins.referrer = locked;
+            spec.referrer = source.to_owned();
+            build_request(&client, &start, reqwest::Method::GET, &spec)
+                .send()
+                .await?;
+            let seen = hops(&log);
+            let file = seen.last().unwrap();
+            assert_eq!(file.path, "/file");
+            assert_eq!(file.header("referer"), expected);
+        }
+        Ok(())
+    }
     /// 跨请求、跨任务时捕获（或插件刷新）的 Cookie 优先：先前响应下发的同名旧值不得盖掉它；
     /// 没有原始 Referer 时重定向后一跳以上一跳 URL 作 Referer。
     #[tokio::test]

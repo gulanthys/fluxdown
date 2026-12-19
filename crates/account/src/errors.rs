@@ -118,6 +118,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         ErrorReason::SaveDirUnavailable => "errReasonSaveDirUnavailable",
         ErrorReason::TaskFilesInUse => "errReasonTaskFilesInUse",
         ErrorReason::TaskFilesNotDeleted => "errReasonTaskFilesNotDeleted",
+        ErrorReason::ProductAuthorityRequired => "errReasonProductAuthorityRequired",
         ErrorReason::TaskFileClearPending => "errReasonTaskFileClearPending",
         ErrorReason::BrowserRequestRequired => "taskErrorPostOnlyResume",
         ErrorReason::TaskRestartTimeout => "errReasonTaskRestartTimeout",
@@ -491,6 +492,7 @@ mod tests {
             ErrorReason::SaveDirUnavailable,
             ErrorReason::TaskFilesInUse,
             ErrorReason::TaskFilesNotDeleted,
+            ErrorReason::ProductAuthorityRequired,
             ErrorReason::TaskFileClearPending,
         ];
         let contexts = [

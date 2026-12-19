@@ -817,13 +817,8 @@ pub struct SharedBtSession {
     /// Protected by an async Mutex because it's accessed from both the
     /// main actor (pause/delete) and spawned download tasks (add/finish).
     handles: Mutex<HashMap<String, BtHandle>>,
-    /// Pending delete requests for tasks whose `add_torrent` call is still
-    /// in progress (handle not yet in `handles`).  Keyed by task_id, value
-    /// is the `delete_files` flag.  The detached add_torrent closure checks
-    /// this map on completion and calls `session.delete` accordingly,
-    /// preventing orphaned files when a magnet task is deleted during DHT
-    /// metadata resolution.
-    pending_deletes: Mutex<HashMap<String, bool>>,
+    /// Late adds can detach the handle, never acquire permission to delete payloads.
+    pending_deletes: Mutex<HashSet<String>>,
     /// Count of detached `add_torrent` tasks currently running in the
     /// background.  Incremented just before spawning the detached task;
     /// decremented when the task completes (success, error, or pending-delete).
@@ -852,6 +847,7 @@ pub struct SharedBtSession {
     completion_move_lock: Mutex<()>,
     /// Tracks completed torrents that are kept alive for seeding.
     seeding: Arc<SeedingManager>,
+    seed_store: Option<Db>,
     /// task_id → pause 世代号。pause / resume / delete 各自增一次；句柄入册前
     /// 登记的暂停意图（`pending_pauses`）补执行前校验世代未变，防止用户已
     /// resume 后仍把 torrent 暂停回去。
@@ -892,9 +888,6 @@ pub struct SharedBtSession {
     /// Serializes additions with handle publication; internal detaches keep the registration.
     /// Only permanent task deletion clears it.
     web_seeds: Mutex<HashMap<String, Vec<String>>>,
-    /// 下一次加入会话跳过初检的任务（本机做种时用户声明数据可信，或种子刚由这份数据
-    /// 生成）：librqbit 只核对文件长度。由 [`Self::apply_task_options`] 取走，只生效一次。
-    skip_check_once: Mutex<HashSet<String>>,
     /// 改文件优先级 / 重命名与「进入完成收尾」之间的互斥：收尾按进入那一刻的选择搬移
     /// 文件，之后再改选择会让搬移计划与实际下载的内容对不上。
     file_ops_lock: Mutex<()>,
@@ -1001,7 +994,6 @@ impl SharedBtSession {
         let i2p = i2p_options(bt_config);
 
         let save_dir = default_save_dir.to_owned();
-        let save_dir_for_cleanup = save_dir.clone();
         let dht_config_path = persistence_folder.join("dht.json");
         let build_opts = |dht: bool, port: u16, ipv4_only: bool| SessionOptions {
             // 9.0: `dht: None` disables DHT entirely; `Some(config)` enables it
@@ -1182,61 +1174,7 @@ impl SharedBtSession {
             }
         };
 
-        // Scan save_dir for leftover staging dirs from earlier in this app
-        // session (e.g. a cancelled add whose `cleanup_stage` was skipped).
-        // The download_manager's startup cleanup in load_and_send_all_tasks()
-        // only runs once at app launch, while this code runs on every lazy
-        // (re-)creation of the BT session.
-        //
-        // Remove any staging dir whose contents are all 0-byte (no real
-        // downloaded data worth preserving).  Dirs with real data are kept
-        // for resume via do_resume_task → add_torrent.
-        {
-            let save_path = std::path::Path::new(&save_dir_for_cleanup);
-            match std::fs::read_dir(save_path) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let entry = match entry {
-                            Ok(entry) => entry,
-                            Err(error) => {
-                                log_warn!("[BT] startup staging enumeration failed: {}", error);
-                                continue;
-                            }
-                        };
-                        let name = entry.file_name();
-                        let name_str = name.to_string_lossy();
-                        if !name_str.starts_with(BT_STAGE_PREFIX) {
-                            continue;
-                        }
-                        let path = entry.path();
-                        if !stage_dir_has_real_data(&path) {
-                            log_info!(
-                                "[BT] startup: removing empty/stub staging dir {}",
-                                path.display()
-                            );
-                            if let Err(error) = std::fs::remove_dir_all(&path)
-                                && error.kind() != std::io::ErrorKind::NotFound
-                            {
-                                log_warn!(
-                                    "[BT] empty staging cleanup failed for {}: {}",
-                                    path.display(),
-                                    error
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::debug!("BT startup save directory not created yet");
-                }
-                Err(error) => log_warn!(
-                    "[BT] startup staging scan failed for {}: {}",
-                    save_path.display(),
-                    error
-                ),
-            }
-        }
-
+        // A directory prefix and zero-length contents are not a deletion receipt.
         log_info!(
             "[BT] shared session created (DHT={}, UPnP={}, uTP={}, ports={}-{}, listen_addr={:?}, mse_mode={:?}, {} trackers, speed_limit={} B/s, upload_limit={} B/s, worker_threads={}, persistence=on)",
             enable_dht,
@@ -1262,11 +1200,12 @@ impl SharedBtSession {
             session,
             web_seeds_enabled: bt_config.enable_webseed,
             handles: Mutex::new(HashMap::new()),
-            pending_deletes: Mutex::new(HashMap::new()),
+            pending_deletes: Mutex::new(HashSet::new()),
             inflight_adds: AtomicUsize::new(0),
             torrent_ids: Mutex::new(HashMap::new()),
             completion_move_lock: Mutex::new(()),
             seeding: Arc::new(SeedingManager::new()),
+            seed_store: None,
             pause_epochs: Mutex::new(HashMap::new()),
             pending_pauses: Mutex::new(HashMap::new()),
             fastresume_tainted: Mutex::new(HashSet::new()),
@@ -1276,7 +1215,6 @@ impl SharedBtSession {
             file_levels: Mutex::new(HashMap::new()),
             file_renames: Mutex::new(HashMap::new()),
             web_seeds: Mutex::new(HashMap::new()),
-            skip_check_once: Mutex::new(HashSet::new()),
             file_ops_lock: Mutex::new(()),
             finishing: Arc::new(std::sync::Mutex::new(HashSet::new())),
             persistence_folder,
@@ -1605,14 +1543,11 @@ impl SharedBtSession {
         if let Some(seeds) = self.web_seeds.lock().await.get(task_id) {
             opts.web_seeds = Some(seeds.clone());
         }
-        if self.skip_check_once.lock().await.remove(task_id) {
-            opts.skip_initial_check = true;
-        }
     }
 
-    /// 让任务下一次加入会话时跳过初检（见 `skip_check_once`）。
+    /// 仅为当前本机做种挂载作业申请一次免检，普通添加与重试不能继承。
     pub async fn skip_next_check(&self, task_id: &str) {
-        self.skip_check_once.lock().await.insert(task_id.to_owned());
+        crate::bt_local_seed::request_skip(self, task_id);
     }
 
     /// 登记任务落库的文件重命名表（manager 在启动 / 续种前按 DB 调用），此后加入会话时生效。
@@ -1760,16 +1695,17 @@ impl SharedBtSession {
     }
 
     /// 修改会话里任务的文件优先级（`(文件下标, 级别)`，只改列出的文件），下载中当即生效。
-    /// 成功返回文件事实与改完后每个文件的级别，供调用方落库。
+    /// 完成收尾与本次选择共用同一把锁，持久化拒绝时还原库内优先级。
     ///
     /// # Errors
     /// 任务不在会话里 / 没有元数据 / 已进入完成收尾（`StateConflict`），改动无效
     /// （`InvalidArgument`，整批不生效）。
-    pub async fn set_file_priorities(
+    pub(crate) async fn set_file_priorities(
         &self,
         task_id: &str,
         changes: &[(u32, u8)],
-    ) -> Result<(Vec<TorrentFileFact>, Vec<u8>), BtTaskOpError> {
+        db: &Db,
+    ) -> Result<(), BtTaskOpError> {
         let _ops = self.file_ops_lock.lock().await;
         if self.is_finishing(task_id) {
             return Err(BtTaskOpError::StateConflict(
@@ -1779,6 +1715,7 @@ impl SharedBtSession {
         let not_running = || BtTaskOpError::StateConflict("the task is not running".to_owned());
         let handle = self.cached_handle(task_id).await.ok_or_else(not_running)?;
         let files = handle_file_facts(&handle).ok_or_else(not_running)?;
+        let revision = db.bt_priority_revision(task_id).await?;
         let current = handle.file_priorities();
         let next = crate::bt_task_files::apply_priority_changes(&files, &current, changes)?;
         let diff: Vec<(usize, u8)> = next
@@ -1793,13 +1730,49 @@ impl SharedBtSession {
                 .await
                 .map_err(|error| BtTaskOpError::Operation(format!("{error:#}")))?;
         }
+        if let Err(error) = db
+            .commit_bt_priorities(
+                task_id,
+                revision,
+                &files,
+                &next,
+                &handle.stats().file_progress,
+            )
+            .await
+        {
+            if !diff.is_empty() {
+                if !matches!(db.bt_priority_revision(task_id).await, Ok(current) if current == revision)
+                {
+                    // A changed or unreadable epoch cannot authorize rolling back
+                    // the session. Reattach only from persisted selection.
+                    self.detach_task(task_id).await.map_err(|detach| {
+                        BtTaskOpError::Operation(format!(
+                            "selection: {error:#}; detach: {detach:#}"
+                        ))
+                    })?;
+                    return Err(error.into());
+                }
+                let restore: Vec<_> = current.into_iter().enumerate().collect();
+                if let Err(rollback) = self.session.set_file_priorities(&handle, &restore).await {
+                    self.detach_task(task_id).await.map_err(|detach| {
+                        BtTaskOpError::Operation(format!(
+                            "selection: {error:#}; restore: {rollback:#}; detach: {detach:#}"
+                        ))
+                    })?;
+                    return Err(BtTaskOpError::Operation(format!(
+                        "selection: {error:#}; restore: {rollback:#}"
+                    )));
+                }
+            }
+            return Err(error.into());
+        }
         self.file_levels.lock().await.insert(
             task_id.to_owned(),
             crate::bt_task_files::parse_priority_table(
                 &crate::bt_task_files::format_priority_table(&next),
             ),
         );
-        Ok((files, next))
+        Ok(())
     }
 
     /// 任务是否正在完成收尾（校验 / 搬移到保存目录）。
@@ -1873,6 +1846,11 @@ impl SharedBtSession {
     /// 已越过最后一个 piece 时校验完落 Paused（fork 补丁），不会转 Live 形成
     /// 幽灵下载；恢复经 `unpause` 重新起检查。
     pub async fn pause_task(&self, task_id: &str) -> Result<(), DownloadError> {
+        // Pausing keeps the handle and the ledger. Settlement can retry after
+        // unregister; unlike eviction it must not gate a physical stop.
+        if let Err(error) = self.flush_upload(task_id).await {
+            crate::logger::report_warning("bt", "settle upload before pause", &error);
+        }
         // Clone the Arc handle and release the lock immediately so that
         // the async session.pause() call doesn't block other handle ops.
         let handle = self.handles.lock().await.get(task_id).cloned();
@@ -1969,7 +1947,7 @@ impl SharedBtSession {
                         "[BT] task={} unpause failed: {e:#} — evicting cached torrent for re-add",
                         short_id(task_id)
                     );
-                    self.delete_task(task_id, false).await?;
+                    self.detach_task(task_id).await?;
                     return Ok(None);
                 }
                 // 跨暂停窗口恢复：暂停期间磁盘可能被外部改动而内存位图
@@ -2048,47 +2026,17 @@ impl SharedBtSession {
             .map_err(|error| format!("{error:#}"))
     }
 
-    /// 重命名会话里任务的一个文件：按句柄上的当前路径校验 `requested`（见
-    /// [`crate::bt_task_files::normalize_rename`]），librqbit 当场在任务目录里挪动文件，之后
-    /// 加入会话也按新路径。返回规范化后的新路径（`/` 分隔）供调用方落库；与当前路径相同时
-    /// 什么都不做。
-    ///
-    /// # Errors
-    /// 任务不在会话里 / 没有元数据 / 已进入完成收尾（`StateConflict`），路径无效或与其他文件
-    /// 冲突（`InvalidArgument`），librqbit 挪动失败（`Operation`，文件留在原处）。
-    pub async fn rename_file(
-        &self,
-        task_id: &str,
-        index: u32,
-        requested: &str,
-    ) -> Result<String, BtTaskOpError> {
+    pub(crate) async fn detach_for_rename(&self, task_id: &str) -> Result<(), BtTaskOpError> {
         let _ops = self.file_ops_lock.lock().await;
         if self.is_finishing(task_id) {
             return Err(BtTaskOpError::StateConflict(
-                "the download is being finalized".to_owned(),
+                "the download is being finalized".into(),
             ));
         }
-        let not_running = || BtTaskOpError::StateConflict("the task is not running".to_owned());
-        let handle = self.cached_handle(task_id).await.ok_or_else(not_running)?;
-        let files = handle_file_facts(&handle).ok_or_else(not_running)?;
-        let normalized =
-            crate::bt_task_files::normalize_rename(&files, index, requested, cfg!(windows))?;
-        let slot = usize::try_from(index)
-            .map_err(|_| BtTaskOpError::InvalidArgument(format!("file {index} does not exist")))?;
-        if files.get(slot).is_some_and(|file| file.path == normalized) {
-            return Ok(normalized);
-        }
-        self.session
-            .rename_file(&handle, slot, PathBuf::from(&normalized))
+        self.evict(task_id, true)
             .await
-            .map_err(|error| BtTaskOpError::Operation(format!("{error:#}")))?;
-        self.file_renames
-            .lock()
-            .await
-            .entry(task_id.to_owned())
-            .or_default()
-            .insert(slot, PathBuf::from(&normalized));
-        Ok(normalized)
+            .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
+        Ok(())
     }
 
     /// 强制重新校验会话里的任务：丢弃快速恢复位图，按 staging 里的数据全量重哈希，之后回到
@@ -2189,6 +2137,7 @@ impl SharedBtSession {
     /// # Errors
     /// 暂停 / 摘除失败，或写回持久化文件失败。
     pub async fn evict(&self, task_id: &str, keep_fastresume: bool) -> Result<bool, DownloadError> {
+        self.flush_upload(task_id).await?;
         let Some(handle) = self.cached_handle(task_id).await else {
             return Ok(false);
         };
@@ -2318,6 +2267,34 @@ impl SharedBtSession {
         self.seeding.unregister(task_id).await
     }
 
+    pub(crate) async fn bind_seed_projection(&mut self, db: &Db) -> Result<(), DownloadError> {
+        let mut owner = db.seed_projection.lock().await;
+        if let Some(previous) = owner.as_ref() {
+            self.seeding = Arc::new(previous.successor().await?);
+        }
+        *owner = Some(self.seeding.clone());
+        self.seed_store = Some(db.clone());
+        Ok(())
+    }
+
+    async fn flush_upload(&self, task_id: &str) -> Result<(), DownloadError> {
+        let Some(db) = &self.seed_store else {
+            return Ok(());
+        };
+        if !self.seeding.is_seeding(task_id).await {
+            return Ok(());
+        }
+        let owner = db.seed_projection.lock().await;
+        if !owner
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.seeding))
+        {
+            return Err(DownloadError::Other("seeding session superseded".into()));
+        }
+        self.seeding.flush_upload(db, task_id).await?;
+        Ok(())
+    }
+
     /// Access the shared [`SeedingManager`].
     pub fn seeding_manager(&self) -> Arc<SeedingManager> {
         self.seeding.clone()
@@ -2341,7 +2318,7 @@ impl SharedBtSession {
     /// 注入为该 torrent 的自定义 storage：选中文件按边车映射的最终路径
     /// 打开（绝不创建新文件），未选文件路由到边车 blob——磁盘上不会
     /// 出现未选文件的 0 字节占位，边界 piece 校验/上传均为真实字节，
-    /// 扁平化/重命名后的布局也能通过校验。为 `None` 时使用原路径（Windows 只读，其他平台使用默认存储）（老任务/边车损坏）。
+    /// 扁平化/重命名后的布局也能通过校验。旧任务无边车时按原路径只读打开。
     pub async fn readd_for_seeding(
         &self,
         task_id: &str,
@@ -2355,13 +2332,17 @@ impl SharedBtSession {
             overwrite: true,
             output_folder: Some(output_folder),
             storage_factory: match parts_factory {
-                Some(factory) => Some(factory.into_boxed()),
-                #[cfg(windows)]
+                Some(factory) => {
+                    if let Some(ids) = &only_files
+                        && !factory.matches_selection(ids)
+                    {
+                        return Err("parts sidecar selection does not match the task".into());
+                    }
+                    Some(factory.into_boxed())
+                }
                 None => Some(crate::bt_partfile::original_paths_seed_factory(
                     only_files.clone(),
                 )),
-                #[cfg(not(windows))]
-                None => None,
             },
             only_files,
             paused: true,
@@ -2369,6 +2350,8 @@ impl SharedBtSession {
             ..Default::default()
         };
         self.apply_task_options(task_id, &mut opts).await;
+        opts.skip_initial_check =
+            crate::bt_local_seed::authorize_mount(self, task_id, &source, &opts)?;
         let add_input = match self.cached_magnet_metadata(&source).await {
             Some((bytes, magnet)) => {
                 // 磁力链接自带的 tracker 仍要带上（缓存文件不保证带 announce）；
@@ -2401,8 +2384,12 @@ impl SharedBtSession {
             .await
             .map_err(|e| format!("add torrent failed: {e:#}"))?;
         let handle = match response {
-            AddTorrentResponse::Added(_, handle)
-            | AddTorrentResponse::AlreadyManaged(_, handle) => handle,
+            AddTorrentResponse::Added(_, handle) => handle,
+            AddTorrentResponse::AlreadyManaged(id, _) => {
+                return Err(format!(
+                    "torrent {id} is already managed; refusing reseed takeover"
+                ));
+            }
             AddTorrentResponse::ListOnly(_) => {
                 return Err("unexpected list-only response".to_string());
             }
@@ -2476,18 +2463,15 @@ impl SharedBtSession {
     /// Delete a torrent and clear cached ownership only after session deletion succeeds.
     /// `Ok(false)` means add_torrent has not published a handle yet; register a deferred deletion.
     /// Failed deletion retains the handle; retry reconciles prior removal from librqbit.
-    pub async fn delete_task(
-        &self,
-        task_id: &str,
-        delete_files: bool,
-    ) -> Result<bool, DownloadError> {
+    pub(crate) async fn detach_task(&self, task_id: &str) -> Result<bool, DownloadError> {
+        self.flush_upload(task_id).await?;
         let handle = self.handles.lock().await.get(task_id).cloned();
         if let Some(ref handle) = handle {
             // librqbit removes its torrent before reporting a file/storage failure.
             // Reconcile an already-removed torrent on retry instead of looping forever.
             if self.session.get(handle.id().into()).is_some() {
                 self.session
-                    .delete(handle.id().into(), delete_files)
+                    .delete(handle.id().into(), false)
                     .await
                     .map_err(|error| {
                         DownloadError::Other(format!("BT delete failed: {error:#}"))
@@ -2500,11 +2484,7 @@ impl SharedBtSession {
             }
             self.handles.lock().await.remove(task_id);
             self.unregister_torrent_id(handle.id()).await;
-            log_info!(
-                "[BT] task={} deleted from session (delete_files={})",
-                short_id(task_id),
-                delete_files
-            );
+            log_info!("[BT] task={} detached from session", short_id(task_id));
         }
         if self.unregister_seeder(task_id).await.is_some() {
             tracing::debug!(task_id, "BT deleted seeder unregistered");
@@ -2513,28 +2493,15 @@ impl SharedBtSession {
         self.pending_pauses.lock().await.remove(task_id);
         self.fastresume_tainted.lock().await.remove(task_id);
         self.verified_staging.lock().await.remove(task_id);
-        // 选片登记保留（见 `piece_picking` 字段注释）。
-        crate::bt_partfile::remove_sidecar(&self.parts_sidecar_path(task_id));
+        // Detaching a handle is not a decision to retire the durable sidecar.
         Ok(handle.is_some())
     }
 
-    /// Register a deferred delete for a task whose `add_torrent` is still in
-    /// progress.  The detached add_torrent closure will consume this entry and
-    /// call `session.delete(id, delete_files)` as soon as metadata resolves.
-    pub async fn register_pending_delete(&self, task_id: &str, delete_files: bool) {
-        self.pending_deletes
-            .lock()
-            .await
-            .insert(task_id.to_string(), delete_files);
-        log_info!(
-            "[BT] task={} pending delete registered (delete_files={})",
-            short_id(task_id),
-            delete_files
-        );
+    pub(crate) async fn register_pending_delete(&self, task_id: &str) {
+        self.pending_deletes.lock().await.insert(task_id.to_owned());
     }
 
-    /// Consume and return the pending delete flag for `task_id`, if any.
-    pub async fn take_pending_delete(&self, task_id: &str) -> Option<bool> {
+    pub(crate) async fn take_pending_delete(&self, task_id: &str) -> bool {
         self.pending_deletes.lock().await.remove(task_id)
     }
 
@@ -2914,23 +2881,117 @@ pub fn bt_stage_dir(save_dir: &str, task_id: &str) -> PathBuf {
     PathBuf::from(save_dir).join(format!("{}{}", BT_STAGE_PREFIX, task_id))
 }
 
-fn landed_residue_path(
-    save_path: &Path,
-    current_file_name: &str,
-    child_name: &std::ffi::OsStr,
-) -> Option<PathBuf> {
-    let child_path = PathBuf::from(child_name);
-    let flat = save_path.join(&child_path);
-    if flat.exists() {
-        return Some(flat);
+// Only an explicitly selected, non-padding torrent member is eligible. Never
+// infer selection from an empty/invalid legacy selection or enumerate a tree.
+pub(crate) async fn deletion_members(
+    db: &Db,
+    id: &str,
+    save: &str,
+    published: Option<&str>,
+    app_data: &str,
+) -> Result<Vec<PathBuf>, DownloadError> {
+    let stage = bt_stage_dir(save, id);
+    if !crate::naming::is_safe_filename_component(id) {
+        return Err(DownloadError::UnverifiedSource);
     }
-
-    let container_child = save_path.join(current_file_name).join(&child_path);
-    if container_child.exists() {
-        return Some(container_child);
-    }
-
-    None
+    let output = published.map(|name| Path::new(save).join(name));
+    let (url, selection, renames, bytes) = db.bt_cleanup_inputs(id).await?;
+    let cache = crate::bt_partfile::persistence_dir(app_data);
+    tokio::task::spawn_blocking(move || {
+        let unknown = || DownloadError::UnverifiedSource;
+        let staged = !flat_path_missing(&stage)?;
+        let published = match output.as_deref() {
+            Some(path) => match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() || meta.is_file() => Some((path, meta.is_dir())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                _ => return Err(unknown()),
+            },
+            None => None,
+        };
+        if !staged && published.is_none() {
+            return Ok(Vec::new());
+        }
+        if selection.is_empty() {
+            return Err(unknown());
+        }
+        let expected = if crate::bt_config::is_magnet_url(&url) {
+            Some(
+                TorrentSource::Magnet(url)
+                    .info_hash_hex()
+                    .ok_or_else(unknown)?,
+            )
+        } else {
+            None
+        };
+        let bytes = match bytes {
+            Some(bytes) if !bytes.is_empty() => bytes,
+            _ => std::fs::read(cache.join(format!(
+                "{}.torrent",
+                expected.as_ref().ok_or_else(unknown)?
+            )))?,
+        };
+        let layout = crate::bt_task_files::layout_from_torrent_bytes(&bytes).ok_or_else(unknown)?;
+        if expected.is_some_and(|hash| hash != layout.info_hash) {
+            return Err(unknown());
+        }
+        let selected = if selection == "all" {
+            None
+        } else {
+            let set = selection
+                .split(',')
+                .map(str::parse::<usize>)
+                .collect::<Result<HashSet<_>, _>>()
+                .map_err(|_| unknown())?;
+            if set
+                .iter()
+                .any(|&index| layout.files.get(index).is_none_or(|f| f.padding))
+            {
+                return Err(unknown());
+            }
+            Some(set)
+        };
+        let renames: BTreeMap<usize, String> = if renames.is_empty() {
+            BTreeMap::new()
+        } else {
+            serde_json::from_str(&renames).map_err(|_| unknown())?
+        };
+        let mut members = Vec::new();
+        let mut names = HashSet::new();
+        for (index, file) in layout.files.iter().enumerate() {
+            if file.padding {
+                continue;
+            }
+            let rel = Path::new(renames.get(&index).unwrap_or(&file.path));
+            if !torrent_relative_path_is_safe(rel, cfg!(windows)) || !names.insert(rel) {
+                return Err(unknown());
+            }
+            if selected.as_ref().is_some_and(|set| !set.contains(&index)) {
+                continue;
+            }
+            if staged {
+                members.push(stage.join(rel));
+            }
+            if let Some((top, is_directory)) = published {
+                let candidate = if is_directory {
+                    top.join(rel)
+                } else if selected.as_ref().map_or(layout.files.len(), HashSet::len) == 1 {
+                    top.to_owned()
+                } else {
+                    return Err(unknown());
+                };
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.is_file() && meta.len() == file.size => {
+                        members.push(candidate)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(unknown()),
+                }
+            }
+        }
+        Ok(members)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Returns `true` if `dir` contains at least one regular file with `len > 0`,
@@ -3024,313 +3085,6 @@ fn set_hidden(path: &Path) {
     {
         let _ = path; // no-op
     }
-}
-
-/// At startup, finish any BT tasks that reached `STATUS_COMPLETED` but whose
-/// staging directory was left behind (cleanup failed/interrupted after the
-/// move loop succeeded, e.g. Windows file handles blocked `remove_dir_all`
-/// and the app was killed before the retry succeeded).
-///
-/// 适用范围(与 download_manager 的 status==3 过滤一致):**仅**"全部 move
-/// 成功但 staging 清理失败/中断"。move 中途崩溃时任务 status∈{1,2},不进
-/// 本函数——那种情况的恢复路径是 resume + 完成幂等哨兵
-/// (`bt_completion_top_<task_id>`,见 bt_download_inner 完成分支)。
-///
-/// For each task we check whether `save_dir/.bt_stage_<task_id>/` still
-/// exists.  If it does:
-///
-/// 1. Drop empty-shell directories(逐文件降级 move 后残留的空目录骨架,
-///    数据已全部移出)——绝不能被当作数据 rescue,否则 dedup 会把空壳移成
-///    `<name> (1)/` 并把 DB file_name 指过去,真实数据指针丢失。
-/// 2. Look for an entry whose name matches `current_file_name`; move it to
-///    `save_dir/<dedup_name>`.  If not found, fall back to moving **every**
-///    non-hidden entry individually.
-/// 3. Remove the now-empty staging dir.
-/// 4. Return `(task_id, final_name)` pairs so the caller can update the DB.
-///
-/// Uses synchronous I/O — called once at startup (via `spawn_blocking`)
-/// before any BT session is active, so there is no concurrency risk.
-pub fn rescue_stranded_staging_files(
-    completed_bt_tasks: &[(String, String, String)], // (task_id, save_dir, current_file_name)
-    // save_dir → 其他任务经完成哨兵声明的顶层名(小写折叠)。errored
-    // mid-completion 的任务重启后会带哨兵重试,rescue 的 dedup 必须避开
-    // 这些名字,否则 rescue 占名后对方重试复用哨兵会 merge/覆盖进
-    // rescue 出的产物(跨任务哨兵劫持,同 compute_completion_layout)。
-    claims_by_dir: &HashMap<String, HashSet<String>>,
-) -> Vec<(String, String)> {
-    let mut updates: Vec<(String, String)> = Vec::new();
-    let empty_claims: HashSet<String> = HashSet::new();
-
-    'tasks: for (task_id, save_dir, current_file_name) in completed_bt_tasks {
-        let claimed = claims_by_dir.get(save_dir).unwrap_or(&empty_claims);
-        let stage_dir = bt_stage_dir(save_dir, task_id);
-        if !stage_dir.exists() {
-            continue;
-        }
-
-        log_info!(
-            "[BT] rescue: task={} staging dir still present at '{}', attempting recovery move",
-            &task_id[..task_id.len().min(8)],
-            stage_dir.display()
-        );
-
-        let save_path = Path::new(save_dir);
-
-        // Collect non-hidden entries from the staging dir, dropping
-        // empty-shell directories on the spot (see doc item 1).  必须在
-        // fast-path 查找之前过滤:container move 的空壳名恰好精确等于
-        // current_file_name,否则会命中 fast path 被当数据移动。
-        let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(&stage_dir) {
-            Ok(rd) => {
-                let mut entries = Vec::new();
-                for entry in rd {
-                    let entry = match entry {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            log_warn!(
-                                "[BT] rescue cannot enumerate staging directory {}: {}",
-                                stage_dir.display(),
-                                error
-                            );
-                            // Never delete a directory after a partial enumeration.
-                            continue 'tasks;
-                        }
-                    };
-                    if entry.file_name().to_string_lossy().starts_with('.') {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if path.is_dir() && !stage_dir_has_real_data(&path) {
-                        if let Err(error) = std::fs::remove_dir_all(&path)
-                            && error.kind() != std::io::ErrorKind::NotFound
-                        {
-                            log_warn!(
-                                "[BT] rescue empty shell cleanup failed for {}: {}",
-                                path.display(),
-                                error
-                            );
-                        }
-                    } else {
-                        entries.push(entry);
-                    }
-                }
-                entries
-            }
-            Err(e) => {
-                log_info!(
-                    "[BT] rescue: task={} cannot read staging dir: {}",
-                    &task_id[..task_id.len().min(8)],
-                    e
-                );
-                continue;
-            }
-        };
-
-        if entries.is_empty() {
-            // Staging dir is empty (or only hidden files) — remove it.
-            match std::fs::remove_dir_all(&stage_dir) {
-                Ok(()) => log_info!(
-                    "[BT] rescue: task={} empty staging directory removed",
-                    short_id(task_id)
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::debug!("BT rescue empty staging directory already absent");
-                }
-                Err(error) => log_warn!(
-                    "[BT] rescue empty staging cleanup failed for {}: {}",
-                    stage_dir.display(),
-                    error
-                ),
-            }
-            continue;
-        }
-
-        // ------------------------------------------------------------------
-        // Fast path: an entry whose name exactly matches current_file_name
-        // (= resolved_name written to DB in Phase 3 / Phase 3.5).
-        // Fires mainly for single-file torrents. Multi-file torrents stage each
-        // file at its own relative path (the torrent-name container exists only
-        // in save_dir, created by the completion move), so they normally take the
-        // fallback path below — an entry matches here only when the torrent has
-        // an inner directory named like its root.
-        // Mirrors the `stage_item.exists()` branch in bt_download_inner.
-        // ------------------------------------------------------------------
-        let preferred = entries
-            .iter()
-            .find(|e| e.file_name().to_string_lossy() == current_file_name.as_str());
-
-        if let Some(entry) = preferred {
-            // I-5 防御:save_dir/<current_file_name> 已存在 ⟹ 本任务的 move
-            // 循环早已全部成功(status==3 的先决条件),staging 内这个同名条目
-            // 只能是"copy 成功但 remove 被第三方句柄阻塞"留下的残留副本。
-            // 绝不能 dedup 成 `<name> (1)` 再 move——那会把 DB file_name 覆写
-            // 到残留副本上,真正的完整产物反而变成无引用的磁盘孤儿。
-            if save_path.join(current_file_name.as_str()).exists() {
-                log_info!(
-                    "[BT] rescue: task={} final product already present at '{}'; \
-                     dropping stale staging residue",
-                    &task_id[..task_id.len().min(8)],
-                    save_path.join(current_file_name.as_str()).display()
-                );
-                if let Err(error) = std::fs::remove_dir_all(&stage_dir)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    log_warn!(
-                        "[BT] staging residue cleanup failed for {}: {}",
-                        &stage_dir.display(),
-                        error
-                    );
-                }
-                continue;
-            }
-            let child_name = entry.file_name();
-            let child_name_str = child_name.to_string_lossy();
-            let final_name = match dedup_name_in_dir(save_path, &child_name_str, claimed, false) {
-                Ok(name) => name,
-                Err(error) => {
-                    log_warn!(
-                        "[BT] rescue cannot choose destination name in {}: {}",
-                        save_path.display(),
-                        error
-                    );
-                    continue;
-                }
-            };
-            let dst = save_path.join(&final_name);
-
-            match move_path(&entry.path(), &dst) {
-                Ok(()) => {
-                    log_info!(
-                        "[BT] rescue: task={} moved '{}' → '{}' (recovery complete)",
-                        &task_id[..task_id.len().min(8)],
-                        entry.path().display(),
-                        dst.display()
-                    );
-                    // Remove staging dir; may still contain .pad / hidden files.
-                    if let Err(error) = std::fs::remove_dir_all(&stage_dir)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        log_warn!(
-                            "[BT] staging residue cleanup failed for {}: {}",
-                            &stage_dir.display(),
-                            error
-                        );
-                    }
-                    updates.push((task_id.to_string(), final_name));
-                }
-                Err(e) => {
-                    log_info!(
-                        "[BT] rescue: task={} failed to move '{}': {}",
-                        &task_id[..task_id.len().min(8)],
-                        entry.path().display(),
-                        e
-                    );
-                    // Leave staging dir in place for manual recovery.
-                }
-            }
-            continue;
-        }
-
-        // ------------------------------------------------------------------
-        // Fallback path: no entry matched current_file_name.
-        // This mirrors the `stage_dir.exists()` fallback in bt_download_inner:
-        // move every non-hidden child individually and report the first
-        // successfully moved item as the new file_name.
-        // ------------------------------------------------------------------
-        log_info!(
-            "[BT] rescue: task={} expected item '{}' not found in staging dir; \
-             moving all children",
-            &task_id[..task_id.len().min(8)],
-            current_file_name
-        );
-
-        let mut first_moved_name: Option<String> = None;
-        let mut all_moves_ok = true;
-        for entry in &entries {
-            let child_name = entry.file_name();
-            let child_name_str = child_name.to_string_lossy();
-            // I-5 防御(同 fast path):save_dir 已有同名产物 ⟹ 本条目是
-            // "copy 成功 remove 被阻塞"的残留副本,丢弃而非 dedup 成 `(1)`
-            // 覆写 DB 指针。全选多文件的新布局会落到
-            // save_dir/<current_file_name>/<child>,因此也必须识别 container
-            // 子路径,否则重启 rescue 会把残留搬到 save_dir 根目录。
-            if let Some(landed) =
-                landed_residue_path(save_path, current_file_name.as_str(), &child_name)
-            {
-                log_info!(
-                    "[BT] rescue: task={} child '{}' already present at '{}'; dropping residue",
-                    &task_id[..task_id.len().min(8)],
-                    child_name_str,
-                    landed.display()
-                );
-                continue;
-            }
-            let final_child_name =
-                match dedup_name_in_dir(save_path, &child_name_str, claimed, false) {
-                    Ok(name) => name,
-                    Err(error) => {
-                        log_warn!(
-                            "[BT] rescue cannot choose destination name in {}: {}",
-                            save_path.display(),
-                            error
-                        );
-                        continue 'tasks;
-                    }
-                };
-            let dst = save_path.join(&final_child_name);
-
-            match move_path(&entry.path(), &dst) {
-                Ok(()) => {
-                    log_info!(
-                        "[BT] rescue: task={} moved child '{}' → '{}'",
-                        &task_id[..task_id.len().min(8)],
-                        entry.path().display(),
-                        dst.display()
-                    );
-                    if first_moved_name.is_none() {
-                        first_moved_name = Some(final_child_name);
-                    }
-                }
-                Err(e) => {
-                    all_moves_ok = false;
-                    log_info!(
-                        "[BT] rescue: task={} failed to move child '{}': {}",
-                        &task_id[..task_id.len().min(8)],
-                        entry.path().display(),
-                        e
-                    );
-                }
-            }
-        }
-
-        // 仅当所有子项都成功迁出才删除 staging 目录；否则保留,避免把迁移
-        // 失败(权限/跨盘/瞬时 I/O)的文件随目录一并删掉造成数据丢失——与
-        // fast path 及 bt_download_inner 的完成路径行为对齐,留待下次启动重试。
-        if all_moves_ok {
-            if let Err(error) = std::fs::remove_dir_all(&stage_dir)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                log_warn!(
-                    "[BT] staging residue cleanup failed for {}: {}",
-                    &stage_dir.display(),
-                    error
-                );
-            }
-        } else {
-            log_info!(
-                "[BT] rescue: task={} some children failed to move; \
-                 keeping staging dir for recovery: {}",
-                &task_id[..task_id.len().min(8)],
-                stage_dir.display()
-            );
-        }
-
-        if let Some(name) = first_moved_name {
-            updates.push((task_id.to_string(), name));
-        }
-    }
-
-    updates
 }
 
 /// Deduplicate a file or directory name inside `dir`.
@@ -3428,6 +3182,12 @@ struct CompletionMove {
 }
 
 impl CompletionMove {
+    fn delivery_version(path: &Path) -> std::io::Result<crate::file_hash::PersistentFileVersion> {
+        let file = fluxdown_storage_guard::open_regular(path)?;
+        fluxdown_storage_guard::single_identity(&file)?;
+        crate::file_hash::PersistentFileVersion::of(&file)
+    }
+
     fn flat_name(&self) -> std::io::Result<Cow<'_, str>> {
         Ok(self
             .dst
@@ -3714,7 +3474,7 @@ fn compute_completion_layout(
     });
     if is_multi_file_torrent && (all_selected || has_selected_subdir || !custom_name.is_empty()) {
         let final_top = match reuse_top {
-            Some(n) if !save_dir.join(n).exists() || save_dir.join(n).is_dir() => n.to_string(),
+            Some(n) if !save_dir.join(n).exists() => n.to_string(),
             _ => dedup_name_in_dir(save_dir, desired_container, claimed, allow_overwrite)?,
         };
         let dst_root = save_dir.join(&final_top);
@@ -3852,180 +3612,11 @@ fn compute_completion_layout(
     }))
 }
 
-/// Move a file or directory from `src` to `dst` — 零拷贝优先的三级降级链。
-///
-/// 1. `std::fs::rename`:同卷原子零拷贝。Windows 上目录内存在任何打开的
-///    子文件句柄时对**目录** rename 报 ACCESS_DENIED——librqbit 对种子内
-///    全部文件持句柄直到任务删除,`pause()` 只把 `File` 转移进
-///    `TorrentStatePaused` 而不关闭(BUG-BT-DIR-RENAME-2X),因此多文件
-///    种子的整目录 rename 在做种句柄存活期间必然失败。
-/// 2. 目录降级:递归**逐文件** rename——文件级 rename 对 FULL-share 句柄
-///    (Rust/librqbit 默认打开模式)免疫,仍是同卷零拷贝。性能参考:目录
-///    rename ~5ms;逐文件 ~0.1-0.5ms/个,5000 文件最坏 1-2s,典型种子
-///    (<100 文件)<50ms,仅降级路径消耗。
-/// 3. copy + remove 兜底:仅剩真正跨卷(EXDEV)等场景,逐文件发生于
-///    [`move_file`] 内,中途失败清理半成品 dst、保留 src 可重试。
-pub(crate) fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
-    move_path_with_file_replace(src, dst, false)
-}
-
-pub(crate) fn move_path_with_file_replace(
-    src: &Path,
-    dst: &Path,
-    replace_file: bool,
-) -> std::io::Result<()> {
-    if !src.is_dir() {
-        let mut budget = RETRY_SLEEP_BUDGET;
-        // 顶层文件 move 一律 noreplace(见 move_file doc):dedup 在完成锁内
-        // 保证 dst 空闲,此刻 dst 已被占只能是锁外写者(HTTP finalize/外部
-        // 程序)在 dedup 与 move 的间隙抢得——占位声明使本次 move 失败重试
-        // 换名,决不 REPLACE 覆盖对方产物。
-        return move_file(src, dst, &mut budget, replace_file);
-    }
-    // 防御(实测:Windows `rename(dir, existing_file)` 会静默吞掉该文件):
-    // dst 已存在且不是目录 → 不走目录 rename 快路径,直接报错让上层处理
-    // (compute_completion_layout 的哨兵类型校验通常已把这种情况引回
-    // fresh dedup,此处是最后防线)。
-    if dst.exists() && !dst.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "destination exists and is not a directory",
-        ));
-    }
-    if std::fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    let mut budget = RETRY_SLEEP_BUDGET;
-    move_dir_recursive(src, dst, &mut budget)?;
-    // 移空后清掉 src 残留骨架(空目录树);失败无害——完成路径的 staging
-    // 清理(带重试)与启动清理兜底。
-    if let Err(error) = std::fs::remove_dir_all(src)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        log_warn!(
-            "[BT] moved directory skeleton cleanup failed for {}: {}",
-            src.display(),
-            error
-        );
-    }
-    Ok(())
-}
-
-/// 单次 [`move_path`] 调用内所有瞬时锁(err 32/33)重试的总睡眠次数上限
-/// (250ms x 8 = 2s 封顶),防大种子 x AV 批量扫描时重试时间线性叠加。
+#[cfg(windows)]
 const RETRY_SLEEP_BUDGET: u32 = 8;
 /// 瞬时锁重试的单次退避间隔(对齐 staging 清理重试先例)。
+#[cfg(windows)]
 const RETRY_DELAY: Duration = Duration::from_millis(250);
-
-/// 移动单个文件:rename → 对 ERROR_SHARING_VIOLATION(32)/
-/// ERROR_LOCK_VIOLATION(33) 在预算内退避重试(第三方独占句柄如 AV 扫描,
-/// Rust 默认 FULL-share 句柄不触发)→ copy 兜底。
-///
-/// `replace` 语义:
-/// - `true`(容器 merge 子文件,经 [`move_dir_recursive`]):rename 为
-///   Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`,覆盖已存在 dst——
-///   重试幂等必需:上次尝试可能留下**截断的**半拷贝子文件,必须能盖写。
-///   dst 目录树属于本任务(哨兵复用校验 + create_dir_all 创建),无跨任务
-///   覆盖风险。
-/// - `false`(顶层文件 move):先以 `create_new(dst)` **原子占名**——两个
-///   写者(并发 HTTP finalize、另一 BT 完成)竞争同名时后到者得
-///   `AlreadyExists`,决不覆盖;成功后 rename/copy 覆盖的是**自己的**占位
-///   文件。占名失败向上传播,completion 标 ERROR,自动重试 fresh dedup
-///   换名,自愈。崩溃于占名与 rename 之间会遗留 0 字节占位孤儿(重试
-///   dedup 自动避开),属可接受的罕见崩溃残留。
-///
-/// copy 成功但 remove_file(src) 失败(实测:share=READ 无 DELETE 的第三方
-/// 句柄允许读、不允许删)→ 返回 Ok:dst 已是完整副本,任务目标达成;src
-/// 残留在 staging 内由 staging 清理(带重试)与启动清理移除——绝不能因
-/// "伪失败"把整次 completion 标 ERROR 触发无谓的重验重下。
-fn move_file(src: &Path, dst: &Path, budget: &mut u32, replace: bool) -> std::io::Result<()> {
-    if !replace {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst)
-            .map(drop)?;
-    }
-    let mut last_err;
-    loop {
-        match std::fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                // 错误码 32/33 = ERROR_SHARING_VIOLATION/ERROR_LOCK_VIOLATION,
-                // 是 Win32 专属语义;Unix 的 errno 32/33 是 EPIPE/EDOM(rename
-                // 不会返回,但 FUSE 等异常文件系统理论上可能),门控避免在
-                // Unix 上对不可恢复错误做无意义的 2s 退避。
-                #[cfg(windows)]
-                let transient = matches!(e.raw_os_error(), Some(32) | Some(33));
-                #[cfg(not(windows))]
-                let transient = false;
-                last_err = e;
-                if !transient || *budget == 0 {
-                    break;
-                }
-                *budget -= 1;
-                std::thread::sleep(RETRY_DELAY);
-            }
-        }
-    }
-    match std::fs::copy(src, dst) {
-        Ok(_) => {
-            if let Err(e) = std::fs::remove_file(src) {
-                log_info!(
-                    "[BT] move_file: copied but could not remove src '{}' ({}); leaving residue for staging cleanup",
-                    src.display(),
-                    e
-                );
-            }
-            Ok(())
-        }
-        Err(copy_err) => {
-            log_warn!(
-                "[BT] copy fallback failed for {} → {}: {}",
-                src.display(),
-                dst.display(),
-                copy_err
-            );
-            if let Err(error) = std::fs::remove_file(dst)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                log_warn!(
-                    "[BT] incomplete copy cleanup failed for {}: {}",
-                    dst.display(),
-                    error
-                );
-            }
-            Err(last_err) // 报更早的 rename 错误(根因)
-        }
-    }
-}
-
-/// 递归逐文件移动目录内容(merge 语义:dst 已存在目录 → 并入;实测
-/// create_dir_all 对已存在目录 Ok、对已存在同名文件 Err(AlreadyExists))。
-/// 单个子项失败**不中止兄弟项**(尽量多移,减少下一轮重试量),记录首个
-/// 错误于循环结束后返回——上层将本次 completion 标 ERROR 并保留重试。
-fn move_dir_recursive(src: &Path, dst: &Path, budget: &mut u32) -> std::io::Result<()> {
-    output::ensure_dir_sync(dst)?;
-    let mut first_err: Option<std::io::Error> = None;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let child_dst = dst.join(entry.file_name());
-        let result = match entry.file_type() {
-            Ok(t) if t.is_dir() => move_dir_recursive(&entry.path(), &child_dst, budget),
-            Ok(_) => move_file(&entry.path(), &child_dst, budget, true),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result
-            && first_err.is_none()
-        {
-            first_err = Some(e);
-        }
-    }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompletionMoveOutcome {
@@ -4035,11 +3626,7 @@ enum CompletionMoveOutcome {
 }
 
 fn remove_completion_src_residue(src: &Path) {
-    let result = if src.is_dir() {
-        std::fs::remove_dir_all(src)
-    } else {
-        std::fs::remove_file(src)
-    };
+    let result = std::fs::remove_file(src);
     if let Err(error) = result
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -4051,16 +3638,16 @@ fn remove_completion_src_residue(src: &Path) {
     }
 }
 
-fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.len() == expected_len)
-        .unwrap_or(false)
-}
-
-async fn record_completion_kind(db: &Db, id: &str, path: &Path) -> Result<(), DownloadError> {
-    let kind = tokio::fs::metadata(path).await?;
-    db.update_task_directory(id, kind.is_dir()).await?;
-    Ok(())
+pub(crate) struct TorrentCompletion<'a> {
+    pub batch: Option<(String, Option<String>)>,
+    pub directory: &'a str,
+    pub name: &'a str,
+    pub info_hash: String,
+    pub total: i64,
+    pub uploaded: i64,
+    pub revision: i64,
+    pub artifacts: Vec<String>,
+    pub members: Vec<(usize, PathBuf, crate::file_hash::PersistentFileVersion)>,
 }
 
 async fn completion_path_busy(db: &Db, path: &Path) -> bool {
@@ -4074,7 +3661,7 @@ async fn plan_completion_outputs(
     db: &Db,
     input: CompletionLayoutInput<'_>,
 ) -> Result<Option<PlannedCompletion>, DownloadError> {
-    use crate::download_manager::content_reuse::linked_path_in;
+    use crate::download_manager::content_reuse::protection::References;
 
     let _publication = db.lock_bt_publication().await?;
     let busy = |path: &Path| {
@@ -4101,12 +3688,15 @@ async fn plan_completion_outputs(
         return Err(busy(input.stage_dir));
     }
 
-    let links = db.reused_file_paths().await?;
-    if linked_path_in(&links, input.stage_dir, &[]).await {
+    let links = References::load(db).await?;
+    if links.check(input.stage_dir, &[]).await? {
         return Err(linked(input.stage_dir));
     }
     let mut claimed = Cow::Borrowed(input.claimed);
     let mut reuse_top = input.reuse_top;
+    // An unresolved protected ancestor can block every generated leaf.
+    // Bound re-planning independently of the filesystem's numbered candidates.
+    let mut replans = 0;
     let layout = loop {
         let Some(layout) = compute_completion_layout(CompletionLayoutInput {
             claimed: &claimed,
@@ -4121,9 +3711,7 @@ async fn plan_completion_outputs(
         }
         let mut retry = false;
         for item in &layout.moves {
-            if completion_path_busy(db, &item.dst).await
-                || linked_path_in(&links, &item.dst, &[]).await
-            {
+            if completion_path_busy(db, &item.dst).await || links.check(&item.dst, &[]).await? {
                 if input
                     .reuse_flat
                     .is_some_and(|paths| paths.contains_key(&item.src))
@@ -4140,6 +3728,10 @@ async fn plan_completion_outputs(
         if !retry {
             break layout;
         }
+        replans += 1;
+        if replans > 32 {
+            return Err(busy(input.save_dir));
+        }
         reuse_top = None;
     };
 
@@ -4151,7 +3743,7 @@ async fn plan_completion_outputs(
             return Err(busy(&top));
         }
         if input.allow_overwrite && top.is_file() {
-            if linked_path_in(&links, &top, &[]).await {
+            if links.check(&top, &[]).await? {
                 return Err(linked(&top));
             }
             overwrite_dsts.insert(top.clone());
@@ -4166,7 +3758,7 @@ async fn plan_completion_outputs(
         if item.src.exists() {
             if layout.task_owned_container
                 && (input.allow_overwrite || input.reuse_top.is_some())
-                && linked_path_in(&links, &item.dst, &[]).await
+                && links.check(&item.dst, &[]).await?
             {
                 return Err(linked(&item.dst));
             }
@@ -5080,18 +4672,13 @@ impl FlatStagePurge {
         &self,
         stage_dir: &Path,
         anchor: Option<&(PathBuf, [u8; 16])>,
-        finishing: bool,
     ) -> std::io::Result<()> {
         self.verify(stage_dir, anchor)?;
         if !self.link {
             let (path, _) = anchor.ok_or(std::io::ErrorKind::InvalidData)?;
-            if finishing {
-                // A surviving anchor may refresh a receipt after remount,
-                // but it cannot authorize a second recursive purge.
-                FlatCompletionPaths::verify_stage_anchor_only(stage_dir, path)?;
-            } else {
-                FlatCompletionPaths::purge_stage_contents(stage_dir, Some(path))?;
-            }
+            // The ledger already retired its selected members. Foreign names
+            // block retirement, even on first use of a live directory anchor.
+            FlatCompletionPaths::verify_stage_anchor_only(stage_dir, path)?;
             self.verify(stage_dir, anchor)?;
         }
         Ok(())
@@ -5925,7 +5512,13 @@ impl FlatCompletionPaths {
         task_id: &str,
         save_dir: &str,
         disposition: FlatDeletionDisposition,
+        window: crate::download_manager::cleanup_permit::Window,
+        slot: Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(), DownloadError> {
+        if !crate::naming::is_safe_filename_component(task_id) {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        let owner = db.replacement_guard().await?;
         let runtime = tokio::runtime::Handle::current();
         let db = db.clone();
         let stage_dir = bt_stage_dir(save_dir, task_id);
@@ -5934,7 +5527,11 @@ impl FlatCompletionPaths {
         tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
             let mut registered_output = None;
-            self.delete_flat_files(&save_dir, &stage_dir, disposition, |paths| {
+            let _slot = slot;
+            let authorize = |path: &Path| window.verify(&owner, path);
+            authorize(&stage_dir)?;
+            self.delete_guarded(&save_dir, &stage_dir, disposition, &authorize, |paths| {
+                window.check()?;
                 let json = paths.encode().map_err(std::io::Error::other)?;
                 #[cfg(windows)]
                 if let Some(retired) = paths
@@ -5962,11 +5559,12 @@ impl FlatCompletionPaths {
                         )
                         .map_err(std::io::Error::other)?;
                     registered_output = Some(retired.token);
-                    return Ok(());
+                    return authorize(&stage_dir);
                 }
                 runtime
                     .block_on(db.set_config_durable(&journal_key, &json))
-                    .map_err(std::io::Error::other)
+                    .map_err(std::io::Error::other)?;
+                authorize(&stage_dir)
             })
         })
         .await
@@ -5974,11 +5572,35 @@ impl FlatCompletionPaths {
         Ok(())
     }
 
+    #[cfg(test)]
     fn delete_flat_files(
+        self,
+        save_dir: &Path,
+        stage_dir: &Path,
+        disposition: FlatDeletionDisposition,
+        save: impl FnMut(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let root = FlatMoveDir::read(save_dir)?;
+        self.delete_guarded(
+            save_dir,
+            stage_dir,
+            disposition,
+            &|path| {
+                if !path.starts_with(save_dir) || FlatMoveDir::read(save_dir)? != root {
+                    return Err(flat_publication_waiting());
+                }
+                Ok(())
+            },
+            save,
+        )
+    }
+
+    fn delete_guarded(
         mut self,
         save_dir: &Path,
         stage_dir: &Path,
         disposition: FlatDeletionDisposition,
+        authorize: &dyn Fn(&Path) -> std::io::Result<()>,
         mut save: impl FnMut(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if self.relocation.is_some() || self.move_batch.is_some() {
@@ -6106,11 +5728,16 @@ impl FlatCompletionPaths {
                 if let Some((path, stamp)) =
                     self.deletion_output(save_dir, stage_dir, &name, direct_remounted)?
                 {
+                    authorize(&path)?;
                     #[cfg(windows)]
                     if let Some(parent) = &output_parent {
+                        // NTFS retires the exact pinned entry, not the underlying
+                        // object or another hard link. No path unlink fallback.
                         self.retire_output(parent, name, &stamp, &mut save)?;
                         continue;
                     }
+                    let file = fluxdown_storage_guard::open_regular(&path)?;
+                    fluxdown_storage_guard::verify_lock(&file, &path)?;
                     remove_flat_deletion_output(&path, &stamp)?;
                 }
             }
@@ -6122,9 +5749,18 @@ impl FlatCompletionPaths {
         }
         for pending in self.private_publications.values() {
             if pending.source.is_none() {
+                authorize(&pending.path(save_dir, stage_dir))?;
                 cleanup_private_publication(pending, save_dir, stage_dir)?;
             }
         }
+        if !finishing
+            && has_stage_witness
+            && (matches!(&stage_cleanup, FlatStageCleanup::Unanchored)
+                || matches!(&stage_cleanup, FlatStageCleanup::Witnessed { purge, .. } if !purge.link))
+        {
+            self.remove_stage_members(save_dir, stage_dir, authorize)?;
+        }
+        authorize(stage_dir)?;
         #[cfg(windows)]
         let sync_parent = match fallback {
             Some((directory, volume)) => {
@@ -6271,12 +5907,8 @@ impl FlatCompletionPaths {
         save: impl FnOnce(&Self) -> std::io::Result<()>,
         sync_parent: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let finishing = self.stage_purge.is_some();
         match cleanup {
-            FlatStageCleanup::Unanchored => match std::fs::remove_dir_all(stage_dir) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            },
+            FlatStageCleanup::Unanchored => std::fs::remove_dir(stage_dir),
             FlatStageCleanup::Absent => Ok(()),
             FlatStageCleanup::Retiring => Err(std::io::ErrorKind::Unsupported.into()),
             FlatStageCleanup::Empty(directory) => {
@@ -6298,7 +5930,7 @@ impl FlatCompletionPaths {
                 if FlatMoveDir::read(save_dir)? != save_directory {
                     return Err(flat_publication_waiting());
                 }
-                purge.prepare_contents(stage_dir, anchor, finishing)?;
+                purge.prepare_contents(stage_dir, anchor)?;
                 self.stage_purge = Some(purge);
                 // Retry the journal barrier before dropping any witness.
                 save(self)?;
@@ -6378,8 +6010,8 @@ impl FlatCompletionPaths {
             }
             FlatStageCleanup::Unanchored => {
                 let (file, link, entry) = open_stage()?;
-                if !link {
-                    Self::purge_stage_contents(&stage, None)?;
+                if link || std::fs::read_dir(&stage)?.next().transpose()?.is_some() {
+                    return Err(flat_publication_waiting());
                 }
                 let purge = FlatStagePurge::new(entry.clone(), &parent, link);
                 (file, entry, purge, None)
@@ -6412,7 +6044,7 @@ impl FlatCompletionPaths {
                         Ok::<_, std::io::Error>((stage.join(name), *token))
                     })
                     .transpose()?;
-                purge.prepare_contents(&stage, anchor.as_ref(), self.stage_purge.is_some())?;
+                purge.prepare_contents(&stage, anchor.as_ref())?;
                 (file, entry, purge, if link { None } else { anchors })
             }
         };
@@ -6512,31 +6144,51 @@ impl FlatCompletionPaths {
         })
     }
 
-    fn purge_stage_contents(stage_dir: &Path, anchor: Option<&Path>) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(stage_dir)? {
-            let entry = entry?;
-            if anchor.is_some_and(|path| Self::is_stage_anchor(&entry, path)) {
+    fn remove_stage_members(
+        &self,
+        save_dir: &Path,
+        stage: &Path,
+        authorize: &dyn Fn(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut entries = HashSet::new();
+        for pending in self.private_publications.values() {
+            if let Some(source) = &pending.source {
+                pending.verify_delete_bindings(save_dir, stage)?;
+                entries.insert(stage.join(source));
+                entries.insert(pending.path(save_dir, stage));
+            }
+        }
+        for (relative, name) in &self.names {
+            if !torrent_relative_path_is_safe(relative, cfg!(windows)) {
+                return Err(flat_publication_waiting());
+            }
+            let path = stage.join(relative);
+            if let Some(stamp) = self.publishing.get(name)
+                && let Some(current) = FlatFileStamp::read(&path)?
+                && stamp.same_file(&current)
+            {
+                entries.insert(path);
+            }
+        }
+        for path in entries {
+            if flat_path_missing(&path)? {
                 continue;
             }
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            let is_dir = file_type.is_dir();
-            #[cfg(windows)]
-            let is_dir = {
-                use std::os::windows::fs::FileTypeExt as _;
-                is_dir || file_type.is_symlink_dir()
-            };
-            if is_dir {
-                std::fs::remove_dir_all(path)?;
-            } else {
-                std::fs::remove_file(path)?;
+            authorize(&path)?;
+            let file = fluxdown_storage_guard::open_regular(&path)?;
+            fluxdown_storage_guard::verify_lock(&file, &path)?;
+            std::fs::remove_file(&path)?;
+            let parent = flat_path_parent(&path)?;
+            sync_flat_move_dir(parent)?;
+            for dir in parent.ancestors().take_while(|dir| *dir != stage) {
+                authorize(dir)?;
+                match std::fs::remove_dir(dir) {
+                    Ok(()) => sync_flat_move_dir(flat_path_parent(dir)?)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
+                    Err(error) => return Err(error),
+                }
             }
         }
-        if let Some(anchor) = anchor {
-            Self::verify_stage_anchor_only(stage_dir, anchor)?;
-        }
-        #[cfg(unix)]
-        sync_flat_move_dir(stage_dir)?;
         Ok(())
     }
 
@@ -7541,6 +7193,43 @@ impl FlatCompletionPaths {
         );
     }
 
+    pub(crate) fn staged_names(&self, stage: &Path) -> std::io::Result<Vec<PathBuf>> {
+        let mut paths = Vec::with_capacity(self.names.len());
+        for path in self.names.keys() {
+            if path.file_name() != Some(path.as_os_str())
+                || !path
+                    .to_str()
+                    .is_some_and(crate::naming::is_safe_filename_component)
+            {
+                return Err(flat_publication_waiting());
+            }
+            paths.push(stage.join(path));
+        }
+        paths.sort_unstable();
+        Ok(paths)
+    }
+
+    pub(crate) fn rebind_moved_files(
+        &mut self,
+        directory: &Path,
+        files: &[(PathBuf, crate::file_hash::PersistentFileVersion)],
+    ) -> std::io::Result<()> {
+        self.published_files.clear();
+        for (path, version) in files {
+            if path.parent() != Some(Path::new("")) {
+                continue;
+            }
+            let name = path.to_str().ok_or_else(flat_publication_waiting)?;
+            let file = fluxdown_storage_guard::open_regular(&directory.join(path))?;
+            if crate::file_hash::PersistentFileVersion::of(&file)? != *version {
+                return Err(flat_publication_waiting());
+            }
+            self.published_files
+                .insert(name.to_owned(), FlatFileStamp::from_file(&file)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn moved_names(&self, save_dir: &Path) -> std::io::Result<Vec<String>> {
         let mut names = Vec::new();
         for name in self.published_files.keys() {
@@ -8162,57 +7851,6 @@ fn copy_flat_private(src: &Path, path: &Path) -> std::io::Result<()> {
     copy.sync_all()
 }
 
-fn move_completion_item(
-    src: &Path,
-    dst: &Path,
-    expected_len: u64,
-    retrying_completion: bool,
-    task_owned_container: bool,
-    dst_verified: bool,
-) -> std::io::Result<CompletionMoveOutcome> {
-    if !src.exists() {
-        return if retrying_completion
-            && dst_verified
-            && dst.exists()
-            && path_has_expected_file_len(dst, expected_len)
-        {
-            Ok(CompletionMoveOutcome::PriorSuccess)
-        } else {
-            Ok(CompletionMoveOutcome::MissingSource)
-        };
-    }
-
-    if retrying_completion
-        && task_owned_container
-        && dst_verified
-        && dst.exists()
-        && path_has_expected_file_len(dst, expected_len)
-    {
-        remove_completion_src_residue(src);
-        return Ok(CompletionMoveOutcome::PriorSuccess);
-    }
-
-    if !path_has_expected_file_len(src, expected_len) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "staged source length mismatch: expected {} bytes",
-                expected_len
-            ),
-        ));
-    }
-
-    if let Some(parent) = dst.parent() {
-        output::ensure_dir_sync(parent)?;
-    }
-    if retrying_completion && task_owned_container && dst.exists() {
-        move_path_with_file_replace(src, dst, true)?;
-    } else {
-        move_path(src, dst)?;
-    }
-    Ok(CompletionMoveOutcome::Moved)
-}
-
 const STATUS_PREPARING: i32 = 5;
 
 /// Number of virtual segments for single-file BT progress visualization.
@@ -8516,6 +8154,13 @@ fn build_piece_scatter_segments(
     segs
 }
 
+// A reclaimed handle can still expose the previous run's cumulative payload.
+// Missing live snapshots are not observations; a reset starts a new window.
+fn fetched_delta(previous: &mut Option<u64>, current: u64) -> usize {
+    let old = previous.replace(current).unwrap_or(current);
+    usize::try_from(current.checked_sub(old).unwrap_or(current)).unwrap_or(usize::MAX)
+}
+
 /// Tracks user-facing BT progress bytes across polls in a download session.
 ///
 /// `librqbit`'s `fetched_bytes` is a monotonic cumulative counter of all wire
@@ -8765,8 +8410,12 @@ pub(crate) fn verify_pieces_core<C: PieceCheck>(
         }
 
         if !required
-            || spans.iter().any(|&(fi, _, _)| {
-                fi.is_some_and(|fi| matches!(files[fi].source, VerifySource::Unavailable))
+            || spans.iter().any(|&(fi, offset, len)| {
+                fi.is_some_and(|fi| match &files[fi].source {
+                    VerifySource::Unavailable => true,
+                    VerifySource::Sidecar(reader) => !reader.covers(fi, offset, len),
+                    VerifySource::File(_) | VerifySource::Zeros => false,
+                })
             })
         {
             outcome.skipped += 1;
@@ -9232,7 +8881,7 @@ fn accepted_custom_name(raw: Option<&str>) -> Option<String> {
 /// A failed selection save must not leave a handle eligible for Path R resume.
 /// Preserve the DB error at the caller; teardown failures are secondary diagnostics.
 async fn discard_failed_bt_selection(shared_bt: &SharedBtSession, task_id: &str) {
-    if let Err(error) = shared_bt.delete_task(task_id, false).await {
+    if let Err(error) = shared_bt.detach_task(task_id).await {
         crate::logger::report_error("BT", "discard handle after selection save failure", &error);
         // With delete_files=false, librqbit's only deletion error is an
         // already-absent session entry (for example a concurrent delete).
@@ -9246,7 +8895,6 @@ async fn discard_failed_bt_selection(shared_bt: &SharedBtSession, task_id: &str)
         shared_bt.pending_pauses.lock().await.remove(task_id);
         shared_bt.fastresume_tainted.lock().await.remove(task_id);
         shared_bt.verified_staging.lock().await.remove(task_id);
-        crate::bt_partfile::remove_sidecar(&shared_bt.parts_sidecar_path(task_id));
     }
 }
 /// `bt_download_inner` 的正常退出。错误仍走 `Err`。
@@ -9381,35 +9029,15 @@ pub(crate) async fn ensure_save_dir(dir: &Path) -> Result<(), DownloadError> {
     Ok(())
 }
 
-async fn remove_stage_dir(stage: PathBuf, task_id: &str) {
-    let tid = task_id.to_owned();
-    if let Err(join_error) = tokio::task::spawn_blocking(move || {
-        if let Err(error) = std::fs::remove_dir_all(&stage)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            log_warn!(
-                "[BT] task={} old staging cleanup failed: {error}",
-                short_id(&tid)
-            );
-        }
-    })
-    .await
-    {
-        if join_error.is_cancelled() {
-            tracing::debug!("BT staging cleanup cancelled during runtime shutdown");
-        } else {
-            log_error!("[BT] staging cleanup task panicked: {join_error}");
-        }
-    }
-}
-
 async fn cleanup_empty_stage(save_dir: &str, task_id: &str) {
     let stage = bt_stage_dir(save_dir, task_id);
     let tid = task_id.to_owned();
     if let Err(join_error) = tokio::task::spawn_blocking(move || {
-        if !stage_dir_has_real_data(&stage)
-            && let Err(error) = std::fs::remove_dir_all(&stage)
-            && error.kind() != std::io::ErrorKind::NotFound
+        if let Err(error) = std::fs::remove_dir(&stage)
+            && !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            )
         {
             log_warn!(
                 "[BT] task={} empty staging cleanup failed: {error}",
@@ -9444,15 +9072,12 @@ async fn drop_session_for_relocate(
     task_id: &str,
     info_hash: Option<&str>,
 ) -> Result<(), DownloadError> {
-    if let Err(error) = shared_bt.delete_task(task_id, true).await {
+    if let Err(error) = shared_bt.detach_task(task_id).await {
         discard_failed_bt_selection(shared_bt, task_id).await;
         return Err(error);
     }
-    if shared_bt.take_pending_delete(task_id).await.is_some() {
-        tracing::debug!(
-            task_id,
-            "cleared pending delete before save directory change"
-        );
+    if shared_bt.pending_deletes.lock().await.contains(task_id) {
+        return Err(DownloadError::Cancelled);
     }
     let Some(hash) = info_hash else {
         return Ok(());
@@ -9472,8 +9097,11 @@ async fn drop_session_for_relocate(
                 "cannot change save directory: torrent is already managed by task {owner}"
             )));
         }
-        // 无主条目可能是别的任务尚未登记的 add。只摘会话，不删它的文件；
-        // 本任务的旧 staging 由 remove_stage_dir 清。
+        if owner.is_none() {
+            return Err(DownloadError::Other(
+                "torrent ownership is not confirmed".into(),
+            ));
+        }
         session.delete(id.into(), false).await.map_err(|error| {
             DownloadError::Other(format!(
                 "failed to drop previous torrent before save directory change: {error:#}"
@@ -9484,50 +9112,20 @@ async fn drop_session_for_relocate(
     Ok(())
 }
 
-/// 落库新目录与选择。选择写入失败时把目录改回，避免半迁状态。
-async fn persist_relocated_selection(
-    db: &Db,
-    task_id: &str,
-    current_dir: &str,
-    new_dir: &str,
-    file_name: &str,
-    indices: &[i32],
-    file_count: usize,
-) -> Result<Vec<i32>, DownloadError> {
-    let valid: Vec<i32> = indices
-        .iter()
-        .copied()
-        .filter(|&index| index >= 0)
-        .collect();
-    let is_all = valid.is_empty() || (file_count > 0 && valid.len() >= file_count);
-    let indices_to_save: &[i32] = if is_all { &[] } else { &valid };
-    db.set_task_location(task_id, new_dir, file_name).await?;
-    if let Err(error) = db
-        .save_bt_selected_files(task_id, indices_to_save, is_all)
-        .await
-    {
-        if let Err(revert) = db.set_task_location(task_id, current_dir, file_name).await {
-            crate::logger::report_error(
-                "BT",
-                "revert save directory after selection save failure",
-                &revert,
-            );
-        }
-        return Err(error.into());
+fn dialog_selection(indices: &[i32], file_count: usize) -> String {
+    if indices.is_empty() || indices.len() == file_count {
+        "all".to_owned()
+    } else {
+        indices
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
     }
-    log_info!(
-        "[BT] task={} persisted relocated selection ({}/{} files, is_all={}) at {}",
-        short_id(task_id),
-        valid.len(),
-        file_count,
-        is_all,
-        new_dir
-    );
-    Ok(if is_all { Vec::new() } else { valid })
 }
 
-/// Path B 选择窗改了保存目录：停掉对话框暂停之后由调用方置 KEEP，这里删会话与旧
-/// staging、落库，并返回 [`BtInnerExit::Relocate`] 让外层在新目录重跑且不再弹窗。
+/// Disconnect the paused writer, then commit the answer and location together.
+/// A staging directory alone confers no authority over its contents.
 #[allow(
     clippy::too_many_arguments,
     reason = "relocation needs the live session, selection and cancellation together"
@@ -9538,6 +9136,7 @@ async fn relocate_bt_save_dir(
     requested_dir: &str,
     indices: &[i32],
     file_count: usize,
+    custom_name: Option<&str>,
     db: &Db,
     sink: &dyn EventSink,
     shared_bt: &SharedBtSession,
@@ -9550,14 +9149,6 @@ async fn relocate_bt_save_dir(
     if cancelled.load(Ordering::SeqCst) {
         return Err(DownloadError::Cancelled);
     }
-    let file_name = match db.load_task_by_id(task_id).await? {
-        Some(task) => task.file_name,
-        None => {
-            return Err(DownloadError::Other(
-                "task disappeared before save directory change".into(),
-            ));
-        }
-    };
     let stage = bt_stage_dir(current_dir, task_id);
     if save_dir_inside_stage(Path::new(&new_dir), &stage) {
         return Err(DownloadError::Other(format!(
@@ -9580,18 +9171,16 @@ async fn relocate_bt_save_dir(
     if cancelled.load(Ordering::SeqCst) {
         return Err(DownloadError::Cancelled);
     }
-    let restart_indices = persist_relocated_selection(
-        db,
-        task_id,
-        current_dir,
-        &new_dir,
-        &file_name,
-        indices,
-        file_count,
-    )
-    .await?;
+    let selection = dialog_selection(indices, file_count);
+    db.confirm_bt_dialog(task_id, current_dir, &new_dir, &selection, custom_name)
+        .await?;
+    let restart_indices = if selection == "all" {
+        Vec::new()
+    } else {
+        indices.to_vec()
+    };
     publish_bt_location(db, sink, task_id).await;
-    remove_stage_dir(bt_stage_dir(current_dir, task_id), task_id).await;
+    cleanup_empty_stage(current_dir, task_id).await;
     if cancelled.load(Ordering::SeqCst) {
         // 位置与选择已落库。恢复走 Path A/S，不在取消态下开跑。
         return Err(DownloadError::Cancelled);
@@ -9601,6 +9190,27 @@ async fn relocate_bt_save_dir(
         indices: restart_indices,
         torrent_source,
     })
+}
+
+// 取消通知只中断磁链解析。已进入会话的 add 必须等到归还，不能让旧任务
+// 在下一次运行清除 pending 意图后才登记句柄。AlreadyManaged 从未授予处置权。
+async fn drain_interrupted_add(
+    add: tokio::task::JoinHandle<anyhow::Result<AddTorrentResponse>>,
+    abort: &tokio::sync::Notify,
+    magnet: bool,
+) -> Result<Option<BtHandle>, DownloadError> {
+    if magnet {
+        abort.notify_one();
+    }
+    match add.await {
+        Ok(Ok(AddTorrentResponse::Added(_, handle))) => Ok(Some(handle)),
+        Ok(Ok(_)) => Ok(None),
+        Ok(Err(error)) => {
+            log_info!("[BT] interrupted add ended: {error:#}");
+            Ok(None)
+        }
+        Err(error) => Err(DownloadError::Other(format!("BT add task failed: {error}"))),
+    }
 }
 
 /// 同 info-hash 的会话残留若还写着旧目录，删掉再按当前 staging 重加。
@@ -9663,22 +9273,16 @@ async fn readd_if_output_folder_mismatch(
     let started = Instant::now();
     let mut add_handle = add_handle;
     let response = loop {
-        if cancelled.load(Ordering::SeqCst) {
-            add_abort.notify_one();
-            // 加种子字节几乎瞬时完成、无法中止：abort 到达前已加进会话的条目不在册也没暂停，
-            // 会在后台继续下载。等 add 收尾，已加上的摘掉（保留数据，恢复时重新 add 并初检）。
-            if let Ok(Ok(AddTorrentResponse::Added(id, _))) = add_handle.await
-                && let Err(error) = session.delete(id.into(), false).await
-            {
-                log_warn!(
-                    "[BT] task={} cancelled re-add left a session entry: {error:#}",
-                    short_id(task_id)
-                );
+        let stopping = cancelled.load(Ordering::SeqCst);
+        if stopping || (is_magnet && started.elapsed() >= MAGNET_METADATA_TIMEOUT) {
+            if let Some(added) = drain_interrupted_add(add_handle, &add_abort, is_magnet).await? {
+                shared_bt.register_torrent_id(added.id(), task_id).await;
+                shared_bt.store_handle(task_id, added).await;
+                shared_bt.detach_task(task_id).await?;
             }
-            return Err(DownloadError::Cancelled);
-        }
-        if is_magnet && started.elapsed() >= MAGNET_METADATA_TIMEOUT {
-            add_abort.notify_one();
+            if stopping {
+                return Err(DownloadError::Cancelled);
+            }
             return Err(DownloadError::Other(format!(
                 "magnet metadata resolution took too long ({}s) — no peers/DHT response; check trackers or network",
                 MAGNET_METADATA_TIMEOUT.as_secs()
@@ -9780,6 +9384,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     // Otherwise add a new torrent to the session.
     // -----------------------------------------------------------------------
 
+    let mut previous_fetched = None;
     let handle = if let Some(h) = existing_handle {
         log_info!(
             "[BT] task={} reusing existing handle (resume)",
@@ -9838,16 +9443,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         short_id(&owner),
                         tid
                     );
-                    // 预建的 staging 目录是空壳，直接清掉。
-                    if let Err(error) = std::fs::remove_dir_all(&stage_dir)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        log_warn!(
-                            "[BT] staging residue cleanup failed for {}: {}",
-                            &stage_dir.display(),
-                            error
-                        );
-                    }
+                    cleanup_empty_stage(&save_dir, &task_id).await;
                     return Err(mark_duplicate_torrent(&db, &task_id, &owner).await);
                 }
             }
@@ -9917,35 +9513,14 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     return Err(anyhow::anyhow!("BT add aborted before metadata resolved"));
                 }
             };
-            // If delete_task was called while we were waiting for metadata
-            // (handle not yet in `handles`, run_bt_download already returned
-            // Err(Cancelled)), apply the pending delete now that we have the
-            // torrent ID.  This prevents orphaned files from magnets whose
-            // DHT metadata resolved after the user deleted the task.
-            //
-            // TOCTOU note: `bt_download_inner`'s main loop stores the handle in
-            // `handles` only on the success path; on a cancel it returns early
-            // *before* `store_handle`.  Meanwhile `delete_task` (download_manager)
-            // removes-from-`handles` (a miss, since not yet stored) and then
-            // `register_pending_delete`.  If this detached task only checked
-            // `take_pending_delete` once and that check raced *ahead* of the
-            // `register_pending_delete`, the pending entry would never be
-            // consumed and the torrent would leak in the librqbit session.
-            //
-            // To close the window we register the handle here and re-check the
-            // pending-delete map afterwards (double-checked consumption):
-            //   1. take_pending_delete → if set, delete now (no need to store).
-            //   2. else store_handle, then take_pending_delete *again*; if a
-            //      delete arrived in between, delete now and drop the handle.
-            // Because `delete_task` writes the pending entry *after* its
-            // handles-miss, at least one of the two checks (or `delete_task`'s
-            // own handle lookup, once stored) always observes the delete.
+            // 删除可能落在登记前或登记期间。两次检查之间发布句柄，
+            // 调用方等本作业完成才归还当前运行。
             if let Ok(ref resp) = result {
                 match resp {
                     AddTorrentResponse::Added(id, handle) => {
                         let id = *id;
                         let handle = handle.clone();
-                        if let Some(del_files) = shared_bt_for_add
+                        if shared_bt_for_add
                             .take_pending_delete(&task_id_for_add)
                             .await
                         {
@@ -9956,17 +9531,15 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             shared_bt_for_add
                                 .store_handle(&task_id_for_add, handle)
                                 .await;
-                            if let Err(error) = shared_bt_for_add
-                                .delete_task(&task_id_for_add, del_files)
-                                .await
+                            if let Err(error) =
+                                shared_bt_for_add.detach_task(&task_id_for_add).await
                             {
                                 log_error!("[BT] pending delete failed after add: {}", error);
                                 return Err(anyhow::Error::new(error));
                             }
                             log_info!(
-                                "[BT] task={} pending delete applied after add_torrent (delete_files={})",
-                                short_id(&task_id_for_add),
-                                del_files
+                                "[BT] task={} detached after add_torrent",
+                                short_id(&task_id_for_add)
                             );
                         } else {
                             // No delete yet — publish the handle so pause/resume/
@@ -9980,16 +9553,15 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             shared_bt_for_add
                                 .store_handle(&task_id_for_add, handle)
                                 .await;
-                            if let Some(del_files) = shared_bt_for_add
+                            if shared_bt_for_add
                                 .take_pending_delete(&task_id_for_add)
                                 .await
                             {
                                 // A delete arrived between the two checks; consume
                                 // it and remove the handle we just stored
                                 // (delete_task also unregisters the torrent_id).
-                                if let Err(error) = shared_bt_for_add
-                                    .delete_task(&task_id_for_add, del_files)
-                                    .await
+                                if let Err(error) =
+                                    shared_bt_for_add.detach_task(&task_id_for_add).await
                                 {
                                     log_error!(
                                         "[BT] pending delete failed after handle publication: {}",
@@ -9998,9 +9570,8 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     return Err(anyhow::Error::new(error));
                                 }
                                 log_info!(
-                                    "[BT] task={} pending delete applied on re-check after store_handle (delete_files={})",
-                                    short_id(&task_id_for_add),
-                                    del_files
+                                    "[BT] task={} detached after store_handle",
+                                    short_id(&task_id_for_add)
                                 );
                             } else {
                                 // 元数据窗口内的暂停意图：add 完成后补执行，保留已暂停句柄。
@@ -10010,39 +9581,32 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             }
                         }
                     }
-                    AddTorrentResponse::AlreadyManaged(id, _handle) => {
-                        // The torrent is owned by another task.  We must NOT
-                        // store its handle under our task_id, nor unconditionally
-                        // delete it (that would clobber the real owner).  Only
-                        // consume a pending delete if this very task owns the
-                        // torrent_id mapping — otherwise leave it to the owner.
-                        if let Some(del_files) = shared_bt_for_add
+                    // Never detach another task's torrent on a late delete.
+                    AddTorrentResponse::AlreadyManaged(id, _handle)
+                        if shared_bt_for_add
                             .take_pending_delete(&task_id_for_add)
-                            .await
-                        {
-                            let owner = shared_bt_for_add.task_for_torrent(*id).await;
-                            if owner.as_deref() == Some(task_id_for_add.as_str()) {
-                                if let Err(error) = shared_bt_for_add
-                                    .delete_task(&task_id_for_add, del_files)
-                                    .await
-                                {
-                                    log_error!(
-                                        "[BT] pending delete of owned torrent failed: {}",
-                                        error
-                                    );
-                                    return Err(anyhow::Error::new(error));
-                                }
-                                log_info!(
-                                    "[BT] task={} pending delete applied (already-managed, owned by us, delete_files={})",
-                                    short_id(&task_id_for_add),
-                                    del_files
+                            .await =>
+                    {
+                        let owner = shared_bt_for_add.task_for_torrent(*id).await;
+                        if owner.as_deref() == Some(task_id_for_add.as_str()) {
+                            if let Err(error) =
+                                shared_bt_for_add.detach_task(&task_id_for_add).await
+                            {
+                                log_error!(
+                                    "[BT] pending delete of owned torrent failed: {}",
+                                    error
                                 );
-                            } else {
-                                log_info!(
-                                    "[BT] task={} pending delete skipped — torrent owned by another task",
-                                    short_id(&task_id_for_add)
-                                );
+                                return Err(anyhow::Error::new(error));
                             }
+                            log_info!(
+                                "[BT] task={} detached already-managed torrent",
+                                short_id(&task_id_for_add)
+                            );
+                        } else {
+                            log_info!(
+                                "[BT] task={} pending delete skipped — torrent owned by another task",
+                                short_id(&task_id_for_add)
+                            );
                         }
                     }
                     _ => {}
@@ -10056,33 +9620,22 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         let mut add_handle = add_handle;
         let is_magnet_source = torrent_source.is_magnet();
         let add_started = Instant::now();
+        let mut receiver_closed = false;
         let h = loop {
-            if cancelled.load(Ordering::SeqCst) {
-                if is_magnet_source {
-                    // 磁力仍在元数据阶段：会话里没有该种子，直接中止 add。
-                    // 已返回的 add 由其闭包内的 pending delete / pending pause 处理。
-                    add_abort.notify_one();
-                } else {
-                    // .torrent 的 add 近乎瞬时且不可中止：登记暂停意图，让闭包
-                    // 在 add 完成后按暂停处理，避免幽灵下载。
-                    shared_bt.pause_task(&task_id).await?;
+            let stopping = receiver_closed || cancelled.load(Ordering::SeqCst);
+            if stopping || (is_magnet_source && add_started.elapsed() >= MAGNET_METADATA_TIMEOUT) {
+                if let Some(added) =
+                    drain_interrupted_add(add_handle, &add_abort, is_magnet_source).await?
+                    && shared_bt
+                        .cached_handle(&task_id)
+                        .await
+                        .is_some_and(|current| Arc::ptr_eq(&current, &added))
+                {
+                    shared_bt.pause_handle(&task_id, added).await?;
                 }
-                drop(add_handle);
-                return Err(DownloadError::Cancelled);
-            }
-
-            // Magnet metadata resolution timeout (#379).  Detach the add task
-            // (same rationale as the cancel path above) and register a
-            // pending delete so the torrent is removed from the session if
-            // metadata ever resolves later.  The error message deliberately
-            // avoids `is_retriable_error` keywords ("timeout"/"timed out") —
-            // auto-retrying a dead magnet would just burn another 5 minutes
-            // and pop the file-selection dialog at an unexpected moment.
-            if is_magnet_source && add_started.elapsed() >= MAGNET_METADATA_TIMEOUT {
-                // 元数据阶段 add_torrent 尚未把种子放进会话，直接中止即可，
-                // 不留永不结束的后台 add（会让 inflight_adds 钉住会话释放）。
-                add_abort.notify_one();
-                drop(add_handle);
+                if stopping {
+                    return Err(DownloadError::Cancelled);
+                }
                 let msg = format!(
                     "magnet metadata resolution took too long ({}s) — no peers/DHT response; check trackers or network",
                     MAGNET_METADATA_TIMEOUT.as_secs()
@@ -10119,7 +9672,13 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     let h = match resp {
                         AddTorrentResponse::Added(_id, handle) => {
                             log_info!("[BT] task={} torrent added, id={}", short_id(&task_id), _id);
-                            shared_bt.register_torrent_id(_id, &task_id).await;
+                            // add 作业已登记并处理待删除意图。迟到的成功不得复活已摘除的句柄。
+                            if !shared_bt.cached_handle(&task_id).await
+                                .is_some_and(|current| Arc::ptr_eq(&current, &handle))
+                            {
+                                return Err(DownloadError::Cancelled);
+                            }
+                            previous_fetched = Some(0);
                             handle
                         }
                         AddTorrentResponse::AlreadyManaged(_id, handle) => {
@@ -10140,7 +9699,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 );
                                 // 迁目录后会话里可能还留着写旧目录的自身条目。目录不一致就删掉重加，
                                 // 避免 AlreadyManaged 把下载写回旧 staging。
-                                readd_if_output_folder_mismatch(
+                                let reclaimed = readd_if_output_folder_mismatch(
                                     &session,
                                     &shared_bt,
                                     handle,
@@ -10153,7 +9712,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     &db,
                                     &cancelled,
                                 )
-                                .await?
+                                .await?;
+                                shared_bt.store_handle(&task_id, reclaimed.clone()).await;
+                                reclaimed
                             } else {
                                 log_info!(
                                     "[BT] task={} torrent already managed by task={} (id={}), rejecting duplicate",
@@ -10161,12 +9722,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     short_id(&owner),
                                     _id
                                 );
-                                // Clean up the pre-created staging dir (it's empty/useless).
-                                if let Err(error) = std::fs::remove_dir_all(&stage_dir)
-                                    && error.kind() != std::io::ErrorKind::NotFound
-                                {
-                                    log_warn!("[BT] staging residue cleanup failed for {}: {}", &stage_dir.display(), error);
-                                }
+                                cleanup_empty_stage(&save_dir, &task_id).await;
                                 return Err(mark_duplicate_torrent(&db, &task_id, &owner).await);
                             }
                         }
@@ -10194,13 +9750,15 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         .await.is_err()
                     {
                         tracing::debug!("BT progress receiver closed during shutdown");
-                        return Err(DownloadError::Cancelled);
+                        receiver_closed = true;
                     }
                 }
             }
         };
-        // Cache the handle for future pause/resume cycles.
-        shared_bt.store_handle(&task_id, h.clone()).await;
+        if cancelled.load(Ordering::SeqCst) {
+            shared_bt.pause_handle(&task_id, h).await?;
+            return Err(DownloadError::Cancelled);
+        }
         h
     };
 
@@ -10218,6 +9776,13 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
 
     let stats = handle.stats();
     let total_bytes = stats.total_bytes as i64;
+    let input = db.received_meter();
+    if let (Some(input), Some(live)) = (input, &stats.live) {
+        input.record(fetched_delta(
+            &mut previous_fetched,
+            live.snapshot.fetched_bytes,
+        ));
+    }
     let resolved_name = handle.name().unwrap_or_else(|| {
         if dn_name.is_empty() {
             format!("BT_{}", short_id(&task_id))
@@ -10302,6 +9867,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     const DIALOG_PAUSE_DONE_RESUME: u8 = 2;
     const DIALOG_PAUSE_DONE_KEEP: u8 = 3;
     let dialog_pause_state = Arc::new(AtomicU8::new(DIALOG_PAUSE_TRYING));
+    let from_dialog =
+        !had_existing_handle && !skip_file_selection && pre_selected_indices.is_empty();
+    let mut changed_name = false;
     let selected_indices: Vec<i32> = if had_existing_handle {
         // Path R — in-memory handle reused, librqbit state intact.
         log_info!(
@@ -10326,7 +9894,28 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             short_id(&task_id),
             pre_selected_indices.len()
         );
-        pre_selected_indices
+        let mut indices = pre_selected_indices;
+        if indices.first() != Some(&-1)
+            && !matches!(
+                handle.with_metadata(|meta| {
+                    crate::db::bt_selection_commit::normalize_answer(
+                        &mut indices,
+                        meta.file_infos
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, fi)| !fi.attrs.padding)
+                            .filter_map(|(i, _)| i32::try_from(i).ok()),
+                    )
+                }),
+                Ok(Ok(_))
+            )
+        {
+            discard_failed_bt_selection(&shared_bt, &task_id).await;
+            return Err(DownloadError::Other(
+                "invalid stored torrent selection".into(),
+            ));
+        }
+        indices
     } else {
         // Path B — no pre-selection: build file list and send to the host.
         // Filter out BEP-47 padding files — they are an implementation detail
@@ -10357,7 +9946,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 "[BT] task={} paused before file selection → not asking",
                 short_id(&task_id)
             );
-            shared_bt.delete_task(&task_id, false).await?;
+            shared_bt.detach_task(&task_id).await?;
             return Err(DownloadError::Cancelled);
         }
 
@@ -10422,7 +10011,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         // 要等 TaskDone 才发，恢复也被挡住。取消时丢弃询问 future（宿主据此撤销待选项
         // 并通知客户端关闭对话框），按「暂停期间未作答」处理：摘掉句柄，恢复时重新 add
         // 并重新询问。答复与取消同时就绪时优先答复，交给下面「暂停期间已作答」落库。
-        let outcome = tokio::select! {
+        let mut outcome = tokio::select! {
             biased;
             outcome = selector.select_bt_files(&task_id, &bt_files, &save_dir, None) => outcome,
             () = cancel_token.cancelled() => {
@@ -10431,7 +10020,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     short_id(&task_id)
                 );
                 dialog_pause_state.store(DIALOG_PAUSE_DONE_KEEP, Ordering::SeqCst);
-                shared_bt.delete_task(&task_id, false).await?;
+                shared_bt.detach_task(&task_id).await?;
                 return Err(DownloadError::Cancelled);
             }
         };
@@ -10461,17 +10050,32 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 );
             }
         }
-        // 用户在选择窗改了名字：先落库（恢复、迁目录重跑都从库里读），再用于本次完成落盘。
-        if let SelectionOutcome::UserChose(choice) = &outcome
-            && choice.indices.first().copied() != Some(-1)
-            && let Some(name) = accepted_custom_name(choice.custom_name.as_deref())
-        {
-            if let Err(error) = db.save_bt_custom_name(&task_id, &name).await {
-                dialog_pause_state.store(DIALOG_PAUSE_DONE_KEEP, Ordering::SeqCst);
-                discard_failed_bt_selection(&shared_bt, &task_id).await;
-                return Err(error.into());
+        let answer = match &mut outcome {
+            SelectionOutcome::UserChose(choice)
+            | SelectionOutcome::TimedOutDefaulted(choice)
+            | SelectionOutcome::NoSelectorConfigured(choice) => choice,
+        };
+        if answer.indices.first() != Some(&-1) {
+            match crate::db::bt_selection_commit::normalize_answer(
+                &mut answer.indices,
+                bt_files.iter().map(|file| file.index),
+            ) {
+                Ok(true) => answer.indices.clear(),
+                Ok(false) => {}
+                Err(_) => {
+                    dialog_pause_state.store(DIALOG_PAUSE_DONE_KEEP, Ordering::SeqCst);
+                    discard_failed_bt_selection(&shared_bt, &task_id).await;
+                    return Err(DownloadError::Other(
+                        "invalid torrent file selection".into(),
+                    ));
+                }
             }
-            custom_name = name;
+            if let SelectionOutcome::UserChose(choice) = &outcome
+                && let Some(name) = accepted_custom_name(choice.custom_name.as_deref())
+            {
+                custom_name = name;
+                changed_name = true;
+            }
         }
         if cancelled.load(Ordering::SeqCst) {
             // 暂停期间用户已作答：选择必须落库，且丢弃尚未应用 only_files 的
@@ -10482,7 +10086,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             dialog_pause_state.store(DIALOG_PAUSE_DONE_KEEP, Ordering::SeqCst);
             if let SelectionOutcome::UserChose(choice) = &outcome
                 && choice.indices.first().copied() != Some(-1)
-                && choice.indices.iter().any(|&index| index >= 0)
+                && !shared_bt.pending_deletes.lock().await.contains(&task_id)
             {
                 if let Some(requested) = choice.save_dir.as_deref()
                     && save_dirs_differ(&save_dir, requested).await
@@ -10497,6 +10101,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         requested,
                         &choice.indices,
                         file_count,
+                        changed_name.then_some(custom_name.as_str()),
                         &db,
                         sink.as_ref(),
                         &shared_bt,
@@ -10516,22 +10121,26 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             }
                             // 落库前失败：库未改，不写选择。落库后才取消：位置与选择已写入。
                             // 句柄若还在则丢掉，避免 Path R 下全部文件。
-                            shared_bt.delete_task(&task_id, false).await?;
+                            shared_bt.detach_task(&task_id).await?;
                             return Err(DownloadError::Cancelled);
                         }
                     }
                 }
-                let is_all = choice.indices.len() >= file_count;
-                let indices_to_save: &[i32] = if is_all { &[] } else { &choice.indices };
                 if let Err(error) = db
-                    .save_bt_selected_files(&task_id, indices_to_save, is_all)
+                    .confirm_bt_dialog(
+                        &task_id,
+                        &save_dir,
+                        &save_dir,
+                        &dialog_selection(&choice.indices, file_count),
+                        changed_name.then_some(custom_name.as_str()),
+                    )
                     .await
                 {
                     discard_failed_bt_selection(&shared_bt, &task_id).await;
                     return Err(error.into());
                 }
             }
-            shared_bt.delete_task(&task_id, false).await?;
+            shared_bt.detach_task(&task_id).await?;
             return Err(DownloadError::Cancelled);
         }
         let choice = outcome.into_inner();
@@ -10549,6 +10158,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 requested,
                 &choice.indices,
                 file_count,
+                changed_name.then_some(custom_name.as_str()),
                 &db,
                 sink.as_ref(),
                 &shared_bt,
@@ -10577,10 +10187,20 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     {
         let is_all = selected_indices.len() >= file_count;
         let indices_to_save: &[i32] = if is_all { &[] } else { &selected_indices };
-        if let Err(error) = db
-            .save_bt_selected_files(&task_id, indices_to_save, is_all)
+        let saved = if from_dialog {
+            db.confirm_bt_dialog(
+                &task_id,
+                &save_dir,
+                &save_dir,
+                &dialog_selection(&selected_indices, file_count),
+                changed_name.then_some(custom_name.as_str()),
+            )
             .await
-        {
+        } else {
+            db.save_bt_selected_files(&task_id, indices_to_save, is_all)
+                .await
+        };
+        if let Err(error) = saved {
             // Stop the dialog's background pause attempt without unpausing a
             // handle whose user selection was never committed.
             dialog_pause_state.store(DIALOG_PAUSE_DONE_KEEP, Ordering::SeqCst);
@@ -10612,7 +10232,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         );
         // Persist paused status to DB so it survives app restart.
         // Drop the unconfirmed handle before declaring the task paused.
-        shared_bt.delete_task(&task_id, false).await?;
+        shared_bt.detach_task(&task_id).await?;
         db.update_task_status(&task_id, STATUS_PAUSED, "").await?;
         // Notify the host so the UI immediately shows "Paused".
         if progress_tx
@@ -10684,7 +10304,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     );
                 } else if cancelled.load(Ordering::SeqCst) {
                     // Drop the handle with unapplied only_files so resume re-adds via AtAdd.
-                    shared_bt.delete_task(&task_id, false).await?;
+                    shared_bt.detach_task(&task_id).await?;
                     return Err(DownloadError::Cancelled);
                 } else {
                     // Surface the failure instead of silently downloading unselected
@@ -10694,7 +10314,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         only.len()
                     );
                     log_info!("[BT] task={} {}", short_id(&task_id), &msg);
-                    shared_bt.delete_task(&task_id, false).await?;
+                    shared_bt.detach_task(&task_id).await?;
                     // Pause landed during teardown — keep status=2 (the bad
                     // handle is already gone; resume re-adds with AtAdd).
                     if cancelled.load(Ordering::SeqCst) {
@@ -10762,7 +10382,12 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         match db.load_bt_selected_files(&task_id).await? {
             Some(v) if v.is_empty() => (0..file_count as i32).collect(), // "all" sentinel
             Some(v) => v,
-            None => (0..file_count as i32).collect(), // never confirmed → all
+            None => {
+                shared_bt.detach_task(&task_id).await?;
+                return Err(DownloadError::Other(
+                    "cached torrent has no confirmed selection".into(),
+                ));
+            }
         }
     } else {
         selected_indices.clone()
@@ -10813,6 +10438,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     db.update_task_status(&task_id, STATUS_DOWNLOADING, "")
         .await?;
 
+    let mut uploaded_total = db.get_task_uploaded_bytes(&task_id).await?;
+    let mut raw_upload = 0_i64;
+    let mut upload_mark = 0_i64;
     // Notify the host of the transition to "downloading" with resolved info
     let init_progress = stats.progress_bytes as i64;
     let init_pieces = stats
@@ -10824,6 +10452,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         .send(ProgressUpdate {
             task_id: task_id.clone(),
             downloaded_bytes: init_progress,
+            uploaded_bytes: uploaded_total,
+            transfer_bytes: input.map(|meter| meter.total()),
+            receipt: input.map(|meter| meter.sample()),
             download_baseline: Some(init_progress),
             total_bytes,
             status: STATUS_DOWNLOADING,
@@ -10871,6 +10502,26 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     let mut initialization_work = None;
 
     loop {
+        let stats = handle.stats();
+        if let Some(live) = &stats.live {
+            if let Some(input) = input {
+                input.record(fetched_delta(
+                    &mut previous_fetched,
+                    live.snapshot.fetched_bytes,
+                ));
+            }
+            let snapshot = i64::try_from(live.snapshot.uploaded_bytes).unwrap_or(i64::MAX);
+            if snapshot != raw_upload {
+                let delta = if snapshot < raw_upload {
+                    snapshot
+                } else {
+                    snapshot - raw_upload
+                };
+                upload_mark = upload_mark.saturating_add(delta);
+                uploaded_total = db.checkpoint_download_upload(&task_id, upload_mark).await?;
+                raw_upload = snapshot;
+            }
+        }
         // Check cancellation — the manager layer (pause_task / cancel_task)
         // is responsible for calling session.pause() on the torrent handle,
         // so we only need to exit the loop here.  This avoids a double-pause
@@ -10883,7 +10534,6 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             return Err(DownloadError::Cancelled);
         }
 
-        let stats = handle.stats();
         if matches!(
             stats.state,
             librqbit::TorrentStatsState::Initializing { .. }
@@ -10996,6 +10646,12 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             };
             let _local_work = crate::transfer_activity::LocalWorkGuard::new(sink.clone());
             let stats = handle.stats();
+            if let (Some(input), Some(live)) = (input, &stats.live) {
+                input.record(fetched_delta(
+                    &mut previous_fetched,
+                    live.snapshot.fetched_bytes,
+                ));
+            }
             let total = if stats.total_bytes > 0 {
                 stats.total_bytes as i64
             } else {
@@ -11022,14 +10678,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 all_selected
             );
 
-            // Capture the live upload counter so the UI can keep showing upload
-            // speed while we verify/move pieces. librqbit is still active and
-            // seeding during this phase.
-            let uploaded_bytes = stats
-                .live
-                .as_ref()
-                .map(|l| l.snapshot.uploaded_bytes as i64)
-                .unwrap_or(0);
+            let uploaded_bytes = uploaded_total;
 
             // BT 数据已全部下完，但校验与 staging→save_dir 搬移尚未开始，任务
             // 仍未进终态——这正是 aria2 `onBtDownloadComplete` 通知对应的时刻。
@@ -11043,6 +10692,8 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     status: STATUS_DOWNLOADING,
                     bt_data_finished: true,
                     uploaded_bytes,
+                    transfer_bytes: input.map(|meter| meter.total()),
+                    receipt: input.map(|meter| meter.sample()),
                     ..Default::default()
                 })
                 .await
@@ -11086,21 +10737,26 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
 
             #[cfg(windows)]
             let mut wrote_sidecar = false;
-            let has_staging = stage_dir.exists();
+            let has_staging = tokio::fs::try_exists(&stage_dir).await?;
+            let mut delivered = Vec::new();
+            let mut artifacts = Vec::new();
+            let layout_revision = db.bt_priority_revision(&task_id).await?;
+            let mut batch = None;
             let completion = if !has_staging {
-                // No staging dir at all — resumed download that was already
-                // moved in a previous session, or existing_handle path where
-                // output_folder == save_dir.  The DB file_name is already
-                // correct; just return resolved_name for the signal.
-                (resolved_name.clone(), true, None, Vec::new())
+                // The display name and the old sentinel are not delivery receipts.
+                (
+                    resolved_name.clone(),
+                    false,
+                    Some("torrent staging is missing".to_owned()),
+                    Vec::new(),
+                )
             } else {
                 let sentinel_key = format!("bt_completion_top_{}", task_id);
                 let flat_key = format!("bt_completion_flat_{task_id}");
                 let info_hash = handle.info_hash().as_string();
                 // 「文件已存在时」全局行为(config `file_exists_behavior`,默认
                 // rename):完成时实时读库(对齐 bt_seed_enabled 先例),用户下载
-                // 途中切换也能生效。overwrite 时 fresh dedup 仅对磁盘上已存在的
-                // 普通最终文件保留原名,移动前删除旧文件;temp/claimed 照旧改名。
+                // 途中切换也能生效。覆盖需要绑定前任并保留备份到完成事务提交。
                 let allow_overwrite = db
                     .get_config("file_exists_behavior")
                     .await?
@@ -11113,9 +10769,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     // the persisted sentinel is the claim that makes concurrent
                     // fresh dedup avoid this top-level name.
                     let _move_guard = shared_bt.lock_completion_move().await;
-                    // 完成幂等哨兵:首次尝试把 dedup 选定的顶层名记入 config,
-                    // 部分失败重试时复用同名让降级链 merge 进同一 dst,防 fresh
-                    // dedup 撞名把数据分裂到 `Name (1)/`(BUG-BT-COMPLETION-SPLIT)。
+                    // 哨兵只预订名称；恢复只能凭成员事务处理已有文件。
                     // 锁内读写,与并发同名任务的完成序列全局串行化,无 TOCTOU。
                     let reuse_top = db.get_config(&sentinel_key).await?;
                     // Claim-aware dedup:采集**其他**任务的活跃哨兵名(同
@@ -11181,45 +10835,47 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             overwrite_dsts,
                             leases,
                         })) => {
-                            let flat_journal =
-                                if !layout.task_owned_container && layout.moves.len() > 1 {
-                                    // Record exact destinations before any file escapes staging. The
-                                    // parts sidecar is an optional seeding aid, not the retry journal.
-                                    let names = selected_files
-                                        .iter()
-                                        .zip(&layout.moves)
-                                        .map(|(file, item)| {
-                                            Ok((
-                                                file.relative_path.clone(),
-                                                item.flat_name()?.into_owned(),
-                                            ))
-                                        })
-                                        .collect::<std::io::Result<_>>()?;
-                                    let mut paths = FlatCompletionPaths {
-                                        info_hash,
-                                        names,
-                                        published_files: HashMap::new(),
-                                        publishing: HashMap::new(),
-                                        direct_storage: None,
-                                        private_publications: HashMap::new(),
-                                        relocation: None,
-                                        move_batch: None,
-                                        stage_purge: None,
-                                        output_retirement: None,
-                                        rejected: HashSet::new(),
-                                    };
-                                    if let Some(previous) = previous_flat {
-                                        paths.published_files = previous.published_files;
-                                        paths.rejected = previous.rejected;
-                                    }
-                                    paths.save(&db, &task_id).await?;
-                                    Some(paths)
-                                } else {
-                                    if previous_flat.is_some() {
-                                        db.delete_config(&flat_key).await?;
-                                    }
-                                    None
+                            let flat_journal = if !layout.task_owned_container
+                                && layout.moves.len() > 1
+                                && previous_flat.is_some()
+                            {
+                                // Record exact destinations before any file escapes staging. The
+                                // parts sidecar is an optional seeding aid, not the retry journal.
+                                let names = selected_files
+                                    .iter()
+                                    .zip(&layout.moves)
+                                    .map(|(file, item)| {
+                                        Ok((
+                                            file.relative_path.clone(),
+                                            item.flat_name()?.into_owned(),
+                                        ))
+                                    })
+                                    .collect::<std::io::Result<_>>()?;
+                                let mut paths = FlatCompletionPaths {
+                                    info_hash,
+                                    names,
+                                    published_files: HashMap::new(),
+                                    publishing: HashMap::new(),
+                                    direct_storage: None,
+                                    private_publications: HashMap::new(),
+                                    relocation: None,
+                                    move_batch: None,
+                                    stage_purge: None,
+                                    output_retirement: None,
+                                    rejected: HashSet::new(),
                                 };
+                                if let Some(previous) = previous_flat {
+                                    paths.published_files = previous.published_files;
+                                    paths.rejected = previous.rejected;
+                                }
+                                paths.save(&db, &task_id).await?;
+                                Some(paths)
+                            } else {
+                                if previous_flat.is_some() {
+                                    db.delete_config(&flat_key).await?;
+                                }
+                                None
+                            };
                             if reuse_top.as_deref() != Some(layout.top_level_name.as_str()) {
                                 db.set_config(&sentinel_key, &layout.top_level_name).await?;
                             }
@@ -11327,7 +10983,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                                 false
                                             }
                                         } else {
-                                            !m.src.exists() && m.dst.exists()
+                                            false
                                         }
                                     })
                                     .map(|m| m.dst.clone())
@@ -11355,12 +11011,11 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             let full_verify_needed = retrying_completion
                                 || shared_bt.is_fastresume_tainted(&task_id).await;
                             let mut fresh_staging_snapshot: Option<Vec<StagedFileStamp>> = None;
-                            let verified_existing_dsts = if !full_verify_needed {
+                            if !full_verify_needed {
                                 log_info!(
                                     "[BT] task={} skipping completion re-hash — every piece was disk-verified in this session",
                                     short_id(&task_id)
                                 );
-                                HashSet::new()
                             } else if dst_fallback_candidates.is_empty()
                                 && shared_bt
                                     .matches_verified_staging(&task_id, &layout.moves)
@@ -11370,7 +11025,6 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     "[BT] task={} skipping completion re-hash — staging files unchanged since prior verified attempt",
                                     short_id(&task_id)
                                 );
-                                HashSet::new()
                             } else {
                                 shared_bt.clear_verified_staging(&task_id).await;
                                 log_info!(
@@ -11406,7 +11060,6 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                                 .ok()
                                                 .flatten();
                                         }
-                                        dst_fallback_candidates
                                     }
                                     Ok((outcome, rejected)) => {
                                         cleanup_preflight_dirs(&preflight_created_dirs);
@@ -11426,7 +11079,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                             preview,
                                             verify_started.elapsed().as_secs_f64()
                                         );
-                                        shared_bt.delete_task(&task_id, false).await?;
+                                        shared_bt.detach_task(&task_id).await?;
                                         let msg = format!(
                                             "BT piece verification failed: {} bad piece(s) — data will be re-checked and re-downloaded",
                                             outcome.bad.len()
@@ -11479,19 +11132,19 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             // piece 校验/上传拿到真实数据；扁平化/去重/重命名后的
                             // 路径也能对上。写失败仅记日志——续种回退到无边车的
                             // 旧行为，不阻塞完成。
+                            let selected_ids: Vec<usize> = handle
+                                .with_metadata(|meta| {
+                                    true_selection
+                                        .iter()
+                                        .filter_map(|&i| {
+                                            let idx = usize::try_from(i).ok()?;
+                                            let fi = meta.file_infos.get(idx)?;
+                                            (!fi.attrs.padding).then_some(idx)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             {
-                                let selected_ids: Vec<usize> = handle
-                                    .with_metadata(|meta| {
-                                        true_selection
-                                            .iter()
-                                            .filter_map(|&i| {
-                                                let idx = usize::try_from(i).ok()?;
-                                                let fi = meta.file_infos.get(idx)?;
-                                                (!fi.attrs.padding).then_some(idx)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
                                 if selected_ids.len() == layout.moves.len() {
                                     let files_meta = handle.with_metadata(|meta| {
                                         (
@@ -11587,10 +11240,88 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     })
                                     .collect()
                             };
+                            if flat_journal.is_none() {
+                                if selected_ids.len() != moves.len() || moves.is_empty() {
+                                    return Err(DownloadError::Other(
+                                        "incomplete torrent selection".into(),
+                                    ));
+                                }
+                                let guard = if overwrite_dsts.is_empty() {
+                                    None
+                                } else {
+                                    Some(db.replacement_guard().await?)
+                                };
+                                let run = db.torrent_writer(&task_id)?;
+                                let root = save_path.clone();
+                                let id = task_id.clone();
+                                let worker_leases = leases.clone();
+                                let plan = tokio::task::spawn_blocking(move || {
+                                    let _leases = worker_leases;
+                                    crate::bt_move::CompletionBatch::prepare(
+                                        &id,
+                                        &root,
+                                        run,
+                                        layout_revision,
+                                        selected_ids.into_iter().zip(&moves).map(
+                                            |(index, item)| {
+                                                (
+                                                    index,
+                                                    item.src.as_path(),
+                                                    item.dst.as_path(),
+                                                    item.expected_len,
+                                                    overwrite_dsts.contains(&item.dst),
+                                                )
+                                            },
+                                        ),
+                                    )
+                                })
+                                .await
+                                .map_err(|e| DownloadError::Other(e.to_string()))??;
+                                let text =
+                                    serde_json::to_string(&plan).map_err(std::io::Error::other)?;
+                                db.prepare_torrent_batch(
+                                    &task_id,
+                                    &save_dir,
+                                    layout_revision,
+                                    &text,
+                                )
+                                .await?;
+                                let root = save_path.clone();
+                                let id = task_id.clone();
+                                let worker_leases = leases.clone();
+                                let (receipts, decision) =
+                                    tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                                        let _leases = worker_leases;
+                                        let mut plan = plan;
+                                        plan.apply(&id, &root, false, guard.as_ref())?;
+                                        let receipts = plan.installed()?;
+                                        let decision = if plan.has_predecessor() {
+                                            plan.decided = true;
+                                            Some(serde_json::to_string(&plan)?)
+                                        } else {
+                                            None
+                                        };
+                                        Ok((receipts, decision))
+                                    })
+                                    .await
+                                    .map_err(|e| DownloadError::Other(e.to_string()))??;
+                                batch = Some((text, decision));
+                                delivered = receipts;
+                                artifacts = flat_artifact_names;
+                                shared_bt.clear_verified_staging(&task_id).await;
+                                break 'completion_plan (top_level_name, true, None, leases);
+                            }
+                            if !overwrite_dsts.is_empty() {
+                                return Err(DownloadError::Other(
+                                    "cannot replace a predecessor during legacy flat recovery"
+                                        .into(),
+                                ));
+                            }
                             let tid_for_move = task_id.clone();
                             let db_for_move = db.clone();
                             let runtime = tokio::runtime::Handle::current();
                             let worker_leases = leases.clone();
+                            let delivery_root = save_path.clone();
                             let move_result = tokio::task::spawn_blocking(move || {
                             let _leases = worker_leases;
                             let mut succeeded = 0usize;
@@ -11612,34 +11343,16 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     }
                                 });
                                 if let Err(error) = planned {
-                                    return (0, Some(error.to_string()), None);
+                                    return (0, Some(error.to_string()), None,Vec::new());
                                 }
                             }
-                            // overwrite 模式:先删规划时点快照到的旧最终文件(仍是
-                            // 普通文件才删;已变目录/消失则跳过),给 move 的
-                            // create_new 原子占名让路。删除失败不中止——对应 move
-                            // 会照旧 AlreadyExists 失败,走既有 ERROR+重试路径。
-                            for dst in &overwrite_dsts {
-                                if !dst.is_file() {
-                                    continue;
-                                }
-                                match std::fs::remove_file(dst) {
-                                    Ok(()) => log_info!(
-                                        "[BT] task={} removed existing file '{}' before move (file_exists_behavior=overwrite)",
-                                        short_id(&tid_for_move),
-                                        dst.display(),
-                                    ),
-                                    Err(e) => log_info!(
-                                        "[BT] task={} failed to remove existing '{}' for overwrite: {}",
-                                        short_id(&tid_for_move),
-                                        dst.display(),
-                                        e,
-                                    ),
-                                }
-                            }
-                            for item in &moves {
-                                let dst_verified = verified_existing_dsts.contains(&item.dst);
-                                let outcome = if let Some(paths) = &mut flat_journal {
+                            let mut receipts=Vec::with_capacity(moves.len());
+                            for (slot,item) in moves.iter().enumerate() {
+                                let original=CompletionMove::delivery_version(&item.src);
+                                let Some(paths) = &mut flat_journal else {
+                                    return (0, Some("missing flat recovery journal".into()), None, Vec::new());
+                                };
+                                let outcome = {
                                     let replace = flat_paths
                                         .as_ref()
                                         .and_then(|reuse| reuse.get(&item.src))
@@ -11658,18 +11371,21 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         }
                                         Ok(outcome)
                                     })
-                                } else {
-                                    move_completion_item(
-                                        &item.src,
-                                        &item.dst,
-                                        item.expected_len,
-                                        retrying_completion,
-                                        task_owned_container,
-                                        dst_verified,
-                                    )
                                 };
                                 match outcome {
                                     Ok(CompletionMoveOutcome::Moved) => {
+                                        // A recovered destination or a copy with no handoff proof
+                                        // cannot confer metadata-write authority by name.
+                                        if selected_ids.len()==moves.len()
+                                            && let Some(&index)=selected_ids.get(slot)
+                                            && let Ok(before)=original
+                                            && let Ok(after)=CompletionMove::delivery_version(&item.dst)
+                                            && before.len()==item.expected_len
+                                            && before.same_after_rename(&after)
+                                            && let Ok(relative)=item.dst.strip_prefix(&delivery_root)
+                                        {
+                                            receipts.push((index,relative.to_owned(),after));
+                                        }
                                         log_info!(
                                             "[BT] task={} moved '{}' → '{}'",
                                             short_id(&tid_for_move),
@@ -11713,31 +11429,38 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 }
                             }
                             let updated_journal = if journal_changed { flat_journal } else { None };
-                            (succeeded, first_error, updated_journal)
+                            (succeeded, first_error, updated_journal,receipts)
                         })
                         .await;
                             // spawn_blocking 内部 panic → JoinError。保守按全部失败处理
                             // (succeeded=0 → all_ok=false → 走 STATUS_ERROR 分支),
                             // 决不会把未落盘任务标成已完成。
-                            let (succeeded, first_error, updated_flat_journal) = match move_result {
-                                Ok(res) => res,
-                                Err(join_err) => {
-                                    log_info!(
-                                        "[BT] task={} completion move task panicked: {}",
-                                        short_id(&task_id),
-                                        join_err,
-                                    );
-                                    (
-                                        0,
-                                        Some(format!("completion move task panicked: {join_err}")),
-                                        None,
-                                    )
-                                }
-                            };
+                            let (succeeded, first_error, updated_flat_journal, receipts) =
+                                match move_result {
+                                    Ok(res) => res,
+                                    Err(join_err) => {
+                                        log_info!(
+                                            "[BT] task={} completion move task panicked: {}",
+                                            short_id(&task_id),
+                                            join_err,
+                                        );
+                                        (
+                                            0,
+                                            Some(format!(
+                                                "completion move task panicked: {join_err}"
+                                            )),
+                                            None,
+                                            Vec::new(),
+                                        )
+                                    }
+                                };
                             if let Some(paths) = updated_flat_journal {
                                 paths.save_durable(&db, &task_id).await?;
                             }
                             let all_ok = move_count > 0 && succeeded == move_count;
+                            if all_ok && receipts.len() == move_count {
+                                delivered = receipts;
+                            }
                             if all_ok {
                                 log_info!(
                                     "[BT] task={} all {} selected file(s) moved; top_level='{}'",
@@ -11753,19 +11476,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     move_count,
                                 );
                             }
-                            // Persist the resolved top-level name so that the UI
-                            // and "open file location" agree with what's on disk.
-                            db.update_task_file_info(&task_id, &top_level_name, final_total)
-                                .await?;
-                            // 扁平部分选择落盘为多个顶层文件，DB file_name 只记首个；
-                            // 其余登记为产物，「删除任务并删除文件」才能清干净。
                             if all_ok {
                                 shared_bt.clear_verified_staging(&task_id).await;
-                                db.update_task_directory(&task_id, task_owned_container)
-                                    .await?;
-                                for name in &flat_artifact_names {
-                                    db.add_task_artifact(&task_id, name).await?;
-                                }
+                                artifacts = flat_artifact_names;
                             } else if succeeded == 0 {
                                 if let Some(snapshot) = fresh_staging_snapshot {
                                     shared_bt.store_verified_staging(&task_id, snapshot).await;
@@ -11827,31 +11540,44 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
 
             // 全部移动成功:此刻文件确已落到 save_dir,才写 STATUS_COMPLETED 并
             // 发完成信号——file_name 指向真实存在的磁盘名。
-            // Completion is committed below, after the seeding transition also succeeds.
+            // The seeding observer takes over at exactly the last accounted raw sample.
+            let completed_uploaded_bytes = raw_upload;
+            let uploaded_at_completion = uploaded_total;
 
-            // The selected layout can be a single file even for multi-file metadata.
-            record_completion_kind(&db, &task_id, &save_path.join(&completed_name)).await?;
-
-            // Compute the upload stats that accompany the completed signal.
-            let uploaded_bytes = db.get_task_uploaded_bytes(&task_id).await?;
-            let completed_uploaded_bytes = stats
-                .live
-                .as_ref()
-                .map(|l| l.snapshot.uploaded_bytes as i64)
-                .unwrap_or(uploaded_bytes);
-            // 分享率基线必须与 tasks.uploaded_bytes 同尺度（跨会话累计）：
-            // 会话计数器在暂停/恢复或跨重启续传后从零重计，直接用它做基线
-            // 会把先前会话的上传量算进「做种后分享率」。会话计数器只作
-            // last_session_uploaded 的增量基线。
-            let uploaded_at_completion = uploaded_bytes.max(completed_uploaded_bytes);
-
-            // Retain the handle in the cache (do NOT call take_handle); the
-            // cached handle also lets future delete_task(delete_files=true)
-            // reach session.delete.
+            // Retain the handle so deletion can stop the seeder before touching payloads.
             shared_bt.store_handle(&task_id, handle.clone()).await;
             let seed_time_base = db.get_task_seeding_time(&task_id).await?;
-            db.update_task_uploaded_at_completion(&task_id, uploaded_at_completion)
+            let retire_batch = batch
+                .as_ref()
+                .is_some_and(|(_, decision)| decision.is_some());
+            let committed = db
+                .complete_torrent(
+                    &task_id,
+                    TorrentCompletion {
+                        directory: &save_dir,
+                        name: &completed_name,
+                        info_hash: handle.info_hash().as_string(),
+                        total: final_total,
+                        uploaded: uploaded_at_completion,
+                        revision: layout_revision,
+                        artifacts,
+                        members: delivered,
+                        batch,
+                    },
+                )
                 .await?;
+            if retire_batch {
+                let cleanup = async {
+                    let raw = db
+                        .get_config(&crate::bt_move::journal_key(&task_id))
+                        .await?
+                        .ok_or(sqlx::Error::RowNotFound)?;
+                    crate::bt_move::CompletionBatch::settle(&db, &task_id, &save_dir, &raw).await
+                };
+                if let Err(error) = cleanup.await {
+                    crate::logger::report_error("BT", "retain predecessor retirement", &error);
+                }
+            }
             // 「完成后自动做种」开关（config `bt_seed_enabled`，默认开）：
             // 完成时实时读库，用户下载途中切换也能生效。关闭时不注册做种
             // 者，直接暂停 torrent 并落 UserStopped——与手动停止做种同态，
@@ -11873,17 +11599,11 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     let seed_handle = handle.clone();
                     let sidecar_path = shared_bt.parts_sidecar_path(&task_id);
                     tokio::task::spawn_blocking(move || {
-                        anyhow::ensure!(
-                            !has_staging || wrote_sidecar,
-                            "completed torrent sidecar unavailable"
-                        );
+                        anyhow::ensure!(wrote_sidecar, "completed torrent sidecar unavailable");
                         let factory =
                             crate::bt_partfile::load_seed_factory(&sidecar_path, &save_path)
                                 .map_err(anyhow::Error::msg)?;
-                        anyhow::ensure!(
-                            !has_staging || factory.is_some(),
-                            "completed torrent sidecar missing"
-                        );
+                        anyhow::ensure!(factory.is_some(), "completed torrent sidecar missing");
                         crate::bt_sparse::switch_to_seed_files(&seed_handle, factory)
                     })
                     .await
@@ -11972,8 +11692,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     (stopped, start_error.as_str())
                 }
             };
-            db.update_task_status(&task_id, STATUS_COMPLETED, "")
-                .await?;
+            if let Some(receipt) = committed {
+                db.confirm_torrent_seeding(&task_id, receipt, seeding_status)
+                    .await?;
+            }
             // The completed row is durable; a leftover retry sentinel is now harmless.
             for prefix in ["bt_completion_top_", "bt_completion_flat_"] {
                 if let Err(error) = db.delete_config(&format!("{prefix}{task_id}")).await {
@@ -11999,7 +11721,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         stats.live.as_ref().map(|l| l.snapshot.peer_stats.live),
                     )),
                     bt_data_finished: false,
-                    uploaded_bytes: completed_uploaded_bytes,
+                    uploaded_bytes: uploaded_at_completion,
                     seeding_status,
                     seeding_message: seeding_message.to_string(),
                     seeding_time_secs: seed_time_base,
@@ -12020,8 +11742,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             let stage_dir_for_cleanup = bt_stage_dir(&save_dir, &task_id);
             // Only clean up staging when every selected file was successfully
             // moved out.  If any move failed, leaving the staging dir intact
-            // lets the user (or `rescue_stranded_staging_files` on next start)
-            // recover the data manually.
+            // preserves the original data for a journaled retry.
             if all_moves_succeeded && stage_dir_for_cleanup.exists() {
                 let mut removed = false;
                 for attempt in 0u8..4 {
@@ -12207,13 +11928,6 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 downloaded_pieces,
             );
 
-            // Persist cumulative upload for seeding ratio accounting.
-            let cumulative_upload = stats
-                .live
-                .as_ref()
-                .map(|l| l.snapshot.uploaded_bytes as i64)
-                .unwrap_or(0);
-
             if progress_tx
                 .send(ProgressUpdate {
                     task_id: task_id.clone(),
@@ -12223,12 +11937,14 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     error_message: String::new(),
                     file_name: String::new(),
                     segment_details: Some(seg_details),
+                    transfer_bytes: input.map(|meter| meter.total()),
+                    receipt: input.map(|meter| meter.sample()),
                     runtime: Some(bt_runtime(
                         &task_id,
                         total,
                         stats.live.as_ref().map(|l| l.snapshot.peer_stats.live),
                     )),
-                    uploaded_bytes: cumulative_upload,
+                    uploaded_bytes: uploaded_total,
                     ..Default::default()
                 })
                 .await
@@ -12250,9 +11966,6 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             if total > 0 {
                 db.update_task_total_bytes(&task_id, total).await?;
             }
-            // 上传量不在此落库：progress_reporter 对 ProgressUpdate.uploaded_bytes
-            // 做增量累计（add_task_uploaded_bytes），绝对值覆盖写会在 librqbit
-            // 计数器因暂停/恢复归零后清掉已累计值。
             last_db_save = Instant::now();
         }
 
@@ -12345,8 +12058,43 @@ pub fn probe_torrent_meta(probe_id: String, torrent_bytes: Vec<u8>) -> TorrentMe
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::BtDisplayProgress;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn interrupted_metadata_returns_before_the_next_run_can_start() {
+        let abort = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = abort.clone();
+        let (returned, mut receipt) = tokio::sync::oneshot::channel();
+        let add = tokio::spawn(async move {
+            signal.notified().await;
+            tokio::task::yield_now().await;
+            returned.send(()).unwrap();
+            Err(anyhow::anyhow!("metadata cancelled"))
+        });
+        assert!(
+            super::drain_interrupted_add(add, &abort, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        receipt.try_recv().expect("add still owns the previous run");
+    }
+
+    #[tokio::test]
+    async fn duplicate_stage_cleanup_never_removes_existing_members() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_str().unwrap();
+        let stage = super::bt_stage_dir(dir, "duplicate");
+        std::fs::create_dir(&stage).unwrap();
+        let member = stage.join("existing");
+        std::fs::write(&member, b"original").unwrap();
+        super::cleanup_empty_stage(dir, "duplicate").await;
+        assert_eq!(std::fs::read(&member).unwrap(), b"original");
+        std::fs::remove_file(member).unwrap();
+        super::cleanup_empty_stage(dir, "duplicate").await;
+        assert!(!stage.try_exists().unwrap());
+    }
 
     fn completion_files(paths: &[&str]) -> Vec<super::CompletionFileSpec> {
         paths
@@ -12693,7 +12441,7 @@ mod tests {
             // 删除同样作废。
             assert!(
                 !session
-                    .delete_task("t1", false)
+                    .detach_task("t1")
                     .await
                     .expect("delete pending task")
             );
@@ -12854,11 +12602,12 @@ mod tests {
                 session,
                 web_seeds_enabled: true,
                 handles: Mutex::new(HashMap::new()),
-                pending_deletes: Mutex::new(HashMap::new()),
+                pending_deletes: Mutex::new(HashSet::new()),
                 inflight_adds: AtomicUsize::new(0),
                 torrent_ids: Mutex::new(HashMap::new()),
                 completion_move_lock: Mutex::new(()),
                 seeding: Arc::new(SeedingManager::new()),
+                seed_store: None,
                 pause_epochs: Mutex::new(HashMap::new()),
                 pending_pauses: Mutex::new(HashMap::new()),
                 fastresume_tainted: Mutex::new(HashSet::new()),
@@ -12868,7 +12617,6 @@ mod tests {
                 file_levels: Mutex::new(HashMap::new()),
                 file_renames: Mutex::new(HashMap::new()),
                 web_seeds: Mutex::new(HashMap::new()),
-                skip_check_once: Mutex::new(HashSet::new()),
                 file_ops_lock: Mutex::new(()),
                 finishing: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 persistence_folder,
@@ -13079,8 +12827,10 @@ mod tests {
                             .expect_err("corrupt destination must not be reused");
                     assert!(error.to_string().contains("piece verification failed"));
                 }
-                let (mut params, _progress_rx) =
-                    inner_params(&shared_bt, &db, &save_dir, &torrent, &cancelled, selector);
+                let writer = db.claim_run(task_id, 1).await.unwrap();
+                let (mut params, _progress_rx) = inner_params(
+                    &shared_bt, &writer, &save_dir, &torrent, &cancelled, selector,
+                );
                 params.pre_selected_indices = vec![0, 1];
                 tokio::time::timeout(Duration::from_secs(8), bt_download_inner(params))
                     .await
@@ -13115,6 +12865,23 @@ mod tests {
                     );
                 }
                 assert!(!save_dir.join(&meta.files[2].path).exists());
+                assert!(db.source_mark_members(task_id).await.unwrap().is_empty());
+                writer.release_run().await.unwrap();
+                if matches!(retry, FlatRetry::Fresh) {
+                    std::fs::write(save_dir.join("neighbor"), b"unrelated").unwrap();
+                    let members = db.source_mark_members(task_id).await.unwrap();
+                    assert_eq!(members.len(), 2);
+                    assert_eq!(members[0].path, save_dir.join(&row.file_name));
+                    assert_eq!(members[1].path, save_dir.join(&meta.files[1].path));
+                    assert!(members[0].open().is_ok());
+                    std::fs::rename(&members[0].path, save_dir.join("original")).unwrap();
+                    std::fs::copy(save_dir.join("original"), &members[0].path).unwrap();
+                    assert!(members[0].open().is_err());
+                    db.set_task_location(task_id, &row.save_dir, "different")
+                        .await
+                        .unwrap();
+                    assert!(db.source_mark_members(task_id).await.unwrap().is_empty());
+                }
             });
             shared_bt.shutdown();
             drop(shared_bt);
@@ -13124,12 +12891,17 @@ mod tests {
         // Keep rejection and the real resume-cache lookup in the companion's live
         // session so teardown cannot hide an incorrectly retained all-files handle.
         fn exercise_dialog_exit(exit: DialogExit) {
-            let root = super::unique_test_dir("selection_save_lifecycle");
+            // Three dialog exits run concurrently; wall-clock values can coincide.
+            let fixture = tempfile::Builder::new()
+                .prefix("selection_save_lifecycle_")
+                .tempdir()
+                .expect("reserve a private selection fixture");
+            let root = fixture.path();
             let save_dir = root.join("save");
             std::fs::create_dir_all(&save_dir).expect("fixture save directory");
-            let shared_bt = local_session(&root);
+            let shared_bt = local_session(root);
             shared_bt.runtime_handle.block_on(async {
-                let db = Db::open(&root).await.expect("fixture DB");
+                let db = Db::open(root).await.expect("fixture DB");
                 db.insert_task(
                     "selection-task",
                     "bt://local-fixture",
@@ -13159,7 +12931,7 @@ mod tests {
 
                 // An independent incomplete, paused torrent keeps the same
                 // shared session alive across the rejected choice and resume.
-                let companion_torrent = local_torrent(&root, "companion", 1, 16_384).await;
+                let companion_torrent = local_torrent(root, "companion", 1, 16_384).await;
                 let companion_dir = root.join("companion-stage");
                 std::fs::create_dir_all(&companion_dir).expect("companion staging");
                 let mut companion_opts = build_add_torrent_options(
@@ -13191,7 +12963,7 @@ mod tests {
                     .register_torrent_id(companion.id(), "companion-task")
                     .await;
 
-                let torrent = local_torrent(&root, "selection", 2, 16_384).await;
+                let torrent = local_torrent(root, "selection", 2, 16_384).await;
                 let stage = bt_stage_dir(&save_dir.to_string_lossy(), "selection-task");
                 std::fs::create_dir_all(&stage).expect("selection staging");
                 let metadata = probe_torrent_meta("fixture".to_string(), torrent.to_vec());
@@ -13288,14 +13060,14 @@ mod tests {
                 );
 
                 shared_bt
-                    .delete_task("companion-task", false)
+                    .detach_task("companion-task")
                     .await
                     .expect("cleanup companion");
                 sqlite.close().await.expect("close trigger connection");
             });
             shared_bt.shutdown();
             drop(shared_bt);
-            std::fs::remove_dir_all(root).expect("remove BT selection fixture");
+            fixture.close().expect("remove BT selection fixture");
         }
 
         #[test]
@@ -13504,7 +13276,7 @@ mod tests {
                     .expect("observed handle");
                 assert_eq!(handle.only_files(), Some(vec![0]));
                 shared_bt
-                    .delete_task("selection-task", false)
+                    .detach_task("selection-task")
                     .await
                     .expect("cleanup task");
             });
@@ -13537,7 +13309,7 @@ mod tests {
         }
 
         #[test]
-        fn bt_dialog_relocate_updates_save_dir_and_drops_old_stage() {
+        fn bt_dialog_relocate_updates_save_dir_and_preserves_unclaimed_data() {
             exercise_dialog_relocate(false);
         }
 
@@ -13644,7 +13416,10 @@ mod tests {
                         .expect("load custom name"),
                     "我的_剧集"
                 );
-                assert!(!stage.exists(), "old staging dir must be removed");
+                assert_eq!(
+                    std::fs::read(stage.join("partial.bin")).unwrap(),
+                    [0x55; 1024]
+                );
                 assert!(
                     Path::new(&expected).is_dir(),
                     "new save dir must be created"
@@ -13782,7 +13557,7 @@ mod tests {
                     Some(vec![0])
                 );
                 shared_bt
-                    .delete_task("selection-task", true)
+                    .detach_task("selection-task")
                     .await
                     .expect("cleanup task");
             });
@@ -13881,6 +13656,7 @@ mod tests {
                 requested,
                 &[0],
                 2,
+                None,
                 db,
                 &crate::NoopSink,
                 shared_bt,
@@ -13931,7 +13707,7 @@ mod tests {
                 .await;
                 assert!(!nested.exists(), "rejected dir must not be created");
                 shared_bt
-                    .delete_task("selection-task", false)
+                    .detach_task("selection-task")
                     .await
                     .expect("cleanup");
             });
@@ -13959,7 +13735,7 @@ mod tests {
                 .await;
                 assert!(blocked.is_file(), "blocking file must remain");
                 shared_bt
-                    .delete_task("selection-task", false)
+                    .detach_task("selection-task")
                     .await
                     .expect("cleanup");
             });
@@ -14015,7 +13791,7 @@ mod tests {
                     .set_task_piece_picking("selection-task", sequential)
                     .await;
                 shared_bt
-                    .delete_task("selection-task", false)
+                    .detach_task("selection-task")
                     .await
                     .expect("cleanup");
                 assert_eq!(
@@ -14247,10 +14023,7 @@ mod tests {
         paths.record_published(&item).unwrap();
         let blocked = save.join("b.bin");
         std::fs::write(&blocked, b"blocks overwrite").unwrap();
-        assert!(
-            super::move_completion_item(&stage.join("b.bin"), &blocked, 12, false, false, false,)
-                .is_err()
-        );
+        assert!(crate::rename::exclusive(&stage.join("b.bin"), &blocked).is_err());
         // The user can rename a staged file after the publish failure. Its
         // absence must not cause Move storage to pick up the unrelated file.
         std::fs::rename(stage.join("b.bin"), stage.join("renamed.bin")).unwrap();
@@ -14289,9 +14062,9 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::Arc;
 
-        let root = tempfile::tempdir().unwrap();
-        let old_dir = root.path().join("old");
-        let new_dir = root.path().join("new");
+        let (root, db, output) = super::Db::isolated_output().await;
+        let old_dir = output.join("old");
+        let new_dir = output.join("new");
         let old_path = old_dir.to_str().unwrap();
         let new_path = new_dir.to_str().unwrap();
         let task_id = "interrupted-flat";
@@ -14321,7 +14094,6 @@ mod tests {
             std::fs::write(&item.src, bytes).unwrap();
         }
 
-        let db = super::Db::connect("sqlite::memory:").await.unwrap();
         db.seed_builtin_queues().await.unwrap();
         db.insert_task(
             task_id,
@@ -14916,6 +14688,15 @@ mod tests {
             let mut paths: FlatCompletionPaths =
                 serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
             paths.direct_storage = Some(storage);
+            paths
+                .names
+                .insert("nested/torrent".into(), "torrent".into());
+            paths.publishing.insert(
+                "torrent".into(),
+                FlatFileStamp::read(&stage_dir.join("nested/torrent"))
+                    .unwrap()
+                    .unwrap(),
+            );
             let public = save_dir.join("public.bin");
             std::fs::write(&public, b"public").unwrap();
             paths.published_files.insert(
@@ -15206,11 +14987,32 @@ mod tests {
         }
     }
 
+    fn cleanup_window(
+        db: &super::Db,
+        caller: &std::sync::Arc<()>,
+    ) -> crate::download_manager::cleanup_permit::Window {
+        crate::download_manager::cleanup_permit::Window::new(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            caller,
+            db.try_lock_reuse_publication().unwrap(),
+        )
+    }
+
+    fn cleanup_slot() -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
+        std::sync::Arc::new(
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        )
+    }
+
     #[tokio::test]
     async fn flat_stage_purge_keeps_anchor_when_durable_receipt_fails() {
         use super::{FlatCompletionPaths, FlatDeletionDisposition, FlatPublicationStorage};
 
-        let root = tempfile::tempdir().unwrap();
+        let (_root, db, output) = super::Db::isolated_output().await;
+        let root = tempfile::tempdir_in(output).unwrap();
+        let caller = std::sync::Arc::new(());
         let save_dir = root.path().to_str().unwrap();
         let task_id = "purge-receipt";
         let stage = super::bt_stage_dir(save_dir, task_id);
@@ -15221,7 +15023,13 @@ mod tests {
         let mut paths: FlatCompletionPaths =
             serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
         paths.direct_storage = Some(storage);
-        let db = super::Db::connect("sqlite::memory:").await.unwrap();
+        paths.names.insert("partial".into(), "partial".into());
+        paths.publishing.insert(
+            "partial".into(),
+            super::FlatFileStamp::read(&stage.join("partial"))
+                .unwrap()
+                .unwrap(),
+        );
         paths.save(&db, task_id).await.unwrap();
         sqlx::query(
             "CREATE TRIGGER reject_purge_receipt BEFORE UPDATE ON config \
@@ -15232,7 +15040,14 @@ mod tests {
         .unwrap();
 
         let error = paths
-            .cleanup_for_deletion(&db, task_id, save_dir, FlatDeletionDisposition::KeepOutputs)
+            .cleanup_for_deletion(
+                &db,
+                task_id,
+                save_dir,
+                FlatDeletionDisposition::KeepOutputs,
+                cleanup_window(&db, &caller),
+                cleanup_slot(),
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("purge receipt write failed"));
@@ -15256,7 +15071,14 @@ mod tests {
             .unwrap();
 
         retry
-            .cleanup_for_deletion(&db, task_id, save_dir, FlatDeletionDisposition::KeepOutputs)
+            .cleanup_for_deletion(
+                &db,
+                task_id,
+                save_dir,
+                FlatDeletionDisposition::KeepOutputs,
+                cleanup_window(&db, &caller),
+                cleanup_slot(),
+            )
             .await
             .unwrap();
         assert!(!stage.exists());
@@ -15494,6 +15316,13 @@ mod tests {
         let mut paths: FlatCompletionPaths =
             serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
         paths.direct_storage = Some(storage);
+        paths.names.insert("content".into(), "content".into());
+        paths.publishing.insert(
+            "content".into(),
+            super::FlatFileStamp::read(&stage.join("content"))
+                .unwrap()
+                .unwrap(),
+        );
         let mut pending = String::new();
         let mut tomb = std::path::PathBuf::new();
         let result = paths.delete_flat_files(save_dir, &stage, KeepOutputs, |paths| {
@@ -15806,13 +15635,12 @@ mod tests {
                 &self.to,
                 &self.names,
                 resume,
-                None,
-                Some(crate::bt_move::FlatMove {
+                crate::bt_move::FlatMove {
                     paths: &mut self.journal,
                     stage: &self.from.join(".stage"),
                     save,
                     force_copy: true,
-                }),
+                },
             )
         }
     }
@@ -16728,8 +16556,9 @@ mod tests {
             recover_flat_output_cleanups_with,
         };
 
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
+        let (_root, db, output) = super::Db::isolated_output().await;
+        let caller = std::sync::Arc::new(());
+        let dir = output.as_path();
         crate::bt_durability::require_local_ntfs(dir).unwrap();
         let save_dir = dir.to_str().unwrap();
         let id = "multiple-output-retirements";
@@ -16750,7 +16579,6 @@ mod tests {
         }
         let files =
             || FlatDeletionDisposition::Files(names.into_iter().map(str::to_owned).collect());
-        let db = super::Db::connect("sqlite::memory:").await.unwrap();
         db.seed_builtin_queues().await.unwrap();
         db.insert_task(
             id,
@@ -16776,7 +16604,14 @@ mod tests {
         .await
         .unwrap();
         let error = paths
-            .cleanup_for_deletion(&db, id, save_dir, files())
+            .cleanup_for_deletion(
+                &db,
+                id,
+                save_dir,
+                files(),
+                cleanup_window(&db, &caller),
+                cleanup_slot(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -16803,7 +16638,14 @@ mod tests {
             .await
             .unwrap();
         retry
-            .cleanup_for_deletion(&db, id, save_dir, files())
+            .cleanup_for_deletion(
+                &db,
+                id,
+                save_dir,
+                files(),
+                cleanup_window(&db, &caller),
+                cleanup_slot(),
+            )
             .await
             .unwrap();
         for name in names {
@@ -17730,6 +17572,16 @@ mod tests {
     }
 
     #[test]
+    fn fetched_payload_skips_reclaimed_history_and_counts_new_sessions() {
+        let mut previous = None;
+        assert_eq!(super::fetched_delta(&mut previous, 120), 0);
+        assert_eq!(super::fetched_delta(&mut previous, 123), 3);
+        assert_eq!(super::fetched_delta(&mut previous, 123), 0);
+        assert_eq!(super::fetched_delta(&mut previous, 2), 2);
+        assert_eq!(super::fetched_delta(&mut Some(0), 120), 120);
+    }
+
+    #[test]
     fn display_progress_ignores_inflated_fetched_bytes_after_first_piece() {
         let mut tracker = BtDisplayProgress::default();
         let total = 74_626_587_128_i64;
@@ -18082,10 +17934,23 @@ mod tests {
             .await
             .unwrap();
             db.update_task_directory(name, !directory).await.unwrap();
-            super::record_completion_kind(&db, name, &root.join(name))
-                .await
-                .unwrap();
-            db.update_task_status(name, 3, "").await.unwrap();
+            db.save_bt_selected_files(name, &[], true).await.unwrap();
+            db.complete_torrent(
+                name,
+                super::TorrentCompletion {
+                    directory: root.to_str().unwrap(),
+                    name,
+                    info_hash: "test".into(),
+                    total: 5,
+                    uploaded: 0,
+                    revision: db.bt_priority_revision(name).await.unwrap(),
+                    artifacts: Vec::new(),
+                    members: Vec::new(),
+                    batch: None,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 db.load_task_by_id(name)
                     .await
@@ -18228,8 +18093,7 @@ mod tests {
         assert!(plan.overwrite_dsts.is_empty());
         assert_eq!(plan.layout.top_level_name, "a (2).bin");
         let item = &plan.layout.moves[0];
-        super::move_completion_item(&item.src, &item.dst, item.expected_len, false, false, false)
-            .unwrap();
+        crate::rename::exclusive(&item.src, &item.dst).unwrap();
         assert_eq!(std::fs::read(&item.dst).unwrap(), b"torrent");
         assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), b"referenced");
         assert_eq!(std::fs::read(root.join("a (1).bin")).unwrap(), b"collision");
@@ -18276,137 +18140,6 @@ mod tests {
         let no_retry =
             super::resolve_completion_verify_path(src.clone(), &[completion_move], &HashSet::new());
         assert_eq!(no_retry, stage.join("a.bin"));
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    #[test]
-    fn completion_move_retry_overwrites_unverified_dst_from_staged_src() {
-        let dir = unique_test_dir("retry_stale_dst_from_src");
-        let stage = dir.join(".stage");
-        let save = dir.join("Torrent");
-        std::fs::create_dir_all(&stage)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::create_dir_all(&save)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = stage.join("a.bin");
-        let dst = save.join("a.bin");
-        std::fs::write(&src, b"fresh complete payload")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(&dst, b"stale")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let outcome = super::move_completion_item(
-            &src,
-            &dst,
-            b"fresh complete payload".len() as u64,
-            true,
-            true,
-            false,
-        );
-        match outcome {
-            Ok(super::CompletionMoveOutcome::Moved) => {}
-            other => panic!("unexpected completion move outcome: {other:?}"),
-        }
-        assert_eq!(
-            std::fs::read(&dst).unwrap_or_default(),
-            b"fresh complete payload"
-        );
-        assert!(!src.exists(), "staged src should be moved out");
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    #[test]
-    fn completion_move_retry_accepts_verified_dst_when_src_residue_remains() {
-        let dir = unique_test_dir("retry_src_dst_residue");
-        let stage = dir.join(".stage");
-        let save = dir.join("Torrent");
-        std::fs::create_dir_all(&stage)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::create_dir_all(&save)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = stage.join("a.bin");
-        let dst = save.join("a.bin");
-        std::fs::write(&src, b"payload")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(&dst, b"payload")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let outcome =
-            super::move_completion_item(&src, &dst, b"payload".len() as u64, true, true, true);
-        match outcome {
-            Ok(super::CompletionMoveOutcome::PriorSuccess) => {}
-            other => panic!("unexpected completion move outcome: {other:?}"),
-        }
-        assert_eq!(std::fs::read(&dst).unwrap_or_default(), b"payload");
-        assert!(
-            !src.exists(),
-            "verified prior success should clean staging residue when possible"
-        );
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    #[test]
-    fn completion_move_retry_rejects_verified_dst_with_wrong_length() {
-        let dir = unique_test_dir("retry_dst_wrong_len");
-        let stage = dir.join(".stage");
-        let save = dir.join("Torrent");
-        std::fs::create_dir_all(&stage)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::create_dir_all(&save)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = stage.join("a.bin");
-        let dst = save.join("a.bin");
-        std::fs::write(&dst, b"payload plus trailing bytes")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let outcome =
-            super::move_completion_item(&src, &dst, b"payload".len() as u64, true, true, true);
-        match outcome {
-            Ok(super::CompletionMoveOutcome::MissingSource) => {}
-            other => panic!("oversized dst must not be accepted: {other:?}"),
-        }
-
-        if let Err(error) = std::fs::remove_dir_all(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    #[test]
-    fn completion_move_retry_accepts_verified_zero_length_dst() {
-        let dir = unique_test_dir("retry_dst_zero_len");
-        let stage = dir.join(".stage");
-        let save = dir.join("Torrent");
-        std::fs::create_dir_all(&stage)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::create_dir_all(&save)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = stage.join("empty.bin");
-        let dst = save.join("empty.bin");
-        std::fs::write(&dst, b"")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let outcome = super::move_completion_item(&src, &dst, 0, true, true, true);
-        match outcome {
-            Ok(super::CompletionMoveOutcome::PriorSuccess) => {}
-            other => panic!("zero-length dst with exact length should be accepted: {other:?}"),
-        }
 
         if let Err(error) = std::fs::remove_dir_all(&dir)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -18794,383 +18527,8 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // move_path 三级降级链 + 完成幂等哨兵 (BUG-BT-DIR-RENAME-2X)。
-    // -------------------------------------------------------------------------
-
-    /// 核心回归守卫(Windows):目录内存在打开的子文件句柄(FULL share =
-    /// Rust/librqbit 默认)时,目录 rename 失败,move_path 必须经逐文件
-    /// rename 降级成功——且是 rename(零拷贝)而非 copy。
-    /// 判别法:move 后经原句柄写入,dst 文件长度反映写入 ⟹ 同一底层文件。
-    #[cfg(windows)]
     #[test]
-    fn move_path_dir_falls_back_per_file_with_open_handle() {
-        use std::io::{Seek, Write};
-        let base = unique_test_dir("fallback");
-        let src_top = base.join("src").join("Torrent");
-        std::fs::create_dir_all(src_top.join("sub"))
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let file_path = src_top.join("sub").join("file.bin");
-        std::fs::write(&file_path, vec![0x55u8; 4096]).expect("write held-file fixture");
-        std::fs::write(src_top.join("a.bin"), b"aaaa")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let dst_top = base.join("dst").join("Torrent");
-        std::fs::create_dir_all(base.join("dst"))
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        // FULL-share 打开(read+write:只读句柄无法用于写入判别)。
-        let mut handle = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&file_path)
-        {
-            Ok(h) => h,
-            Err(e) => panic!("open handle: {e}"),
-        };
-
-        let result = super::move_path(&src_top, &dst_top);
-        assert!(result.is_ok(), "move_path failed: {result:?}");
-        // dst 结构完整。
-        assert!(dst_top.join("sub").join("file.bin").exists());
-        assert!(dst_top.join("a.bin").exists());
-        // src 骨架消失。
-        assert!(!src_top.exists(), "src skeleton should be removed");
-
-        // rename/copy 判别:句柄开于 pos=0,先 seek 到末尾再追加 4096 字节
-        // → 若 dst 是同一底层文件(rename),其长度增长;copy 快照不受影响。
-        handle
-            .seek(std::io::SeekFrom::End(0))
-            .expect("seek held file");
-        handle.write_all(&[0xAAu8; 4096]).expect("write held file");
-        handle.flush().expect("flush held file");
-        drop(handle);
-        let dst_len = std::fs::metadata(dst_top.join("sub").join("file.bin"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        assert_eq!(
-            dst_len, 8192,
-            "dst must be the SAME underlying file (rename), not a copy snapshot"
-        );
-
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// 瞬时独占锁(share_mode(0),AV 风格)释放后,move_file 在重试预算内
-    /// 以 rename 成功。判别法:share=0 与任何第二句柄互斥,不能用句柄写入
-    /// 法——改用 creation time(rename 保留、copy 产生新文件不保留)。
-    #[cfg(windows)]
-    #[test]
-    fn move_file_retries_transient_lock() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let base = unique_test_dir("retry");
-        std::fs::create_dir_all(&base)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = base.join("locked.bin");
-        std::fs::write(&src, vec![1u8; 1024]).expect("write locked-file fixture");
-        let src_created = std::fs::metadata(&src)
-            .and_then(|m| m.created())
-            .expect("source creation time");
-
-        let src_clone = src.clone();
-        let locker = std::thread::spawn(move || {
-            // share_mode(0):完全独占——rename 期间报 ERROR_SHARING_VIOLATION。
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&src_clone);
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(f);
-        });
-        // 让 locker 先拿到句柄。
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
-        let dst = base.join("moved.bin");
-        let mut budget = super::RETRY_SLEEP_BUDGET;
-        // replace=true(容器 merge 子文件语义):本测试判别 rename vs copy 用
-        // creation time,claim 占位(replace=false)会因 NTFS tunneling 污染
-        // 判别;瞬时锁重试逻辑与占名协议正交。
-        let result = super::move_file(&src, &dst, &mut budget, true);
-        locker.join().expect("lock holder must not panic");
-
-        assert!(result.is_ok(), "move_file failed: {result:?}");
-        assert!(dst.exists() && !src.exists());
-        // creation time 一致 ⟹ rename(同一文件);copy 会新建文件。
-        let dst_created = std::fs::metadata(&dst)
-            .and_then(|m| m.created())
-            .expect("destination creation time");
-        assert_eq!(
-            src_created, dst_created,
-            "creation time must survive (rename), copy would mint a new one"
-        );
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// copy 成功但 remove_file(src) 被第三方句柄(可读不可删)阻塞时,
-    /// move_file 必须返回 Ok(dst 已是完整副本)——防"伪失败"把整次
-    /// completion 标 ERROR 触发无谓重验重下。
-    #[cfg(windows)]
-    #[test]
-    fn move_file_copy_succeeds_remove_blocked_returns_ok() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let base = unique_test_dir("copyok");
-        std::fs::create_dir_all(&base)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = base.join("held.bin");
-        std::fs::write(&src, vec![7u8; 2048]).expect("write readable-file fixture");
-
-        // share = READ only(无 DELETE):rename 报 32、copy 可读、remove 失败。
-        let holder = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1) // FILE_SHARE_READ
-            .open(&src);
-        assert!(holder.is_ok());
-
-        let dst = base.join("copied.bin");
-        let mut budget = 0u32; // 预算清零:立即走 copy 兜底
-        let result = super::move_file(&src, &dst, &mut budget, false);
-        assert!(result.is_ok(), "copy-succeeded case must be Ok: {result:?}");
-        assert_eq!(
-            std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0),
-            2048,
-            "dst must be a complete copy"
-        );
-        // src 残留(由 staging 清理兜底)——行为符合设计。
-        assert!(src.exists());
-        drop(holder);
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// dst 不可达(父目录缺失)时 move_file 干净失败:返回 Err、src 完整
-    /// 可重试、无任何 dst 残留。
-    ///
-    /// 注:本测试中 copy 在创建目标文件之前即失败(NotFound),不产生
-    /// 半成品——`move_file` 内清理行(copy 中途失败删 dst)针对的是
-    /// ENOSPC/覆盖写失败等真正的中途失败,单测无法可靠构造(需磁盘满),
-    /// 该防线由代码审查与 saturating 语义保证。
-    #[test]
-    fn move_file_fails_cleanly_when_dst_unreachable() {
-        let base = unique_test_dir("cleanup");
-        std::fs::create_dir_all(&base)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = base.join("data.bin");
-        std::fs::write(&src, vec![3u8; 512]).expect("write move-failure fixture");
-        // dst 指向不存在的父目录深处 → rename 与 copy 双双失败。
-        let dst = base.join("no_such_parent").join("data.bin");
-
-        let mut budget = 0u32;
-        let result = super::move_file(&src, &dst, &mut budget, false);
-        assert!(result.is_err(), "must fail when dst parent missing");
-        assert!(!dst.exists(), "no partial dst may remain");
-        assert!(src.exists(), "src must stay intact for retry");
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // move_file — replace=false claim semantics + replace=true merge overwrite
-    // (atomic claim protocol closing the REPLACE rename TOCTOU window).
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn move_file_replace_false_dst_exists_fails_preserves_both() {
-        let base = unique_test_dir("claim_exists");
-        std::fs::create_dir_all(&base)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = base.join("src.bin");
-        let dst = base.join("dst.bin");
-        std::fs::write(&src, b"incoming")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(&dst, b"original")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let mut budget = 0u32;
-        let result = super::move_file(&src, &dst, &mut budget, false);
-        match result {
-            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
-            Ok(()) => panic!("replace=false must not overwrite an occupied dst"),
-        }
-        assert_eq!(std::fs::read(&dst).unwrap_or_default(), b"original");
-        assert_eq!(std::fs::read(&src).unwrap_or_default(), b"incoming");
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    #[test]
-    fn move_file_replace_false_dst_free_succeeds() {
-        let base = unique_test_dir("claim_free");
-        std::fs::create_dir_all(&base)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = base.join("src.bin");
-        let dst = base.join("dst.bin");
-        std::fs::write(&src, b"payload")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let mut budget = 0u32;
-        let result = super::move_file(&src, &dst, &mut budget, false);
-        assert!(
-            result.is_ok(),
-            "replace=false must succeed on a free dst: {result:?}"
-        );
-        assert_eq!(std::fs::read(&dst).unwrap_or_default(), b"payload");
-        assert!(!src.exists(), "src must be gone after a successful move");
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    #[test]
-    fn move_file_replace_true_dst_exists_overwrites() {
-        let base = unique_test_dir("merge_overwrite");
-        std::fs::create_dir_all(&base)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let src = base.join("src.bin");
-        let dst = base.join("dst.bin");
-        std::fs::write(&src, b"new-content")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(&dst, b"stale")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let mut budget = 0u32;
-        let result = super::move_file(&src, &dst, &mut budget, true);
-        assert!(
-            result.is_ok(),
-            "replace=true must overwrite dst: {result:?}"
-        );
-        assert_eq!(std::fs::read(&dst).unwrap_or_default(), b"new-content");
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// I-5 回归:status==3 + staging 残留与 save_dir 已有完整产物同名
-    /// (move 循环全部成功后,"copy 成功 remove 被阻塞"留下的副本)时,
-    /// rescue 必须丢弃残留,绝不 dedup 成 `Torrent (1)` 再覆写 DB 指针
-    /// (那会让真实产物变成无引用孤儿)。fast path 与 fallback 均须防御。
-    #[test]
-    fn rescue_drops_residue_when_product_already_in_save_dir() {
-        let save = unique_test_dir("rescue_residue");
-        let task_id = "residue-task-01";
-        // save_dir 内已有完整产物(3 文件)。
-        let product = save.join("Torrent");
-        std::fs::create_dir_all(product.join("sub"))
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(product.join("a.bin"), b"complete-a")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(product.join("b.bin"), b"complete-b")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(product.join("sub").join("c.bin"), b"complete-c")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        // staging 内同名残留(仅含 1 个文件的副本)。
-        let stage = super::bt_stage_dir(&save.to_string_lossy(), task_id);
-        let residue = stage.join("Torrent");
-        std::fs::create_dir_all(&residue)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(residue.join("a.bin"), b"complete-a")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let input = vec![(
-            task_id.to_string(),
-            save.to_string_lossy().into_owned(),
-            "Torrent".to_string(),
-        )];
-        let updates = super::rescue_stranded_staging_files(&input, &HashMap::new());
-
-        assert!(
-            updates.is_empty(),
-            "residue must not produce DB updates (would repoint file_name)"
-        );
-        assert!(
-            !save.join("Torrent (1)").exists(),
-            "residue must never be dedup-moved to 'Torrent (1)'"
-        );
-        // 完整产物原封不动。
-        assert_eq!(
-            std::fs::read(product.join("a.bin")).unwrap_or_default(),
-            b"complete-a"
-        );
-        assert_eq!(
-            std::fs::read(product.join("sub").join("c.bin")).unwrap_or_default(),
-            b"complete-c"
-        );
-        // staging 连同残留被清理。
-        assert!(!stage.exists(), "staging residue should be dropped");
-        if let Err(error) = std::fs::remove_dir_all(&save)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    #[test]
-    fn rescue_drops_fallback_residue_when_container_child_already_landed() {
-        let save = unique_test_dir("rescue_container_child_residue");
-        let task_id = "container-residue-01";
-        let product = save.join("Movie Pack");
-        std::fs::create_dir_all(&product)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(product.join("movie.mkv"), b"complete-movie")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let stage = super::bt_stage_dir(&save.to_string_lossy(), task_id);
-        std::fs::create_dir_all(&stage)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(stage.join("movie.mkv"), b"complete-movie")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let input = vec![(
-            task_id.to_string(),
-            save.to_string_lossy().into_owned(),
-            "Movie Pack".to_string(),
-        )];
-        let updates = super::rescue_stranded_staging_files(&input, &HashMap::new());
-
-        assert!(
-            updates.is_empty(),
-            "container child residue must not repoint DB file_name"
-        );
-        assert!(
-            !save.join("movie.mkv").exists(),
-            "container child residue must not be moved into save_dir root"
-        );
-        assert_eq!(
-            std::fs::read(product.join("movie.mkv")).unwrap_or_default(),
-            b"complete-movie"
-        );
-        assert!(!stage.exists(), "staging residue should be dropped");
-        if let Err(error) = std::fs::remove_dir_all(&save)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// 哨兵复用:reuse_top 指向 save_dir 内已存在的**目录**(上次部分移动
-    /// 的自身产物)时,container 分支复用同名(merge 继续)而不 dedup 成
-    /// `Torrent (1)`;被外部占用为**文件**时放弃哨兵退回 fresh dedup
-    /// (防御 Windows rename(dir,file) 静默吞文件)。
-    #[test]
-    fn completion_layout_reuses_sentinel_top() {
+    fn completion_sentinel_cannot_claim_an_existing_directory() {
         let save = unique_test_dir("sentinel");
         let stage = save.join(".stage");
         std::fs::create_dir_all(&stage)
@@ -19178,7 +18536,7 @@ mod tests {
         let selected = completion_files(&["Torrent/a.bin", "Torrent/sub/b.bin"]);
         let claims = HashSet::new();
 
-        // Case 1: dst 是目录(自身上次产物)→ 复用。
+        // A sentinel only reserves the name, not a directory created later.
         std::fs::create_dir_all(save.join("Torrent"))
             .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
         let layout = super::compute_completion_layout(super::CompletionLayoutInput {
@@ -19199,7 +18557,7 @@ mod tests {
             Some(v) => v.top_level_name,
             None => panic!("layout should be Some"),
         };
-        assert_eq!(top, "Torrent", "existing dir must be reused, not deduped");
+        assert_eq!(top, "Torrent (1)");
 
         // Case 2: dst 被外部占用为文件 → 放弃哨兵,fresh dedup。
         std::fs::remove_dir_all(save.join("Torrent"))
@@ -19257,161 +18615,6 @@ mod tests {
         }
     }
 
-    /// rescue 必须把"与 current_file_name 精确同名的空壳目录"(fast-path
-    /// 命中场景,逐文件降级 move 后的残留骨架)删除而非当数据移动——
-    /// 否则 dedup 会把空壳移成 `<name> (1)/` 并污染 DB file_name。
-    #[test]
-    fn rescue_skips_empty_shell_dirs() {
-        let save = unique_test_dir("rescue_shell");
-        let task_id = "shelltask-0001";
-        let stage = super::bt_stage_dir(&save.to_string_lossy(), task_id);
-        // 空壳:与 current_file_name 同名、只含空目录树。
-        std::fs::create_dir_all(stage.join("Torrent").join("sub"))
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let input = vec![(
-            task_id.to_string(),
-            save.to_string_lossy().into_owned(),
-            "Torrent".to_string(),
-        )];
-        let updates = super::rescue_stranded_staging_files(&input, &HashMap::new());
-
-        assert!(
-            updates.is_empty(),
-            "empty shell must not produce DB updates"
-        );
-        assert!(
-            !save.join("Torrent").exists() && !save.join("Torrent (1)").exists(),
-            "empty shell must not be moved into save_dir"
-        );
-        assert!(!stage.exists(), "staging dir should be cleaned up");
-        if let Err(error) = std::fs::remove_dir_all(&save)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// 大 N 降级路径正确性(500 文件 x 3 层嵌套)。打印耗时供人工确认,
-    /// 不做硬性时间断言(CI 计时不稳)。
-    #[test]
-    fn move_dir_recursive_large_n() {
-        let base = unique_test_dir("large_n");
-        let src = base.join("src");
-        for i in 0..5 {
-            for j in 0..10 {
-                let dir = src.join(format!("d{i}")).join(format!("e{j}"));
-                std::fs::create_dir_all(&dir)
-                    .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-                for k in 0..10 {
-                    std::fs::write(dir.join(format!("f{k}.bin")), [i as u8, j as u8, k as u8])
-                        .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
-                }
-            }
-        }
-        let dst = base.join("dst");
-        let started = std::time::Instant::now();
-        let mut budget = super::RETRY_SLEEP_BUDGET;
-        let result = super::move_dir_recursive(&src, &dst, &mut budget);
-        println!("move_dir_recursive 500 files took {:?}", started.elapsed());
-        assert!(result.is_ok(), "{result:?}");
-        // 抽查结构与内容。
-        let sample = dst.join("d4").join("e9").join("f9.bin");
-        assert_eq!(
-            std::fs::read(&sample).expect("read migrated sample"),
-            vec![4u8, 9, 9]
-        );
-        let mut count = 0usize;
-        fn count_files(dir: &std::path::Path, count: &mut usize) {
-            for entry in std::fs::read_dir(dir).expect("read migrated directory") {
-                let entry = entry.expect("read migrated directory entry");
-                if entry.path().is_dir() {
-                    count_files(&entry.path(), count);
-                } else {
-                    *count += 1;
-                }
-            }
-        }
-        count_files(&dst, &mut count);
-        assert_eq!(count, 500);
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// 单个子项失败不得中止兄弟项:可移动的文件全部移出,函数返回首个错误。
-    #[test]
-    fn move_dir_recursive_continues_after_child_error() {
-        let base = unique_test_dir("continue");
-        let src = base.join("src");
-        std::fs::create_dir_all(&src)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(src.join("ok1.bin"), b"1")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(src.join("ok2.bin"), b"2")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let dst = base.join("dst");
-        std::fs::create_dir_all(&dst)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        // 预置一个与 src 子目录同名的**文件**,令该子项的 create_dir_all 失败。
-        std::fs::create_dir_all(src.join("blocked"))
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(src.join("blocked").join("inner.bin"), b"x")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(dst.join("blocked"), b"i am a file")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let mut budget = super::RETRY_SLEEP_BUDGET;
-        let result = super::move_dir_recursive(&src, &dst, &mut budget);
-        assert!(result.is_err(), "blocked child must surface an error");
-        // 兄弟文件仍全部移出。
-        assert!(dst.join("ok1.bin").exists() && dst.join("ok2.bin").exists());
-        assert!(!src.join("ok1.bin").exists());
-        // 被阻塞子项的数据保留在 src,可重试。
-        assert!(src.join("blocked").join("inner.bin").exists());
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    /// merge 语义幂等:dst 已存在子文件为旧/截断版本时必须被 src 版本覆盖,
-    /// 防止中断残留(截断文件)在重试合并后永久留存。
-    #[test]
-    fn move_dir_recursive_merge_overwrites_stale_child_file() {
-        let base = unique_test_dir("merge_stale_child");
-        let src = base.join("src");
-        let dst = base.join("dst");
-        std::fs::create_dir_all(&src)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::create_dir_all(&dst)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        // src carries the fresh, complete content.
-        std::fs::write(src.join("a.bin"), b"fresh-full-content")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        // dst already has a stale/truncated same-name file from a prior
-        // interrupted move — merge must overwrite it, not leave it stuck.
-        std::fs::write(dst.join("a.bin"), b"old")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let mut budget = 0u32;
-        let result = super::move_dir_recursive(&src, &dst, &mut budget);
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(
-            std::fs::read(dst.join("a.bin")).unwrap_or_default(),
-            b"fresh-full-content"
-        );
-        if let Err(error) = std::fs::remove_dir_all(&base)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    // -------------------------------------------------------------------------
     // dedup_name_in_dir — case-folded disk scan, `.fdownloading` occupancy,
     // and `avoid` set (BUG-BT-DEDUP-CASE-FOLD / cross-task claim guard).
     // -------------------------------------------------------------------------
@@ -19761,55 +18964,6 @@ mod tests {
         assert_eq!(
             top, "movie (1).mkv",
             "fresh dedup must avoid a name claimed by another concurrent task"
-        );
-        if let Err(error) = std::fs::remove_dir_all(&save)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // rescue_stranded_staging_files — claims_by_dir avoidance: the recovery
-    // path is also subject to the cross-task sentinel-claim guard.
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn rescue_stranded_staging_files_avoids_claimed_name() {
-        let save = unique_test_dir("rescue_claimed");
-        std::fs::create_dir_all(&save)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        let task_id = "claimed-task-01";
-        let stage = super::bt_stage_dir(&save.to_string_lossy(), task_id);
-        std::fs::create_dir_all(&stage)
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-        std::fs::write(stage.join("data.bin"), b"payload")
-            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
-
-        let save_dir_string = save.to_string_lossy().into_owned();
-        let input = vec![(
-            task_id.to_string(),
-            save_dir_string.clone(),
-            "data.bin".to_string(),
-        )];
-        let mut claimed = HashSet::new();
-        claimed.insert("data.bin".to_string());
-        let mut claims_by_dir = HashMap::new();
-        claims_by_dir.insert(save_dir_string, claimed);
-
-        let updates = super::rescue_stranded_staging_files(&input, &claims_by_dir);
-
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].0, task_id);
-        assert_ne!(
-            updates[0].1, "data.bin",
-            "claimed name must not be reused by rescue (cross-task hijack)"
-        );
-        assert_eq!(updates[0].1, "data (1).bin");
-        assert!(save.join("data (1).bin").exists());
-        assert!(
-            !stage.exists(),
-            "staging dir should be cleaned up after move"
         );
         if let Err(error) = std::fs::remove_dir_all(&save)
             && error.kind() != std::io::ErrorKind::NotFound

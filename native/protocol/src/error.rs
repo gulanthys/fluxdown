@@ -114,6 +114,8 @@ pub enum ErrorReason {
     TaskFilesInUse,
     /// 删除任务：任务文件无法删除（权限 / 磁盘 / 清理超时等）；任务记录已保留。
     TaskFilesNotDeleted,
+    /// The host cannot establish exclusive authority over a published file.
+    ProductAuthorityRequired,
     /// 文件清理尚未完成，必须从原保存位置恢复清理后才能编辑路径。
     TaskFileClearPending,
     /// The new origin cannot receive the task's stored request context.

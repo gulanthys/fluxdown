@@ -24,11 +24,57 @@ const DAEMON_START_HOLD: &str = "hold-test-daemon-start";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[path = "../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
+
+// Only the test executables accept a fixture pin. Both hosts use the same
+// independently provisioned index across daemon replacement and agent restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires FLUXDOWN_TEST_DAEMON_BIN=<absolute fluxdownd path>"]
+#[ignore = "child of spawn_agent"]
+async fn provisioned_agent() {
+    let data = PathBuf::from(std::env::var_os("FLUXDOWN_DATA_DIR").unwrap());
+    let control = data.with_extension("control").canonicalize().unwrap();
+    let pin = serde_json::from_str(&std::env::var("TEST_INDEX_PIN").unwrap()).unwrap();
+    let registry = fluxdown_storage_guard::Registry::open(&control, pin).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let shutdown = cancel.clone();
+    let mut stop =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    tokio::spawn(async move {
+        stop.recv().await;
+        shutdown.cancel();
+    });
+    let host = fluxdown_agent::shell::ShellHost::without_tray(
+        fluxdown_protocol::TrayUnavailableReason::NotBuilt,
+        false,
+    );
+    fluxdown_agent::runtime::run_registered(cancel, host, None, registry)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn shipped_agent_refuses_an_unregistered_root() {
+    let root = std::env::temp_dir().join(format!("fluxdown-standalone-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_fluxdown-agent"))
+        .env("HOME", &root)
+        .env("FLUXDOWN_DATA_DIR", &root)
+        .env("FLUXDOWN_AGENT_DATA_DIR", root.join("agent"))
+        .env_remove("FLUXDOWN_AGENT_TOKEN_FILE")
+        .output()
+        .unwrap();
+    let empty = root.read_dir().unwrap().next().is_none();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(!result.status.success());
+    assert!(empty);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires FLUXDOWN_TEST_DAEMON_HARNESS=<absolute daemon test executable>"]
 async fn client_observes_daemon_stale_recovery_and_agent_restart_state_restoration() {
     let daemon_binary = PathBuf::from(
-        std::env::var_os("FLUXDOWN_TEST_DAEMON_BIN").expect("FLUXDOWN_TEST_DAEMON_BIN is required"),
+        std::env::var_os("FLUXDOWN_TEST_DAEMON_HARNESS").expect("daemon test executable required"),
     );
     assert!(
         daemon_binary.is_absolute(),
@@ -157,10 +203,10 @@ async fn client_observes_daemon_stale_recovery_and_agent_restart_state_restorati
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires FLUXDOWN_TEST_DAEMON_BIN=<absolute fluxdownd path>"]
+#[ignore = "requires FLUXDOWN_TEST_DAEMON_HARNESS=<absolute daemon test executable>"]
 async fn rss_image_proxy_denial_survives_daemon_and_agent_transports() {
     let daemon_binary = PathBuf::from(
-        std::env::var_os("FLUXDOWN_TEST_DAEMON_BIN").expect("FLUXDOWN_TEST_DAEMON_BIN is required"),
+        std::env::var_os("FLUXDOWN_TEST_DAEMON_HARNESS").expect("daemon test executable required"),
     );
     assert!(daemon_binary.is_absolute() && daemon_binary.is_file());
     let root = std::env::temp_dir().join(format!("fluxdown-rss-preview-{}", uuid::Uuid::new_v4()));
@@ -313,20 +359,20 @@ async fn rss_image_proxy_denial_survives_daemon_and_agent_transports() {
 /// 完全退出（握手前 `system.shutdown`，即版本替换与托盘「退出」共用的路径）：daemon 先
 /// 优雅退出，agent 随后以 `service-quit` 关闭 UI 连接并正常退出，且不再拉起 daemon。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires FLUXDOWN_TEST_DAEMON_BIN=<absolute fluxdownd path>"]
+#[ignore = "requires FLUXDOWN_TEST_DAEMON_HARNESS=<absolute daemon test executable>"]
 async fn full_quit_stops_daemon_then_agent_and_tells_clients_not_to_reconnect() {
     assert_full_quit(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires FLUXDOWN_TEST_DAEMON_BIN=<absolute fluxdownd path>"]
+#[ignore = "requires FLUXDOWN_TEST_DAEMON_HARNESS=<absolute daemon test executable>"]
 async fn scheduled_quit_stops_daemon_then_agent_and_tells_clients_not_to_reconnect() {
     assert_full_quit(true).await;
 }
 
 async fn assert_full_quit(scheduled: bool) {
     let daemon_binary = PathBuf::from(
-        std::env::var_os("FLUXDOWN_TEST_DAEMON_BIN").expect("FLUXDOWN_TEST_DAEMON_BIN is required"),
+        std::env::var_os("FLUXDOWN_TEST_DAEMON_HARNESS").expect("daemon test executable required"),
     );
     assert!(daemon_binary.is_file(), "daemon test binary does not exist");
     let root = std::env::temp_dir().join(format!(
@@ -413,14 +459,35 @@ async fn assert_full_quit(scheduled: bool) {
 }
 
 struct StackGuard {
+    _control: ControlDirectory,
     agent: Option<Child>,
     daemon_pid_file: PathBuf,
     daemon_cleaned: bool,
 }
 
+struct ControlDirectory(PathBuf);
+
+impl Drop for ControlDirectory {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, "local stack registry cleanup failed");
+        }
+    }
+}
+
 impl StackGuard {
     fn new(daemon_pid_file: PathBuf) -> Self {
+        let root = daemon_pid_file.parent().unwrap();
+        let agent = root.join("agent");
+        std::fs::create_dir(&agent).unwrap();
+        let control = root.with_extension("control");
+        storage_fixture::provision(
+            &control,
+            &[(root, &["daemon", "engine"]), (&agent, &["agent"])],
+        )
+        .unwrap();
         Self {
+            _control: ControlDirectory(control),
             agent: None,
             daemon_pid_file,
             daemon_cleaned: false,
@@ -492,7 +559,7 @@ impl Drop for StackGuard {
 fn create_daemon_wrapper(root: &Path, daemon: &Path, pid_file: &Path) -> PathBuf {
     let wrapper = root.join("fluxdownd-test-wrapper.sh");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nwhile [ -f '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nwhile [ -f '{}' ]; do sleep 0.05; done\nexec '{}' --ignored --exact process_contract::provisioned_child --nocapture\n",
         pid_file.display(),
         root.join(DAEMON_START_HOLD).display(),
         daemon.display()
@@ -517,7 +584,13 @@ fn spawn_agent(
     // 避免与本机正在运行的 agent 冲突。
     let home = short_home(root);
     std::fs::create_dir_all(&home).expect("create isolated agent HOME");
-    Command::new(env!("CARGO_BIN_EXE_fluxdown-agent"))
+    let pin = fluxdown_storage_guard::identity(
+        &std::fs::File::open(root.with_extension("control").join("scopes.json")).unwrap(),
+    )
+    .unwrap();
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "provisioned_agent", "--nocapture"])
+        .env("TEST_INDEX_PIN", serde_json::to_string(&pin).unwrap())
         .env("HOME", home)
         .env("FLUXDOWN_DATA_DIR", root)
         .env("FLUXDOWN_AGENT_DATA_DIR", root.join("agent"))

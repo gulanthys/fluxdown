@@ -1251,8 +1251,8 @@ fn table_total(len: usize) -> Option<u64> {
 /// 投递日志保留上限（与引擎内存环一致）。
 pub const WEBHOOK_DELIVERY_LIMIT: usize = 1000;
 
-/// 把一批投递记录按 `deliveryId` 合并进列表：同 id 以增量为准，结果按 `timestampMs`
-/// 降序并截到 [`WEBHOOK_DELIVERY_LIMIT`]。增量为空时列表不变——清空由
+/// 按 `deliveryId` 合并，重复 ID 只取本批最后一条。与持久历史相同，按
+/// `(timestampMs, deliveryId)` 降序截到 [`WEBHOOK_DELIVERY_LIMIT`]。空增量不清空——清空由
 /// [`DaemonEvent::WebhooksCleared`] 显式表达。
 pub fn merge_webhook_deliveries(
     current: &mut Vec<WebhookDeliveryDto>,
@@ -1261,13 +1261,17 @@ pub fn merge_webhook_deliveries(
     if delta.is_empty() {
         return;
     }
-    let incoming: std::collections::HashSet<&str> = delta
+    let incoming: std::collections::HashMap<_, _> = delta
         .iter()
-        .map(|delivery| delivery.delivery_id.as_str())
+        .map(|delivery| (delivery.delivery_id.as_str(), delivery))
         .collect();
-    current.retain(|delivery| !incoming.contains(delivery.delivery_id.as_str()));
-    current.extend(delta.iter().cloned());
-    current.sort_by_key(|delivery| std::cmp::Reverse(delivery.timestamp_ms));
+    current.retain(|delivery| !incoming.contains_key(delivery.delivery_id.as_str()));
+    current.extend(incoming.into_values().cloned());
+    current.sort_unstable_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| b.delivery_id.cmp(&a.delivery_id))
+    });
     current.truncate(WEBHOOK_DELIVERY_LIMIT);
 }
 
@@ -1751,6 +1755,39 @@ mod tests {
         assert!(
             !snapshot.webhook_deliveries[0].success,
             "same id takes the delta version"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn webhook_same_millisecond_cut_is_independent_of_batch_order() -> Result<(), serde_json::Error>
+    {
+        let mut snapshot = super::DaemonSnapshot::default();
+        let deliveries = (0..super::WEBHOOK_DELIVERY_LIMIT)
+            .map(|n| sample_delivery(&format!("d{n:04}"), 42))
+            .collect::<Result<Vec<_>, _>>()?;
+        super::apply_daemon_event(&mut snapshot, &DaemonEvent::WebhooksChanged(deliveries));
+        let mut final_attempt = sample_delivery("z", 42)?;
+        final_attempt.success = false;
+        super::apply_daemon_event(
+            &mut snapshot,
+            &DaemonEvent::Engine(super::WsServerMsg::WebhookDeliveriesChanged {
+                deliveries: vec![
+                    sample_delivery("z", 60)?,
+                    sample_delivery("late", 41)?,
+                    final_attempt,
+                ],
+            }),
+        );
+        let rows = &snapshot.webhook_deliveries;
+        assert_eq!(rows.len(), super::WEBHOOK_DELIVERY_LIMIT);
+        assert_eq!(rows[0].delivery_id, "z");
+        assert_eq!(rows[0].timestamp_ms, 42);
+        assert!(!rows[0].success);
+        assert_eq!(rows.last().unwrap().delivery_id, "d0001");
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].delivery_id > pair[1].delivery_id)
         );
         Ok(())
     }

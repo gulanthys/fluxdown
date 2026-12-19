@@ -30,10 +30,6 @@ use crate::config::demo_allows;
 use crate::event_hub::DaemonEventHub;
 use crate::selection::DaemonSelection;
 
-/// `daemon.task.seedLocal` 读取现成 `.torrent` 的大小上限。
-#[cfg(feature = "bt")]
-const SEED_LOCAL_TORRENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
-
 /// `daemon.task.seedLocal` 的生成种子参数 → 引擎选项；不合法的字段在哈希之前就报出来。
 #[cfg(feature = "bt")]
 fn seed_local_build_options(
@@ -71,8 +67,95 @@ fn seed_local_build_options(
     Ok(options)
 }
 
+#[derive(Default)]
+struct ThrottleState {
+    leases: HashMap<String, ThrottleOverrideParams>,
+    waiting: HashMap<String, tokio::sync::oneshot::Sender<bool>>,
+    revision: u64,
+    installed: u64,
+    running: bool,
+}
+
+/// One coalesced wake per daemon. Only the engine actor installs a snapshot.
+#[derive(Default)]
+pub struct ThrottleTarget(Mutex<ThrottleState>);
+
+impl ThrottleTarget {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ThrottleState> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn replace(
+        self: &Arc<Self>,
+        actor: &DaemonActorHandle,
+        id: &str,
+        value: Option<ThrottleOverrideParams>,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        let mut state = self.lock();
+        if let Some(old) = state.waiting.remove(id) {
+            let _superseded = old.send(false);
+        }
+        let response = if let Some(value) = value {
+            if value.download_limit_bytes.is_none() && value.upload_limit_bytes.is_none() {
+                state.leases.remove(id);
+            } else {
+                state.leases.insert(id.to_owned(), value);
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.waiting.insert(id.to_owned(), tx);
+            Some(rx)
+        } else {
+            state.leases.remove(id)?;
+            None
+        };
+        state.revision = state.revision.wrapping_add(1);
+        if !state.running {
+            state.running = true;
+            let target = self.clone();
+            let actor = actor.clone();
+            tokio::spawn(async move {
+                loop {
+                    let result = actor
+                        .execute(ActorOperation::SetThrottleOverride(target.clone()))
+                        .await;
+                    let mut state = target.lock();
+                    if let Err(error) = result {
+                        tracing::warn!(%error, revision = state.revision, "unconfirmed throttle installation");
+                        state.waiting.clear();
+                    } else if state.installed != state.revision {
+                        continue;
+                    }
+                    state.running = false;
+                    break;
+                }
+            });
+        }
+        response
+    }
+
+    pub(crate) fn install(&self, apply: impl FnOnce(Option<u64>, Option<u64>)) {
+        let (revision, (down, up)) = {
+            let state = self.lock();
+            (
+                state.revision,
+                DaemonService::merged_throttle_override(&state.leases),
+            )
+        };
+        apply(down, up);
+        let mut state = self.lock();
+        state.installed = revision;
+        if state.revision == revision {
+            for (_, ack) in state.waiting.drain() {
+                let _delivered = ack.send(true);
+            }
+        }
+    }
+}
+
 /// daemon 运行时共享服务。
 pub struct DaemonService {
+    #[cfg(feature = "bt")]
+    pub(crate) seed_jobs: fluxdown_engine::bt_local_seed::LocalSeedJobs,
     hello: ServiceHello,
     events: DaemonEventHub,
     selections: DaemonSelection,
@@ -94,7 +177,7 @@ pub struct DaemonService {
     #[cfg(feature = "bt")]
     bt_guard: Option<Arc<fluxdown_engine::bt_guard::BtGuardHost>>,
     /// 各连接施加的纯内存临时限速租约（连接断开时自动清除）。
-    throttle_overrides: Mutex<HashMap<String, ThrottleOverrideParams>>,
+    throttle_overrides: Arc<ThrottleTarget>,
 }
 
 impl DaemonService {
@@ -122,6 +205,8 @@ impl DaemonService {
             None => egress,
         };
         Self {
+            #[cfg(feature = "bt")]
+            seed_jobs: Default::default(),
             hello,
             events,
             selections,
@@ -139,7 +224,7 @@ impl DaemonService {
             demo_url: None,
             #[cfg(feature = "bt")]
             bt_guard: None,
-            throttle_overrides: Mutex::new(HashMap::new()),
+            throttle_overrides: Arc::default(),
         }
     }
 
@@ -169,28 +254,8 @@ impl DaemonService {
 
     /// 连接断开时清理该连接持有的临时限速租约，避免 agent 异常退出导致 daemon 永久限速。
     pub fn clear_connection_throttle(&self, connection_id: &str) {
-        let next = {
-            let mut guard = self
-                .throttle_overrides
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.remove(connection_id).is_none() {
-                return;
-            }
-            Self::merged_throttle_override(&guard)
-        };
-        let actor = self.actor.clone();
-        tokio::spawn(async move {
-            if let Err(error) = actor
-                .execute(ActorOperation::SetThrottleOverride {
-                    download_limit_bytes: next.0,
-                    upload_limit_bytes: next.1,
-                })
-                .await
-            {
-                tracing::debug!(%error, "clearing disconnected throttle override skipped");
-            }
-        });
+        self.throttle_overrides
+            .replace(&self.actor, connection_id, None);
     }
 
     /// 接入 BT 防吸血宿主（`daemon.bt.guard.*` 的数据面）。
@@ -238,6 +303,15 @@ impl DaemonService {
     pub fn task(&self, task_id: &str) -> Option<fluxdown_protocol::TaskDto> {
         self.events
             .inspect(|snapshot| snapshot.task(task_id).cloned())
+    }
+
+    pub(crate) async fn read_delivery(
+        &self,
+        task: &fluxdown_protocol::TaskDto,
+    ) -> Result<(fluxdown_engine::db::DeliveryReader, u64), fluxdown_engine::db::DbError> {
+        self.db
+            .read_delivery(&task.task_id, &task.save_dir, &task.file_name)
+            .await
     }
 
     /// Read a plugin PNG resource scoped to a live view session.
@@ -301,6 +375,29 @@ impl DaemonService {
                         .inspect(|snapshot| list_tasks(snapshot, &params))?,
                 )
             }
+            method::DAEMON_TASK_CHECK_DELIVERY => {
+                require_local_agent(is_local_agent)?;
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct CheckDelivery {
+                    task_id: String,
+                    save_dir: String,
+                    file_name: String,
+                    identity: (u64, u64),
+                }
+                let request = parse_params::<CheckDelivery>(params)?;
+                let (reader, _) = self
+                    .db
+                    .read_delivery(&request.task_id, &request.save_dir, &request.file_name)
+                    .await
+                    .map_err(|_| not_found())?;
+                to_value(
+                    reader
+                        .matches_handle(request.identity)
+                        .await
+                        .map_err(|_| not_found())?,
+                )
+            }
             method::DAEMON_TASK_GET => {
                 let params = parse_params::<GetTaskParams>(params)?;
                 if params.persisted {
@@ -361,7 +458,7 @@ impl DaemonService {
                     fluxdown_engine_protocol::task_speed_history_to_dto(query.task_id, history)
                 }))
             }
-            method::DAEMON_TASK_CREATE => self.create_task(params).await,
+            method::DAEMON_TASK_CREATE => self.create_task(connection_id, params).await,
             method::DAEMON_TASK_CREATE_FROM_TORRENT => {
                 #[cfg(feature = "bt")]
                 {
@@ -661,6 +758,10 @@ impl DaemonService {
             method::DAEMON_TASK_EDIT_INFO => {
                 let params = parse_params::<TaskEditInfoParams>(params)?;
                 if params.browser_source_only {
+                    let fence = || self.db.redownload_fence(&params.task.id);
+                    let before = fence()
+                        .await
+                        .map_err(|error| internal_error(format!("{error:#}")))?;
                     let task = self
                         .db
                         .load_task_by_id(&params.task.id)
@@ -669,6 +770,32 @@ impl DaemonService {
                             internal_error("could not read task recreation metadata".to_owned())
                         })?
                         .ok_or_else(not_found)?;
+                    // The table selection predates this read. A fresh fence alone
+                    // cannot authorize deleting a task edited since selection.
+                    if params.expected_recreation.is_some_and(|expected| {
+                        let source = if task.origin_url.is_empty() {
+                            &task.url
+                        } else {
+                            &task.origin_url
+                        };
+                        before.is_none()
+                            || expected.url != *source
+                            || expected.file_name != task.file_name
+                            || expected.save_dir != task.save_dir
+                            || expected.queue_id != task.queue_id
+                            || expected.referrer != task.referrer
+                            || expected.proxy_url != task.proxy_url
+                            || expected.checksum != task.checksum
+                            || expected.ignore_tls_errors != task.ignore_tls_errors
+                    }) || before
+                        != fence()
+                            .await
+                            .map_err(|error| internal_error(format!("{error:#}")))?
+                    {
+                        return Err(actor_error(ActorCallError::Operation(
+                            ActorError::TaskStateConflict("redownload projection changed".into()),
+                        )));
+                    }
                     let name_explicit = task.properties.name_explicit();
                     let browser_source = task.properties.browser_source.map(|source| {
                         fluxdown_protocol::daemon::BrowserSource {
@@ -679,6 +806,7 @@ impl DaemonService {
                     return Ok(json!({
                         "browserSource": browser_source,
                         "nameExplicit": name_explicit,
+                        "redownloadFence": before,
                         "hlsHint": task.hls_hint && (task.origin_url.is_empty() || task.origin_url == task.url),
                         "currentHlsUrl": task.hls_hint.then_some(task.url.as_str()),
                     }));
@@ -696,6 +824,52 @@ impl DaemonService {
                 self.execute_unit(ActorOperation::EditTask(Box::new(
                     fluxdown_engine_protocol::task_edit_to_engine(params),
                 )))
+                .await
+            }
+            method::DAEMON_TASK_RESULT_LIST => to_value(
+                self.db
+                    .task_results()
+                    .await
+                    .map_err(|_| internal_error("could not read task results".to_owned()))?,
+            ),
+            method::DAEMON_TASK_RESULT_REMOVE | method::DAEMON_TASK_RESULT_DECISION => {
+                let params = parse_params::<ResultRemoval>(params)?;
+                let operation = params
+                    .operation_id
+                    .as_deref()
+                    .map(|value| {
+                        uuid::Uuid::parse_str(value)
+                            .ok()
+                            .filter(|id| !id.is_nil())
+                            .ok_or_else(|| {
+                                invalid_argument("operationId", "invalid history operation")
+                            })
+                    })
+                    .transpose()?;
+                if method_name == method::DAEMON_TASK_RESULT_DECISION {
+                    let id = operation.ok_or_else(|| {
+                        invalid_argument("operationId", "missing history operation")
+                    })?;
+                    return to_value(
+                        self.db
+                            .history_decision(
+                                id,
+                                &params.task_id,
+                                params.status,
+                                params.result_revision,
+                            )
+                            .await
+                            .map_err(|_| {
+                                internal_error("could not read history decision".to_owned())
+                            })?,
+                    );
+                }
+                self.execute_unit(ActorOperation::RemoveTaskResult {
+                    operation,
+                    task_id: params.task_id,
+                    status: params.status,
+                    revision: params.result_revision,
+                })
                 .await
             }
             method::DAEMON_TASK_DELETE => {
@@ -716,6 +890,7 @@ impl DaemonService {
                 let operation = ActorOperation::RestartMissingFile {
                     task_id: params.id,
                     recreate_if_present: params.recreate_if_present,
+                    expected: params.redownload_fence,
                 };
                 if params.recreate_if_present {
                     match self.actor.execute(operation).await {
@@ -899,6 +1074,7 @@ impl DaemonService {
                 self.execute_unit(ActorOperation::ReorderQueue {
                     queue_id: params.queue_id,
                     task_ids: params.task_ids,
+                    scope: params.scope,
                 })
                 .await
             }
@@ -1091,25 +1267,15 @@ impl DaemonService {
                     download_limit_bytes: override_params.download_limit_bytes.filter(|&v| v > 0),
                     upload_limit_bytes: override_params.upload_limit_bytes.filter(|&v| v > 0),
                 };
-                let merged = {
-                    let mut guard = self
-                        .throttle_overrides
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if normalized.download_limit_bytes.is_none()
-                        && normalized.upload_limit_bytes.is_none()
-                    {
-                        guard.remove(connection_id);
-                    } else {
-                        guard.insert(connection_id.to_owned(), normalized);
-                    }
-                    Self::merged_throttle_override(&guard)
-                };
-                self.execute_unit(ActorOperation::SetThrottleOverride {
-                    download_limit_bytes: merged.0,
-                    upload_limit_bytes: merged.1,
-                })
-                .await
+                let ack = self
+                    .throttle_overrides
+                    .replace(&self.actor, connection_id, Some(normalized))
+                    .ok_or_else(|| internal_error("missing throttle receipt".into()))?;
+                match ack.await {
+                    Ok(true) => Ok(json!({ "ok": true })),
+                    Ok(false) => Err(internal_error("throttle request superseded".into())),
+                    Err(_) => Err(actor_error(ActorCallError::Unavailable)),
+                }
             }
             method::DAEMON_CONFIG_PROXY_TEST => {
                 let params = parse_params::<ProxyTestParams>(params)?;
@@ -1711,7 +1877,7 @@ impl DaemonService {
                 let params = parse_params::<PluginInstallParams>(params)?;
                 let bytes = self
                     .blobs
-                    .read(&params.blob_id, BlobKind::Plugin)
+                    .take(connection_id, &params.blob_id, BlobKind::Plugin)
                     .await
                     .map_err(|error| invalid_argument("blobId", &error.to_string()))?;
                 let identity = self
@@ -1719,10 +1885,6 @@ impl DaemonService {
                     .install_from_zip(bytes)
                     .await
                     .map_err(|error| plugin_package_error(Some("blobId"), &error))?;
-                self.blobs
-                    .consume(&params.blob_id, BlobKind::Plugin)
-                    .await
-                    .map_err(|error| internal_error(format!("{error:#}")))?;
                 let missing_components = self.plugin_missing_components(&identity).await;
                 to_value(fluxdown_protocol::InstalledPlugin {
                     identity,
@@ -1817,7 +1979,7 @@ impl DaemonService {
                 }
                 let bytes = self
                     .blobs
-                    .read(&params.blob_id, BlobKind::Plugin)
+                    .take(connection_id, &params.blob_id, BlobKind::Plugin)
                     .await
                     .map_err(|error| invalid_argument("blobId", &error.to_string()))?;
                 let entry = fluxdown_engine_protocol::market_entry_from_dto(params.entry);
@@ -1828,10 +1990,6 @@ impl DaemonService {
                 )
                 .await
                 .map_err(|error| market_error(&error))?;
-                self.blobs
-                    .consume(&params.blob_id, BlobKind::Plugin)
-                    .await
-                    .map_err(|error| internal_error(format!("{error:#}")))?;
                 let missing_components = self.plugin_missing_components(&identity).await;
                 to_value(fluxdown_protocol::InstalledPlugin {
                     identity,
@@ -1861,17 +2019,15 @@ impl DaemonService {
                 if self.task(&params.task_id).is_none() {
                     return Err(not_found());
                 }
-                self.plugin_manager()?
-                    .clear_task_resolver(&params.task_id)
+                self.plugin_manager()?;
+                let expected = self
+                    .db
+                    .redownload_fence(&params.task_id)
                     .await
-                    .map_err(|error| match error {
-                        fluxdown_engine::plugin::PluginError::InvalidSetting { key, message } => {
-                            invalid_argument(&key, &message)
-                        }
-                        other => internal_error(format!("{other:#}")),
-                    })?;
-                self.execute_unit(ActorOperation::ResumeTask {
+                    .map_err(|error| internal_error(format!("{error:#}")))?;
+                self.execute_unit(ActorOperation::IgnorePluginRetry {
                     task_id: params.task_id,
+                    expected,
                 })
                 .await
             }
@@ -2006,8 +2162,8 @@ impl DaemonService {
                     Err(error) => Err(actor_error(error)),
                 }
             }
-            method::DAEMON_WEBHOOK_CLEAR_DELIVERIES => {
-                self.execute_unit(ActorOperation::WebhookClear).await
+            method::DAEMON_WEBHOOK_CLEAR_DELIVERIES | method::AGENT_WEBHOOK_HISTORY => {
+                Err(unsupported_error("history changes require local user IPC"))
             }
             method::DAEMON_WEBHOOK_SIMULATE => {
                 match self.actor.execute(ActorOperation::WebhookSimulate).await {
@@ -2239,7 +2395,7 @@ impl DaemonService {
                     .map_err(|error| internal_error(error.to_string()))?;
                 let export_id = self
                     .blobs
-                    .put(BlobKind::Logs, &bytes)
+                    .put(connection_id, BlobKind::Logs, &bytes)
                     .await
                     .map_err(|error| internal_error(format!("{error:#}")))?;
                 Ok(json!({ "exportId": export_id }))
@@ -2330,20 +2486,20 @@ impl DaemonService {
     #[cfg(feature = "bt")]
     async fn create_from_torrent(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
         self.demo_forbid("torrent attachments")?;
-        let params = parse_params::<fluxdown_protocol::DaemonCreateFromTorrentParams>(params)?;
-        let task = self.task(&params.task_id).ok_or_else(not_found)?;
-        let bytes = crate::torrent_import::read_completed_torrent(&task).await?;
-        if !self.task(&params.task_id).is_some_and(|current| {
-            current.status == 3
-                && !current.file_missing
-                && current.file_name == task.file_name
-                && current.save_dir == task.save_dir
-        }) {
-            return Err(RpcErrorObject::application(
-                "the source torrent task changed while reading its artifact",
-                RpcErrorData::new(ApplicationErrorCode::Conflict, false),
+        if !self
+            .hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT)
+        {
+            return Err(unsupported_error(
+                "torrent import is not available on this host",
             ));
         }
+        let params = parse_params::<fluxdown_protocol::DaemonCreateFromTorrentParams>(params)?;
+        let task = self.task(&params.task_id).ok_or_else(not_found)?;
+        let (source, bytes) =
+            crate::torrent_import::read_completed_torrent(&self.db, &task).await?;
         let request = fluxdown_protocol::CreateTaskRequest {
             url: format!("torrent-file://{}", task.file_name),
             file_name: String::new(),
@@ -2371,6 +2527,8 @@ impl DaemonService {
             .execute(ActorOperation::CreateTask {
                 request: Box::new(request),
                 torrent_file_bytes: bytes,
+                torrent_source: Some(Box::new(source)),
+                torrent_blob_id: None,
                 fresh_download: false,
                 hls_hint: false,
                 hint_file_size: 0,
@@ -2382,8 +2540,9 @@ impl DaemonService {
             })
             .await
         {
-            Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
-                Ok(json!({ "taskId": task_id }))
+            Ok(ActorResult::Created(task_id)) => Ok(json!({ "taskId": task_id, "created": true })),
+            Ok(ActorResult::ExistingTask(task_id)) => {
+                Ok(json!({ "taskId": task_id, "created": false }))
             }
             Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
             Err(error) => Err(actor_error(error)),
@@ -2420,7 +2579,11 @@ impl DaemonService {
         })
     }
 
-    async fn create_task(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+    async fn create_task(
+        &self,
+        connection_id: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcErrorObject> {
         let params = parse_params::<DaemonCreateTaskParams>(params)?;
         self.demo_guard(&params.request.url)?;
         if params.torrent_blob_id.is_some()
@@ -2436,17 +2599,16 @@ impl DaemonService {
             ));
         }
         let bytes = match params.torrent_blob_id.as_deref() {
-            Some(blob_id) => {
-                self.blobs
-                    .read(blob_id, BlobKind::Torrent)
-                    .await
-                    .map_err(|error| {
-                        RpcErrorObject::application(
-                            error.to_string(),
-                            RpcErrorData::new(ApplicationErrorCode::NotFound, false),
-                        )
-                    })?
-            }
+            Some(blob_id) => self
+                .blobs
+                .take(connection_id, blob_id, BlobKind::Torrent)
+                .await
+                .map_err(|error| {
+                    RpcErrorObject::application(
+                        error.to_string(),
+                        RpcErrorData::new(ApplicationErrorCode::NotFound, false),
+                    )
+                })?,
             None => Vec::new(),
         };
         let result = self
@@ -2454,6 +2616,8 @@ impl DaemonService {
             .execute(ActorOperation::CreateTask {
                 request: Box::new(params.request),
                 torrent_file_bytes: bytes,
+                torrent_source: None,
+                torrent_blob_id: params.torrent_blob_id,
                 hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
                 hls_hint: params.hls_hint,
                 name_hint: params.name_hint.unwrap_or_default(),
@@ -2466,12 +2630,6 @@ impl DaemonService {
             .await;
         match result {
             Ok(ActorResult::Created(task_id)) => {
-                if let Some(blob_id) = params.torrent_blob_id
-                    && let Err(error) = self.blobs.consume(&blob_id, BlobKind::Torrent).await
-                {
-                    // The task has committed; blob cleanup cannot revoke its receipt.
-                    tracing::warn!(%error, %task_id, "committed torrent blob cleanup failed");
-                }
                 to_value(json!({ "taskId": task_id, "created": true }))
             }
             Ok(ActorResult::ExistingTask(task_id)) => {
@@ -2517,48 +2675,41 @@ impl DaemonService {
                 "torrentOutput must be an absolute path",
             ));
         }
-        let (torrent_bytes, generated) = match torrent_path {
-            Some(torrent_path) => {
-                let metadata = tokio::fs::metadata(torrent_path)
-                    .await
-                    .map_err(|error| invalid_argument("torrentPath", &error.to_string()))?;
-                if !metadata.is_file() || metadata.len() > SEED_LOCAL_TORRENT_MAX_BYTES {
-                    return Err(invalid_argument(
-                        "torrentPath",
-                        "torrentPath must be a .torrent file no larger than 32 MiB",
-                    ));
-                }
-                let bytes = tokio::fs::read(torrent_path)
-                    .await
-                    .map_err(|error| invalid_argument("torrentPath", &error.to_string()))?;
-                (bytes, false)
-            }
+        use fluxdown_engine::bt_local_seed::{LocalSeedError, TorrentSource};
+        use std::path::Path;
+        let options;
+        let source = match torrent_path {
+            Some(path) => TorrentSource::Existing(Path::new(path)),
             None => {
-                let options = seed_local_build_options(&params)?;
-                let bytes = fluxdown_engine::bt_local_seed::build_torrent(
-                    std::path::Path::new(&params.path),
-                    &options,
-                )
-                .await
-                .map_err(|error| match error {
-                    fluxdown_engine::bt_local_seed::LocalSeedError::InvalidArgument(message) => {
-                        invalid_argument("path", &message)
-                    }
-                    fluxdown_engine::bt_local_seed::LocalSeedError::Operation(message) => {
-                        internal_error(message)
-                    }
-                    error @ fluxdown_engine::bt_local_seed::LocalSeedError::Duplicate { .. } => {
-                        internal_error(error.to_string())
-                    }
-                })?;
-                (bytes, true)
+                options = seed_local_build_options(&params)?;
+                TorrentSource::Build(&options)
             }
         };
-        if !torrent_output.is_empty() {
-            tokio::fs::write(torrent_output, &torrent_bytes)
-                .await
-                .map_err(|error| invalid_argument("torrentOutput", &error.to_string()))?;
-        }
+        let prepared = self
+            .seed_jobs
+            .prepare_local_seed(
+                Path::new(&params.path),
+                source,
+                (!torrent_output.is_empty()).then(|| Path::new(torrent_output)),
+            )
+            .await
+            .map_err(|error| match error {
+                LocalSeedError::InvalidArgument(message) => invalid_argument(
+                    if torrent_path.is_some() {
+                        "torrentPath"
+                    } else {
+                        "path"
+                    },
+                    &message,
+                ),
+                LocalSeedError::Operation(message) => internal_error(message),
+                error @ LocalSeedError::OutputUnconfirmed(_) => {
+                    let mut data = RpcErrorData::new(ApplicationErrorCode::Internal, false);
+                    data.field = Some("torrentOutput".into());
+                    RpcErrorObject::application(error.to_string(), data)
+                }
+                error @ LocalSeedError::Duplicate { .. } => internal_error(error.to_string()),
+            })?;
         if params.create_only {
             return to_value(fluxdown_protocol::SeedLocalResultDto {
                 torrent_path: torrent_output.to_owned(),
@@ -2569,14 +2720,13 @@ impl DaemonService {
         match self
             .actor
             .execute(ActorOperation::SeedLocal {
-                path: params.path,
-                torrent_bytes,
+                prepared,
                 options: SeedLocalOptions {
                     unlimited: params.unlimited,
                     super_seeding: params.super_seeding,
                     // 刚为这份数据生成的种子不必再算一遍（qBittorrent「制作 Torrent 后开始做种」同样
                     // 跳过校验）；现成种子只在用户声明数据可信时跳过。
-                    skip_check: generated || params.skip_check,
+                    skip_check: torrent_path.is_none() || params.skip_check,
                 },
             })
             .await
@@ -2593,12 +2743,10 @@ impl DaemonService {
     /// 不带 BT 的构建：`daemon.task.seedLocal` 由 actor 统一回「不支持的协议」。
     #[cfg(not(feature = "bt"))]
     async fn seed_local(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
-        let params = parse_params::<fluxdown_protocol::DaemonSeedLocalParams>(params)?;
+        parse_params::<fluxdown_protocol::DaemonSeedLocalParams>(params)?;
         match self
             .actor
             .execute(ActorOperation::SeedLocal {
-                path: params.path,
-                torrent_bytes: Vec::new(),
                 options: SeedLocalOptions::default(),
             })
             .await
@@ -3322,6 +3470,7 @@ struct RestartFileParams {
     id: String,
     #[serde(default)]
     recreate_if_present: bool,
+    redownload_fence: Option<(i64, i64)>,
 }
 
 #[derive(Deserialize)]
@@ -3329,6 +3478,15 @@ struct RestartFileParams {
 struct RenameParams {
     task_id: String,
     file_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResultRemoval {
+    operation_id: Option<String>,
+    task_id: String,
+    status: i32,
+    result_revision: i64,
 }
 
 #[derive(Deserialize)]
@@ -3377,6 +3535,8 @@ struct QueueScheduleParams {
 struct QueueOrderParams {
     queue_id: String,
     task_ids: Vec<String>,
+    #[serde(default)]
+    scope: fluxdown_engine::db::QueueOrderScope,
 }
 
 #[derive(Deserialize)]
@@ -3394,6 +3554,20 @@ struct TaskEditInfoParams {
     task: IdParams,
     #[serde(default)]
     browser_source_only: bool,
+    expected_recreation: Option<ExpectedRecreation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpectedRecreation {
+    url: String,
+    file_name: String,
+    save_dir: String,
+    queue_id: String,
+    referrer: String,
+    proxy_url: String,
+    checksum: String,
+    ignore_tls_errors: bool,
 }
 
 #[derive(Deserialize)]
@@ -3551,7 +3725,9 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
             error.to_string(),
             RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
         ),
-        ActorCallError::Operation(ActorError::InvalidArgument(message)) => {
+        ActorCallError::Operation(ActorError::InvalidArgument(message))
+            if message != fluxdown_engine::download_manager::PRODUCT_AUTHORITY_REQUIRED =>
+        {
             invalid_argument("params", &message)
         }
         ActorCallError::Operation(ActorError::Operation(message)) => internal_error(message),
@@ -3632,6 +3808,13 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
                     .with_reason(fluxdown_protocol::ErrorReason::TaskStateConflict),
             )
         }
+        ActorCallError::Operation(
+            ActorError::InvalidArgument(message) | ActorError::ProductAuthorityRequired(message),
+        ) => RpcErrorObject::application(
+            message,
+            RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                .with_reason(fluxdown_protocol::ErrorReason::ProductAuthorityRequired),
+        ),
         ActorCallError::Operation(ActorError::TaskFilesKept { in_use, message }) => {
             let reason = if in_use {
                 fluxdown_protocol::ErrorReason::TaskFilesInUse
@@ -3974,6 +4157,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn queue_reorder_rejects_unknown_scope_instead_of_widening_it() {
+        let invalid = json!({"queueId": "main", "taskIds": ["a"], "scope": "running"});
+        assert!(super::parse_params::<super::QueueOrderParams>(Some(invalid)).is_err());
+    }
+
     fn schedule(queue_id: &str, enabled: bool, start: &str, stop: &str) -> QueueScheduleParams {
         QueueScheduleParams {
             queue_id: queue_id.to_owned(),
@@ -4121,6 +4310,61 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn throttle_disconnect_wake_reads_latest_and_rejects_superseded_waiters() {
+        use crate::actor::{ActorOperation, ActorResult, DaemonActorHandle, DaemonCommand};
+        let (actor, mut queue) = DaemonActorHandle::test_channel();
+        let target = std::sync::Arc::new(super::ThrottleTarget::default());
+        let set = |id: &str, down, up| {
+            target
+                .replace(
+                    &actor,
+                    id,
+                    Some(super::ThrottleOverrideParams {
+                        download_limit_bytes: down,
+                        upload_limit_bytes: up,
+                    }),
+                )
+                .unwrap()
+        };
+        let a = set("a", Some(600), None);
+        let b = set("b", Some(800), Some(300));
+        let DaemonCommand {
+            operation: ActorOperation::SetThrottleOverride(first),
+            ack,
+        } = queue.recv().await.unwrap()
+        else {
+            panic!("expected install")
+        };
+        first.install(|d, u| assert_eq!((d, u), (Some(600), Some(300))));
+        assert!(a.await.unwrap() && b.await.unwrap());
+        target.replace(&actor, "a", None);
+        assert!(ack.send(Ok(ActorResult::Unit)).is_ok());
+        let DaemonCommand {
+            operation: ActorOperation::SetThrottleOverride(cleanup),
+            ack,
+        } = queue.recv().await.unwrap()
+        else {
+            panic!("expected cleanup")
+        };
+        let stale = set("b", Some(500), None);
+        let latest = set("b", Some(400), Some(200));
+        assert!(!stale.await.unwrap());
+        cleanup.install(|d, u| assert_eq!((d, u), (Some(400), Some(200))));
+        assert!(latest.await.unwrap());
+        assert!(ack.send(Ok(ActorResult::Unit)).is_ok());
+        drop(set("b", None, None));
+        let DaemonCommand {
+            operation: ActorOperation::SetThrottleOverride(clear),
+            ack,
+        } = queue.recv().await.unwrap()
+        else {
+            panic!("expected clear")
+        };
+        clear.install(|d, u| assert_eq!((d, u), (None, None)));
+        assert!(ack.send(Ok(ActorResult::Unit)).is_ok());
+    }
+
     #[test]
     fn site_auth_match_uses_engine_site_key_including_non_default_port() {
         let store = r#"{"https://example.com":{"user":"u","pass":"p"},"https://example.com:8443":{"user":"alt","pass":"q"}}"#;
@@ -4206,6 +4450,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(persisted["saveDir"], "/moved");
+        for local in [true, false] {
+            let error = service.call_inner(
+                "task-read-test", local, method::DAEMON_TASK_CHECK_DELIVERY,
+                Some(json!({"taskId":"artifact","saveDir":"/original","fileName":"file.bin","identity":[0,1]})),
+            ).await.unwrap_err();
+            assert_eq!(
+                error.data.unwrap().code == fluxdown_protocol::ApplicationErrorCode::NotFound,
+                local
+            );
+        }
         let default = read(json!({"id": "artifact"})).await.unwrap();
         assert_eq!(default["saveDir"], "/original");
         service.db.close().await;
@@ -4313,7 +4567,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn torrent_create_returns_committed_task_if_blob_cleanup_fails() {
+    async fn torrent_create_returns_committed_task_without_touching_replaced_blob() {
         use crate::actor::{ActorOperation, ActorResult, DaemonActorHandle, DaemonCommand};
         use crate::blob_store::{BlobError, BlobKind, BlobStore};
         use fluxdown_protocol::method;
@@ -4327,7 +4581,7 @@ mod tests {
         );
         let bytes = b"torrent bytes reach the actor before cleanup";
         let blob_id = blobs
-            .put(BlobKind::Torrent, bytes)
+            .put("torrent-receipt-test", BlobKind::Torrent, bytes)
             .await
             .expect("stage torrent");
         let blob_path = tokio::fs::read_dir(dir.join("blobs"))
@@ -4368,7 +4622,7 @@ mod tests {
                 .await
                 .expect("bounded actor request")
                 .expect("create command");
-            let DaemonCommand::Execute {
+            let DaemonCommand {
                 operation:
                     ActorOperation::CreateTask {
                         torrent_file_bytes, ..
@@ -4379,12 +4633,14 @@ mod tests {
                 panic!("expected a torrent create");
             };
             assert_eq!(torrent_file_bytes.as_slice(), bytes);
-            tokio::fs::remove_file(&blob_path)
-                .await
-                .expect("remove staged file");
-            tokio::fs::create_dir(&blob_path)
-                .await
-                .expect("make blob path impossible to unlink as a file");
+            assert!(!blob_path.exists());
+            assert!(matches!(
+                blobs
+                    .take("torrent-receipt-test", &blob_id, BlobKind::Torrent)
+                    .await,
+                Err(BlobError::NotFound)
+            ));
+            tokio::fs::write(&blob_path, b"replacement").await.unwrap();
             assert!(
                 ack.send(Ok(ActorResult::Created("committed-torrent".into())))
                     .is_ok()
@@ -4392,13 +4648,16 @@ mod tests {
         };
         let (response, ()) = tokio::join!(create, commit);
         assert_eq!(
-            response.expect("cleanup failure must not replace the task receipt"),
+            response.expect("claiming a blob must preserve the task receipt"),
             json!({"taskId": "committed-torrent", "created": true}),
         );
         assert!(matches!(
-            blobs.read(&blob_id, BlobKind::Torrent).await,
+            blobs
+                .take("torrent-receipt-test", &blob_id, BlobKind::Torrent)
+                .await,
             Err(BlobError::NotFound)
         ));
+        assert_eq!(tokio::fs::read(blob_path).await.unwrap(), b"replacement");
         tokio::fs::remove_dir_all(dir).await.expect("test cleanup");
     }
 
@@ -4438,6 +4697,7 @@ mod tests {
                 .await
                 .expect("open blobs"),
         );
+        let failed_fence = db.redownload_fence("failed").await.unwrap().unwrap();
         let service = DaemonService::new(
             crate::service_hello("browser-source-test", Vec::new()),
             events,
@@ -4455,13 +4715,14 @@ mod tests {
                 json!({
                     "browserSource": {"pageUrl": page_url, "firstUrl": first_url},
                     "nameExplicit": false,
+                    "redownloadFence": failed_fence,
                     "hlsHint": false,
                     "currentHlsUrl": null,
                 }),
             ),
             (
                 "explicit",
-                json!({"browserSource": null, "nameExplicit": true, "hlsHint": false, "currentHlsUrl": null}),
+                json!({"browserSource": null, "nameExplicit": true, "hlsHint": false, "currentHlsUrl": null, "redownloadFence": null}),
             ),
         ] {
             let projection = service
@@ -4474,6 +4735,59 @@ mod tests {
                 .await
                 .expect("recreation metadata must not depend on stored request settings");
             assert_eq!(projection, expected);
+        }
+        for operation in [
+            None,
+            Some("invalid"),
+            Some("00000000-0000-0000-0000-000000000000"),
+        ] {
+            let result = service.call_inner(
+                "browser-source-test", true, method::DAEMON_TASK_RESULT_DECISION,
+                Some(json!({"taskId":"failed","status":4,"resultRevision":failed_fence.0,"operationId":operation})),
+            ).await;
+            assert!(result.is_err());
+        }
+        assert_eq!(service.call_inner(
+            "browser-source-test", true, method::DAEMON_TASK_RESULT_DECISION,
+            Some(json!({"taskId":"failed","status":4,"resultRevision":failed_fence.0,"operationId":uuid::Uuid::new_v4().to_string()})),
+        ).await.unwrap(), serde_json::Value::Null);
+        let saved = service.db.load_task_by_id("failed").await.unwrap().unwrap();
+        let mut expected = json!({
+            "url": saved.url, "fileName": saved.file_name, "saveDir": saved.save_dir,
+            "queueId": saved.queue_id, "referrer": saved.referrer, "proxyUrl": saved.proxy_url,
+            "checksum": saved.checksum, "ignoreTlsErrors": saved.ignore_tls_errors,
+        });
+        for field in [
+            "url",
+            "fileName",
+            "saveDir",
+            "queueId",
+            "referrer",
+            "proxyUrl",
+            "checksum",
+            "ignoreTlsErrors",
+            "",
+        ] {
+            let original = expected.get(field).cloned();
+            if let Some(value) = &original {
+                expected[field] = match value.as_bool() {
+                    Some(flag) => json!(!flag),
+                    None => json!("stale"),
+                };
+            }
+            let result = service.call_inner(
+                "browser-source-test", true, method::DAEMON_TASK_EDIT_INFO,
+                Some(json!({"taskId":"failed", "browserSourceOnly":true, "expectedRecreation":expected})),
+            ).await;
+            if let Some(value) = original {
+                assert_eq!(
+                    result.unwrap_err().data.unwrap().reason,
+                    Some(fluxdown_protocol::ErrorReason::TaskStateConflict)
+                );
+                expected[field] = value;
+            } else {
+                assert_eq!(result.unwrap()["redownloadFence"], json!(failed_fence));
+            }
         }
         drop(service);
         tokio::fs::remove_dir_all(dir)
@@ -4608,7 +4922,7 @@ mod tests {
                 .expect("open daemon dispatch blobs"),
         );
         let service = DaemonService::new(
-            crate::service_hello("dispatch-test", Vec::new()),
+            crate::service_hello("dispatch-test", crate::runtime::runtime_capabilities(true)),
             events,
             selections,
             blobs,
@@ -5008,7 +5322,12 @@ mod plugin_consent_audit_tests {
                     zip.write_all(source.as_bytes()).unwrap();
                 }
                 let bytes = zip.finish().unwrap().into_inner();
-                let id = f.service.blobs.put(BlobKind::Plugin, &bytes).await.unwrap();
+                let id = f
+                    .service
+                    .blobs
+                    .put("plugin-test", BlobKind::Plugin, &bytes)
+                    .await
+                    .unwrap();
                 let error = call(&f, method::DAEMON_PLUGIN_INSTALL, json!({"blobId": id}))
                     .await
                     .unwrap_err();

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::bt_task_files::{BtTaskFiles, BtTaskOpError};
+use fluxdown_engine::db::{Db, EngineWriteGuard};
 use fluxdown_engine::download_manager::{BtMoveStart, NewTaskSpec, TaskDone};
 use fluxdown_engine::model::TaskInfo;
 use fluxdown_engine::proxy_config::ProxyConfig;
@@ -384,15 +385,34 @@ impl Downloader {
     ) -> Self {
         let work = unique_dir("leech");
         std::fs::create_dir_all(&work).expect("work dir");
-        Self::start_in(work, tracker, configure).await
+        Self::start_in(work, tracker, configure, None).await
     }
 
     /// 关停引擎后在同一个数据目录上重新起一台（模拟应用重启）：任务都不在新会话里。
-    pub async fn restart(mut self, tracker: &Tracker) -> Self {
-        self.engine.manager.shutdown().await;
-        let work = self.work.clone();
-        drop(self);
-        Self::start_in(work, tracker, |_, _| {}).await
+    pub async fn restart(self, tracker: &Tracker) -> Self {
+        let work = self.stop().await;
+        Self::start_in(work, tracker, |_, _| {}, None).await
+    }
+
+    pub async fn managed(tracker: &Tracker, root: &crate::managed_store::Work) -> Self {
+        use fluxdown_storage_guard::{Registry, Role, identity};
+
+        let control = root.0.join("control");
+        let binding = if control.exists() {
+            let file = std::fs::File::open(control.join("scopes.json")).unwrap();
+            let index = Registry::open(&control, identity(&file).unwrap()).unwrap();
+            let data = root.data();
+            Db::open_registered(&data, None, index.acquire(&data, Role::Engine).unwrap())
+                .await
+                .unwrap()
+        } else {
+            root.open(["out"]).await
+        };
+        Self::start_in(root.0.join("out"), tracker, |_, _| {}, Some(binding)).await
+    }
+
+    pub async fn stop_managed(self) {
+        self.stop().await;
     }
 
     /// BT 只开 TCP 监听：不碰 DHT / 端口映射 / 局域网发现，追加 tracker 只有测试 tracker
@@ -401,6 +421,7 @@ impl Downloader {
         work: PathBuf,
         tracker: &Tracker,
         configure: impl FnOnce(&mut BtConfig, &mut ProxyConfig),
+        binding: Option<(Db, EngineWriteGuard)>,
     ) -> Self {
         let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("ephemeral port")
@@ -423,23 +444,29 @@ impl Downloader {
         };
         let mut proxy_config = ProxyConfig::default();
         configure(&mut bt_config, &mut proxy_config);
-        let mut engine = Engine::new(
-            EngineConfig {
-                max_concurrent: 2,
-                speed_limit_bps: 0,
-                upload_limit_bps: 0,
-                default_save_dir: work.to_string_lossy().into_owned(),
-                app_data_dir: work.to_string_lossy().into_owned(),
-                bt_config,
-                proxy_config,
-                user_agent: String::new(),
-                data_dir_override: Some(work.clone()),
-                database_url: None,
-            },
-            Arc::new(NoopSink),
-            Arc::new(NoopSelection),
-        )
-        .await
+        let data = if binding.is_some() {
+            work.with_file_name("data")
+        } else {
+            work.clone()
+        };
+        let config = EngineConfig {
+            max_concurrent: 2,
+            speed_limit_bps: 0,
+            upload_limit_bps: 0,
+            default_save_dir: work.to_string_lossy().into_owned(),
+            app_data_dir: data.to_string_lossy().into_owned(),
+            bt_config,
+            proxy_config,
+            user_agent: String::new(),
+            data_dir_override: Some(data),
+            database_url: None,
+        };
+        let sink = Arc::new(NoopSink);
+        let selection = Arc::new(NoopSelection);
+        let mut engine = match binding {
+            Some((db, guard)) => Engine::from_db(config, db, guard, sink, selection).await,
+            None => Engine::new(config, sink, selection).await,
+        }
         .expect("engine");
         let done_rx = engine.manager.take_done_rx().expect("done receiver");
         let mut progress_rx = engine
@@ -687,10 +714,18 @@ impl Downloader {
         }
     }
 
-    pub async fn shutdown(mut self) {
-        self.engine.manager.shutdown().await;
-        let work = self.work.clone();
-        drop(self);
-        remove_dir(&work);
+    async fn stop(self) -> PathBuf {
+        let Self {
+            engine,
+            work,
+            done_rx,
+        } = self;
+        drop(done_rx);
+        engine.shutdown().await.expect("retire BT engine writers");
+        work
+    }
+
+    pub async fn shutdown(self) {
+        remove_dir(&self.stop().await);
     }
 }

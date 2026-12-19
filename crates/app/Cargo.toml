@@ -48,6 +48,7 @@ tracing = "0.1"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 fluxdown_logfile = { version = "0.1.0", path = "../../native/logfile" }
+fluxdown_storage_guard = { path = "../../native/storage_guard" }
 base64 = "0.22"
 fluxdown_ui_plugin_ui = { version = "0.1.0", path = "../plugin_ui" }
 fluxdown_ui_assistant = { version = "0.1.0", path = "../assistant" }

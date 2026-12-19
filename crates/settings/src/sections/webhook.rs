@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use super::{SectionContext, webhook_dialog, webhook_sync};
-use crate::store::{SettingsStore, rpc_error_text};
+use crate::store::{
+    SettingsStore, WEBHOOK_HISTORY_ACTION, WEBHOOK_HISTORY_SUPPORTED, rpc_error_text,
+};
 use crate::ui::{
     SettingsRow, SettingsSection, body_text, empty_state, meta_text, row_button, row_danger_button,
     row_loading_button,
@@ -609,16 +611,27 @@ pub(crate) fn delivery_log_group(ctx: &SectionContext, _cx: &mut App) -> Setting
     let translator = ctx.translator.clone();
     let empty = ctx.t("webhookLogEmpty");
     let clear = ctx.t("webhookLogClear");
+    let check = ctx.t("webhookLogCheck");
     let simulate = ctx.t("webhookLogSimulate");
     let row = SettingsRow::custom(move |disabled, _key, _window, cx: &mut App| {
         let disabled = disabled || !store.read(cx).daemon_connected();
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let hairline = theme.extended().colors.hairline;
-        let deliveries = store.read(cx).webhook_deliveries().to_vec();
+        let state = store.read(cx);
+        let deliveries = state.webhook_deliveries();
+        let view = state.webhook_history_view();
+        let can_clear = state.can_clear_webhook_history();
+        let busy = state.is_busy(WEBHOOK_HISTORY_ACTION);
+        let checking = state.is_busy_tagged(WEBHOOK_HISTORY_ACTION, "check");
+        let check_store = store.clone();
         let clear_store = store.clone();
         let simulate_store = store.clone();
         let mut column = v_flex().w_full().gap(tokens.spacing.xs);
+        if let Some(key) = state.webhook_history_notice() {
+            column = column
+                .child(meta_text(cx).child(SharedString::from(translator.text(key).to_owned())));
+        }
         if let Some(text) = store
             .read(cx)
             .transient("webhook_simulate_result")
@@ -755,26 +768,31 @@ pub(crate) fn delivery_log_group(ctx: &SectionContext, _cx: &mut App) -> Setting
                     )
                     .child(
                         loading_button(
+                            "webhook-check-log",
+                            check.clone(),
+                            ButtonVariant::Secondary,
+                            checking,
+                            cx,
+                        )
+                        .disabled(disabled || !WEBHOOK_HISTORY_SUPPORTED || busy)
+                        .on_click(move |_, _, cx| {
+                            check_store.update(cx, |store, cx| {
+                                store.request_webhook_history(view, true, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        loading_button(
                             "webhook-clear-log",
                             clear.clone(),
                             ButtonVariant::Secondary,
-                            clear_store.read(cx).is_busy("webhookClear"),
+                            busy && !checking,
                             cx,
                         )
-                        .disabled(
-                            disabled
-                                || deliveries.is_empty()
-                                || clear_store.read(cx).is_busy("webhookClear"),
-                        )
+                        .disabled(disabled || !can_clear || busy)
                         .on_click(move |_, _, cx| {
                             clear_store.update(cx, |store, cx| {
-                                store.call_simple(
-                                    "webhookClear",
-                                    method::DAEMON_WEBHOOK_CLEAR_DELIVERIES,
-                                    json!({}),
-                                    None,
-                                    cx,
-                                );
+                                store.request_webhook_history(view, false, cx);
                             });
                         }),
                     ),

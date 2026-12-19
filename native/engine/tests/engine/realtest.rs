@@ -11,7 +11,7 @@
 //! 用法：
 //!   cargo test -p fluxdown_engine --test engine realtest -- --ignored --nocapture --test-threads=1
 //!
-//! 多数场景默认 `#[ignore]`。Range 回退回归由默认 CI 执行，以守住深断点
+//! 多数场景默认 `#[ignore]`。Range 回退回归由默认 CI 执行，以守住已有断点
 //! 不被清盘的约束；持续返回 200 的场景须走完真实分段重试退避（约 30 秒）。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -31,6 +31,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
+
+use crate::storage_fixture;
 
 /// 测试专用 no-op sink——仅关心下载产物字节是否正确。
 struct NoopTestSink;
@@ -1250,6 +1252,23 @@ async fn single_stream_resume_uses_plain_range_without_if_range() {
     db.update_task_progress("single-if-range-403", partial_len as i64)
         .await
         .expect("seed persisted progress");
+    // The last 128 KiB reached the UI, not the durable checkpoint.
+    tokio::fs::File::open(work_dir.join(format!("single.bin{TEMP_EXT}")))
+        .await
+        .unwrap()
+        .sync_data()
+        .await
+        .unwrap();
+    let fixture = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(work_dir.join("flux_down.db")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sqlx::query("UPDATE tasks SET http_partial_name=$1, http_single_resume_bytes=1048576 WHERE id='single-if-range-403'")
+        .bind(format!("single.bin{TEMP_EXT}"))
+        .execute(&fixture).await.unwrap().rows_affected(), 1);
+    fixture.close().await;
 
     let (tx, mut rx) = mpsc::channel::<ProgressUpdate>(64);
     let status = Arc::new(std::sync::atomic::AtomicI32::new(0));
@@ -1566,7 +1585,7 @@ async fn burst_429_from_one_ramp_step_does_not_pin_single_connection() {
     let host_key = server.addr.to_string();
 
     let cancel = CancellationToken::new();
-    let (res, dest) = run_coord(
+    let (res, dest, db) = run_coord_opts(
         &work_dir,
         "task-burst429",
         &url,
@@ -1574,6 +1593,7 @@ async fn burst_429_from_one_ramp_step_does_not_pin_single_connection() {
         8,
         "\"etag-burst\"",
         &cancel,
+        false,
     )
     .await;
     res.expect("download must survive the 429 burst");
@@ -1586,7 +1606,6 @@ async fn burst_429_from_one_ramp_step_does_not_pin_single_connection() {
 
     // 落盘是异步的：给 persist 任务一点时间。
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let db = Db::open(&work_dir).await.expect("Db::open");
     let caps = db
         .get_config("domain_conn_caps")
         .await
@@ -1602,6 +1621,8 @@ async fn burst_429_from_one_ramp_step_does_not_pin_single_connection() {
         })
         .expect("rejection must record a connection cap for the test host");
     assert!(cap >= 2, "同批 429 不得把主机钉成单连接，实际 cap={cap}");
+    db.close().await;
+    drop(db);
     drop(server);
 
     if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await
@@ -1706,9 +1727,9 @@ async fn assert_connection_recovery(
     }
     let st = Arc::new(st);
     let server = start_server(st.clone()).await;
-    let (result, dest) = tokio::time::timeout(
+    let (result, dest, db) = tokio::time::timeout(
         std::time::Duration::from_secs(25),
-        run_coord(
+        run_coord_opts(
             &work_dir,
             "connection-recovery",
             &server.url("/file"),
@@ -1716,6 +1737,7 @@ async fn assert_connection_recovery(
             16,
             "\"etag-conn-recovery\"",
             &CancellationToken::new(),
+            false,
         ),
     )
     .await
@@ -1733,7 +1755,6 @@ async fn assert_connection_recovery(
     }
     assert_eq!(st.full_get_count.load(Ordering::SeqCst), 0);
 
-    let db = Db::open(&work_dir).await.unwrap();
     let host_key = server.addr.to_string();
     let read_cap = || async {
         let raw = db
@@ -1761,6 +1782,7 @@ async fn assert_connection_recovery(
         .expect("confirmed pressure should persist a host cap");
     }
     assert_eq!(read_cap().await, expected_cap);
+    db.close().await;
     drop(db);
     drop(server);
     if let Err(error) = tokio::fs::remove_dir_all(work_dir).await {
@@ -1863,7 +1885,7 @@ async fn uncap_overshoot_rejection_reverts_without_learning_cap() {
     let host_key = server.addr.to_string();
 
     let cancel = CancellationToken::new();
-    let (res, dest, _) = run_coord_opts(
+    let (res, dest, db) = run_coord_opts(
         &work_dir,
         "task-overshoot",
         &url,
@@ -1883,7 +1905,6 @@ async fn uncap_overshoot_rejection_reverts_without_learning_cap() {
     );
 
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let db = Db::open(&work_dir).await.expect("Db::open");
     let caps = db
         .get_config("domain_conn_caps")
         .await
@@ -1904,6 +1925,8 @@ async fn uncap_overshoot_rejection_reverts_without_learning_cap() {
         negative_cap, 0,
         "解封越界的拒绝不得学习域名连接上限，记录：{caps:?}"
     );
+    db.close().await;
+    drop(db);
     drop(server);
 
     if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await
@@ -3451,15 +3474,8 @@ async fn hint_no_content_length_truncation_single_stream_must_not_be_accepted() 
 }
 
 // ---------------------------------------------------------------------------
-// BUG-HTTP-HINT-NO-CL-TRUNCATION（多段回退面）：扩展 hint + 自动多段，CDN 对
-// 分段请求不回 206（无视 Range）→ 回退单流 → 无 CL + 断流 → 截断被当成功
-// ---------------------------------------------------------------------------
-//
-// 更贴近用户真实链路：扩展给了 hint 大小，视频 > 1MB，downloader 乐观假设支持
-// Range 并发起多段下载；但 CDN 对真实分段 GET 不回 206（返回 200 全量，
-// alist/签名回源常见），触发 `RangeNotSupported` → 回退单流。回退后的单流 GET
-// 无 Content-Length 且中途断流，最终仍命中同一 `|| hint_file_size > 0` 空子被
-// 当成完成。验证该空子在「多段→单流回退」路径上同样存在，回退不该丢掉完整性兜底。
+// 自动多段的 hint 首枪是裸 GET。无 Accept-Ranges、无 CL 且中途断流时，
+// 必须保留已落盘的前缀并报错，不能用 Range 重连或把截断文件当成品。
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn hint_no_content_length_truncation_via_range_fallback_must_not_be_accepted() {
@@ -3474,16 +3490,16 @@ async fn hint_no_content_length_truncation_via_range_fallback_must_not_be_accept
     }
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
 
-    let full = gen_body(3_000_000, 5052); // > 1MB → 触发多段
+    let full = Arc::new(gen_body(3_000_000, 5052));
     let truncated_at = 900_000usize;
 
-    let mut s = ServerState::new(Arc::new(full.clone()), "etv2");
-    s.support_range = false; // 对所有 Range 请求回 200 全量 → 触发 RangeNotSupported 回退单流
+    let mut s = ServerState::new(full.clone(), "etv2");
+    s.reject_range_with_400 = true;
     s.advertise_accept_ranges = false;
-    s.omit_content_length_full = true; // 下载响应无 Content-Length
-    s.close_full_after = Some(truncated_at); // 中途断流
+    s.omit_content_length_full = true;
+    s.close_full_after = Some(truncated_at);
     let st = Arc::new(s);
-    let server = start_server(st).await;
+    let server = start_server(st.clone()).await;
     let url = server.url("/file");
 
     let db = Db::open(&work_dir).await.expect("db");
@@ -3495,43 +3511,29 @@ async fn hint_no_content_length_truncation_via_range_fallback_must_not_be_accept
         "hm",
         &url,
         "out.mp4",
-        4,                 // segment_count=4 → 乐观走多段（随后因 CDN 无视 Range 回退单流）
-        full.len() as i64, // hint_file_size > 0 → 跳过 probe
+        4,
+        full.len() as i64,
         false,
         "",
         &cancel,
     )
     .await;
 
-    let dlen = if dest.exists() {
-        tokio::fs::metadata(&dest)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    eprintln!(
-        "[hintnocl-multi] status={status} dest_exists={} len={} (hint/期望完整 {})",
-        dest.exists(),
-        dlen,
-        full.len()
-    );
-    // 正确行为：多段回退单流后，hint 可信大小 + 截断 + 无 CL → 必须判失败。
-    // 断言【无条件】：截断的无 CL 流必须被拒绝（status=4 错误），绝不能报完成（status=3）。
-    assert_ne!(
-        status,
-        3,
-        "❌ 多段回退单流后截断视频（{}/{}）被当作成功完成——截断的无 CL 流必须判失败而非完成",
-        dlen,
-        full.len()
-    );
-    // 失败任务绝不能产出最终成品文件（.fluxdown 临时文件允许残留）。
-    assert!(
-        !dest.exists(),
-        "❌ 多段回退单流后截断文件被 finalize 成了成品文件"
-    );
+    assert_eq!(status, 4);
+    assert!(!dest.exists());
+    assert_eq!(st.plain_get_count.load(Ordering::SeqCst), 1);
+    assert_eq!(st.rejected_range_count.load(Ordering::SeqCst), 0);
+    assert_eq!(st.range_get_count.load(Ordering::SeqCst), 0);
+    assert_eq!(st.head_count.load(Ordering::SeqCst), 0);
+    let segments = db.load_segments("hm").await.unwrap();
+    let first = segments.iter().find(|seg| seg.start_byte == 0).unwrap();
+    assert_eq!(first.downloaded_bytes, truncated_at as i64);
+    let checkpoint = work_dir.join(format!("out.mp4{}", fluxdown_engine::downloader::TEMP_EXT));
+    let saved = tokio::fs::read(checkpoint).await.unwrap();
+    assert_eq!(&saved[..truncated_at], &full[..truncated_at]);
+    drop(db);
     drop(server);
+    tokio::fs::remove_dir_all(work_dir).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -3699,20 +3701,25 @@ async fn range_html_falls_back_to_plain_get_byte_exact() {
 }
 
 async fn assert_non_partial_range_falls_back(html_error: bool) {
-    let work_dir = unique_dir(if html_error {
-        "range-html-fallback"
-    } else {
-        "force200"
-    });
-
-    if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::NotFound,
-            "clean test path: {error}"
-        );
-    }
-    tokio::fs::create_dir_all(&work_dir).await.unwrap();
+    // An open first stream can already have synced bytes before a sibling
+    // receives 200. Exercise both zero-progress and protected restart paths.
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let base = std::path::PathBuf::from(base.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let work_dir = base.join("out");
+    std::fs::create_dir(&work_dir).unwrap();
+    let index = restart_registry(&base, &work_dir).await;
+    let data = base.join("data");
+    let (db, _owner) = Db::open_registered(
+        &data,
+        None,
+        index
+            .acquire(&data, fluxdown_storage_guard::Role::Engine)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let size = 5_000_011usize; // ~5MB 素数大小
     let body = Arc::new(gen_body(size, 200));
@@ -3726,7 +3733,6 @@ async fn assert_non_partial_range_falls_back(html_error: bool) {
     let server = start_server(st.clone()).await;
     let url = server.url("/file");
 
-    let db = Db::open(&work_dir).await.expect("db");
     insert_simple_task(&db, &work_dir, "f200", &url, "out.bin", 8, size as i64).await;
 
     // Resume before any bytes are written: verify Range through a metadata probe
@@ -3737,7 +3743,16 @@ async fn assert_non_partial_range_falls_back(html_error: bool) {
     )
     .await;
 
-    assert_eq!(status, 3, "download must complete");
+    assert_eq!(
+        status,
+        3,
+        "download must complete: {}",
+        db.load_task_by_id("f200")
+            .await
+            .unwrap()
+            .unwrap()
+            .error_message
+    );
     assert_eq!(
         sha256_file(&dest).await,
         expected,
@@ -3750,59 +3765,78 @@ async fn assert_non_partial_range_falls_back(html_error: bool) {
     drop(server);
 }
 
+const RESTART_SIZE: usize = 16 * 1024 * 1024;
+const DEEP_PREFIX: usize = RESTART_SIZE * 99 / 100;
+const SHALLOW_PREFIX: usize = 8 * 1024 * 1024 - 1;
+
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_at_99_percent_finishes_with_plain_get() {
-    assert_ignored_range_restart(RangeRestartCase::Success).await;
+    assert_ignored_range_restart(RangeRestartCase::Success, DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_after_expansion_uses_the_new_total_for_plain_get() {
-    assert_ignored_range_restart(RangeRestartCase::Expanded).await;
+    assert_ignored_range_restart(RangeRestartCase::Expanded, DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_at_99_percent_keeps_checkpoint_if_plain_get_is_truncated() {
-    assert_ignored_range_restart(RangeRestartCase::Truncated).await;
+    assert_ignored_range_restart(RangeRestartCase::Truncated, DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_at_99_percent_keeps_checkpoint_if_checksum_fails() {
-    assert_ignored_range_restart(RangeRestartCase::ChecksumMismatch).await;
+    assert_ignored_range_restart(RangeRestartCase::ChecksumMismatch, DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_at_99_percent_cancellation_removes_only_staging() {
-    assert_ignored_range_restart(RangeRestartCase::Cancelled).await;
+    assert_ignored_range_restart(RangeRestartCase::Cancelled, DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_at_99_percent_with_window_cap_never_sends_plain_get() {
-    assert_ignored_range_restart(RangeRestartCase::WindowCapped).await;
+    assert_ignored_range_restart(RangeRestartCase::WindowCapped, DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_at_99_percent_rejects_compressed_plain_get() {
-    assert_ignored_range_restart(RangeRestartCase::Compressed).await;
+    assert_ignored_range_restart(RangeRestartCase::Compressed, DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn ignored_range_below_8_mib_restarts_without_staging() {
-    assert_ignored_range_restart(RangeRestartCase::Shallow).await;
+async fn ignored_range_below_8_mib_restarts_with_staging() {
+    assert_ignored_range_restart(RangeRestartCase::Success, SHALLOW_PREFIX).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ignored_range_below_8_mib_keeps_checkpoint_if_plain_get_is_truncated() {
+    assert_ignored_range_restart(RangeRestartCase::Truncated, SHALLOW_PREFIX).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ignored_range_below_8_mib_cancellation_removes_only_staging() {
+    assert_ignored_range_restart(RangeRestartCase::Cancelled, SHALLOW_PREFIX).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ignored_range_below_8_mib_with_window_cap_never_sends_plain_get() {
+    assert_ignored_range_restart(RangeRestartCase::WindowCapped, SHALLOW_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ignored_range_at_8_mib_restarts_with_staging() {
-    assert_ignored_range_restart(RangeRestartCase::Threshold).await;
+    assert_ignored_range_restart(RangeRestartCase::Success, 8 * 1024 * 1024).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn deep_checkpoint_does_not_stage_on_http_403() {
-    assert_ignored_range_restart(RangeRestartCase::Rejected(403)).await;
+    assert_ignored_range_restart(RangeRestartCase::Rejected(403), DEEP_PREFIX).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn deep_checkpoint_does_not_stage_on_http_429() {
-    assert_ignored_range_restart(RangeRestartCase::Rejected(429)).await;
+    assert_ignored_range_restart(RangeRestartCase::Rejected(429), DEEP_PREFIX).await;
 }
 
 #[derive(Clone, Copy)]
@@ -3814,12 +3848,36 @@ enum RangeRestartCase {
     Cancelled,
     WindowCapped,
     Compressed,
-    Shallow,
-    Threshold,
     Rejected(u16),
 }
 
-async fn assert_ignored_range_restart(case: RangeRestartCase) {
+pub(super) async fn restart_registry(
+    base: &Path,
+    output: &Path,
+) -> Arc<fluxdown_storage_guard::Registry> {
+    use fluxdown_storage_guard::Role;
+
+    let data = base.join("data");
+    let control = base.join("control");
+    std::fs::create_dir(&data).unwrap();
+    let index = storage_fixture::provision(&control, &[(&data, &["engine"])]).unwrap();
+    let (db, owner) = Db::open_registered(&data, None, index.acquire(&data, Role::Engine).unwrap())
+        .await
+        .unwrap();
+    db.close().await;
+    drop((db, owner));
+    let library = index
+        .acquire(&data, Role::Engine)
+        .unwrap()
+        .reserve_library(&data.join("flux_down.db"), *uuid::Uuid::new_v4().as_bytes())
+        .unwrap()
+        .library();
+    drop(index);
+    let doc = serde_json::from_slice(&std::fs::read(control.join("scopes.json")).unwrap()).unwrap();
+    storage_fixture::publish(&control, doc, &[(output, library)]).unwrap()
+}
+
+async fn assert_ignored_range_restart(case: RangeRestartCase, prefix: usize) {
     use std::time::Duration;
 
     use fluxdown_engine::downloader::TEMP_EXT;
@@ -3832,22 +3890,25 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
         RangeRestartCase::Cancelled => "range-restart-cancelled",
         RangeRestartCase::WindowCapped => "range-restart-window-capped",
         RangeRestartCase::Compressed => "range-restart-compressed",
-        RangeRestartCase::Shallow => "range-restart-shallow",
-        RangeRestartCase::Threshold => "range-restart-threshold",
         RangeRestartCase::Rejected(403) => "range-restart-403",
         RangeRestartCase::Rejected(_) => "range-restart-429",
     };
-    let work_dir = unique_dir(tag);
-    struct WorkDirCleanup<'a>(&'a std::path::Path);
-    impl Drop for WorkDirCleanup<'_> {
-        fn drop(&mut self) {
-            if let Err(error) = std::fs::remove_dir_all(self.0) {
-                eprintln!("remove HTTP fallback test directory: {error}");
-            }
-        }
-    }
-    let _work_dir_cleanup = WorkDirCleanup(&work_dir);
-    if matches!(case, RangeRestartCase::Success) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let base = std::path::PathBuf::from(base.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let work_dir = base.join("out");
+    std::fs::create_dir(&work_dir).unwrap();
+    let index = restart_registry(&base, &work_dir).await;
+    let data = base.join("data");
+    let open_db = || {
+        let scope = index
+            .acquire(&data, fluxdown_storage_guard::Role::Engine)
+            .unwrap();
+        Db::open_registered(&data, None, scope)
+    };
+    let (db, owner) = open_db().await.unwrap();
+    let legacy = if matches!(case, RangeRestartCase::Success) && prefix == DEEP_PREFIX {
         use sha2::{Digest, Sha256};
         let key = hex::encode(Sha256::digest(tag.as_bytes()));
         let stale = work_dir.join(format!(".fluxdown-restart-{key}"));
@@ -3855,7 +3916,10 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
         tokio::fs::write(stale.join("download"), b"interrupted replacement")
             .await
             .unwrap();
-    }
+        Some(stale)
+    } else {
+        None
+    };
     let occupied = matches!(case, RangeRestartCase::Rejected(403)).then(|| {
         use sha2::{Digest, Sha256};
         let key = hex::encode(Sha256::digest(tag.as_bytes()));
@@ -3864,12 +3928,8 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
     if let Some(path) = &occupied {
         tokio::fs::write(path, b"unrelated file").await.unwrap();
     }
-    let size = 16 * 1024 * 1024;
-    let prefix = match case {
-        RangeRestartCase::Shallow => 8 * 1024 * 1024 - 1,
-        RangeRestartCase::Threshold => 8 * 1024 * 1024,
-        _ => size * 99 / 100,
-    };
+    let size = RESTART_SIZE;
+    let capped = matches!(case, RangeRestartCase::WindowCapped);
     let expanded = matches!(case, RangeRestartCase::Expanded);
     let full_size = if expanded { size + 1024 * 1024 } else { size };
     let body = Arc::new(gen_body(full_size, 458));
@@ -3891,12 +3951,24 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
     server_state.hold_plain_get_after =
         matches!(case, RangeRestartCase::Cancelled).then_some(1024 * 1024);
     server_state.compress_plain_get = matches!(case, RangeRestartCase::Compressed);
+    server_state.max_range_len = capped.then_some(1024 * 1024);
     let server_state = Arc::new(server_state);
     let server = start_server(server_state.clone()).await;
     let url = server.url("/file");
-    let db = Db::open(&work_dir).await.unwrap();
     let name = "out.bin";
     let checkpoint = work_dir.join(format!("{name}{TEMP_EXT}"));
+    let mut original = vec![0; size];
+    original[..prefix].copy_from_slice(&body[..prefix]);
+    if prefix == SHALLOW_PREFIX {
+        // Even an in-place rewrite confined to the first chunk must be detectable.
+        original[0] ^= 0xff;
+    }
+    {
+        let mut file = tokio::fs::File::create(&checkpoint).await.unwrap();
+        file.write_all(&original).await.unwrap();
+        file.flush().await.unwrap();
+        file.sync_data().await.unwrap();
+    }
     insert_simple_task(&db, &work_dir, tag, &url, name, 1, size as i64).await;
     db.insert_segments(
         tag,
@@ -3911,9 +3983,6 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
         .await
         .unwrap();
     db.update_task_progress(tag, prefix as i64).await.unwrap();
-    let mut original = body[..prefix].to_vec();
-    original.resize(size, 0);
-    tokio::fs::write(&checkpoint, &original).await.unwrap();
     let checksum = if matches!(case, RangeRestartCase::ChecksumMismatch) {
         format!("sha256={}", sha256_bytes(&original))
     } else {
@@ -3921,7 +3990,6 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
     };
 
     let cancel = CancellationToken::new();
-    let capped = matches!(case, RangeRestartCase::WindowCapped);
     let spec = RequestSpec {
         max_range_bytes: capped.then_some(1024 * 1024),
         ..RequestSpec::empty_get()
@@ -3929,8 +3997,8 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
     let download = run_full_with_spec(
         &work_dir, &db, tag, &url, name, 1, 0, true, &checksum, &cancel, spec,
     );
-    tokio::pin!(download);
-    if matches!(case, RangeRestartCase::Cancelled) {
+    let (status, dest, staged_received) = if matches!(case, RangeRestartCase::Cancelled) {
+        tokio::pin!(download);
         // Wait for bytes to reach the staging file, not just for the GET to arrive.
         let staged = async {
             loop {
@@ -3952,9 +4020,8 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
                 result.expect("plain GET did not write any staging bytes");
             }
         }
+        assert_eq!(sha256_file(&checkpoint).await, sha256_bytes(&original));
         cancel.cancel();
-    }
-    let (status, dest, staged_received) = if matches!(case, RangeRestartCase::Cancelled) {
         tokio::time::timeout(Duration::from_secs(5), &mut download)
             .await
             .expect("cancellation did not stop the staged GET")
@@ -3962,8 +4029,9 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
         download.await
     };
 
+    let plain_gets = server_state.plain_get_count.load(Ordering::SeqCst);
     assert_eq!(
-        server_state.plain_get_count.load(Ordering::SeqCst),
+        plain_gets,
         if capped || matches!(case, RangeRestartCase::Rejected(_)) {
             0
         } else {
@@ -3977,24 +4045,28 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
         }
         RangeRestartCase::WindowCapped
         | RangeRestartCase::Compressed
-        | RangeRestartCase::Shallow
         | RangeRestartCase::Rejected(_) => {
             assert_eq!(staged_received, None);
         }
         _ => assert_eq!(staged_received, Some(full_size as i64)),
     }
-    if capped {
-        // Only the rejected segment responses can contribute full responses here.
-        assert!(server_state.full_get_count.load(Ordering::SeqCst) > 0);
+    if !matches!(case, RangeRestartCase::Rejected(_)) {
+        assert!(
+            server_state.full_get_count.load(Ordering::SeqCst) > plain_gets,
+            "the server must have answered an actual Range request with 200"
+        );
+        assert_eq!(server_state.rejected_range_count.load(Ordering::SeqCst), 0);
     }
+
+    // Release the writer and all pooled connections before inspecting durable state.
+    db.close().await;
+    drop((db, owner));
+    let (db, owner) = open_db().await.unwrap();
     let saved_segments = db.load_segments(tag).await.unwrap();
-    if !matches!(
-        case,
-        RangeRestartCase::Success
-            | RangeRestartCase::Expanded
-            | RangeRestartCase::Shallow
-            | RangeRestartCase::Threshold
-    ) {
+    let row = db.load_task_by_id(tag).await.unwrap().unwrap();
+    db.close().await;
+    drop((db, owner));
+    if !matches!(case, RangeRestartCase::Success | RangeRestartCase::Expanded) {
         assert_eq!(
             status,
             if matches!(case, RangeRestartCase::Cancelled) {
@@ -4004,7 +4076,7 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
             }
         );
         assert!(!dest.exists());
-        let row = db.load_task_by_id(tag).await.unwrap().unwrap();
+        assert_eq!(row.total_bytes, size as i64);
         assert_eq!(row.downloaded_bytes, prefix as i64);
         if matches!(case, RangeRestartCase::Rejected(_)) {
             assert!(server_state.rejected_range_count.load(Ordering::SeqCst) > 0);
@@ -4020,17 +4092,19 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
             assert!(row.error_message.contains("requesting identity encoding"));
         }
         assert_eq!(sha256_file(&checkpoint).await, sha256_bytes(&original));
-        assert_eq!(
-            saved_segments
-                .iter()
-                .map(|seg| seg.downloaded_bytes)
-                .sum::<i64>(),
-            prefix as i64
-        );
+        let mut retained = 0;
+        for seg in saved_segments {
+            assert!((0..=seg.end_byte - seg.start_byte + 1).contains(&seg.downloaded_bytes));
+            if seg.downloaded_bytes > 0 {
+                assert_eq!(seg.start_byte, retained);
+                retained += seg.downloaded_bytes;
+            }
+        }
+        assert_eq!(retained, prefix as i64);
     } else {
         assert_eq!(status, 3);
-        let row = db.load_task_by_id(tag).await.unwrap().unwrap();
         assert_eq!(row.total_bytes, full_size as i64);
+        assert_eq!(row.downloaded_bytes, full_size as i64);
         assert_eq!(sha256_file(&dest).await, sha256_bytes(&body));
         assert!(!checkpoint.exists());
         assert!(saved_segments.is_empty());
@@ -4039,7 +4113,18 @@ async fn assert_ignored_range_restart(case: RangeRestartCase) {
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"unrelated file");
         tokio::fs::remove_file(path).await.unwrap();
     }
-    assert!(range_restart_dirs(&work_dir).next().is_none());
+    if let Some(stale) = &legacy {
+        assert_eq!(
+            std::fs::read(stale.join("download")).unwrap(),
+            b"interrupted replacement"
+        );
+    }
+    assert_eq!(
+        range_restart_dirs(&work_dir)
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>(),
+        legacy.into_iter().collect::<Vec<_>>()
+    );
 }
 
 fn range_restart_dirs(work_dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {

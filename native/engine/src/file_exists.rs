@@ -1,10 +1,68 @@
-//! 「文件已存在」策略的纯决策部分：覆盖授权、逐任务决定、启动序幕动作选择。
-//!
-//! 本模块不做 IO；磁盘探测与等待由 `download_manager` 的启动序幕完成，
-//! 此处只把已探测到的事实映射为动作，便于确定性测试。
+//! 文件冲突决策与逐件覆盖凭据。预订只筛选候选名，实际替换还要复验所问对象。
 
 use crate::download_manager::FileExistsBehavior;
 use crate::selection::FileExistsChoice;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const BOUND_OVERWRITE: &str = "overwrite:v1:";
+
+/// One observed directory entry. A task cannot construct a grant from a name alone.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OverwriteTarget(ObservedTarget);
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ObservedTarget {
+    path: PathBuf,
+    parent: (u64, u64),
+    version: crate::file_hash::PersistentFileVersion,
+}
+
+impl OverwriteTarget {
+    fn observe(path: &Path) -> io::Result<(Self, std::fs::Metadata)> {
+        let dir = path
+            .parent()
+            .filter(|p| p.is_absolute())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = fluxdown_storage_guard::open_directory(dir)?;
+        let file = crate::file_hash::VerifiedFile::capture(path).map_err(io::Error::other)?;
+        fluxdown_storage_guard::single_identity(file.handle())?;
+        let version = file
+            .persistent_version()
+            .ok_or(io::ErrorKind::Unsupported)?;
+        let metadata = file.handle().metadata()?;
+        if !crate::file_hash::same_file(&parent, &fluxdown_storage_guard::open_directory(dir)?)? {
+            return Err(io::Error::other("overwrite directory changed"));
+        }
+        file.recheck_stage(path)?;
+        Ok((
+            Self(ObservedTarget {
+                path: path.to_owned(),
+                parent: fluxdown_storage_guard::identity(&parent)?,
+                version,
+            }),
+            metadata,
+        ))
+    }
+
+    pub(crate) async fn capture(path: &Path) -> io::Result<(Self, std::fs::Metadata)> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::observe(&path)).await?
+    }
+
+    pub(crate) fn encode(&self) -> io::Result<String> {
+        let value = serde_json::to_string(&self.0).map_err(io::Error::other)?;
+        Ok(format!("{BOUND_OVERWRITE}{value}"))
+    }
+
+    pub(crate) fn recheck(&self, path: &Path) -> io::Result<()> {
+        if self.0.path != path || *self != Self::observe(path)?.0 {
+            return Err(io::Error::other("overwrite target changed"));
+        }
+        Ok(())
+    }
+}
 
 /// 覆盖旧文件的授权范围。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -14,17 +72,42 @@ pub enum OverwritePolicy {
     Never,
     /// 全局 overwrite：任何落盘名都可替换同名旧文件。
     Any,
-    /// 逐任务授权：只绑定询问时的文件名；完成期名字被精修成别的名字则不授权。
-    Only(String),
+    /// 只允许替换询问时的那个目录项和对象版本。
+    Only(Arc<OverwriteTarget>),
 }
 
 impl OverwritePolicy {
-    /// `name` 对应的同名旧普通文件是否允许被替换。
-    pub fn permits(&self, name: &str) -> bool {
+    pub(crate) fn from_record(value: &str) -> Self {
+        let Some(data) = value.strip_prefix(BOUND_OVERWRITE) else {
+            // A legacy decision without an observed object is not a grant.
+            return Self::Never;
+        };
+        match serde_json::from_str(data) {
+            Ok(record) => Self::Only(Arc::new(OverwriteTarget(record))),
+            Err(error) => {
+                crate::logger::report_warning("file-exists", "decode overwrite target", &error);
+                Self::Never
+            }
+        }
+    }
+
+    // Name selection is speculative; a granted name is never sufficient for publication.
+    pub(crate) fn candidate(&self, dir: &Path, name: &str) -> bool {
         match self {
             Self::Never => false,
             Self::Any => true,
-            Self::Only(asked) => asked == name,
+            Self::Only(target) => {
+                target.0.path.parent() == Some(dir)
+                    && target.0.path.file_name() == Some(name.as_ref())
+            }
+        }
+    }
+
+    pub(crate) async fn bind(&self, path: &Path) -> io::Result<Arc<OverwriteTarget>> {
+        match self {
+            Self::Any => Ok(Arc::new(OverwriteTarget::capture(path).await?.0)),
+            Self::Only(target) if target.0.path == path => Ok(Arc::clone(target)),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
 }
@@ -44,6 +127,7 @@ impl ExistsDecision {
         match value {
             "rename" => Self::Rename,
             "overwrite" => Self::Overwrite,
+            value if value.starts_with("overwrite:") => Self::Overwrite,
             "skip" => Self::Skip,
             "sha256-reuse" => Self::Reuse,
             _ => Self::None,
@@ -237,11 +321,9 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_policy_binds_asked_name() {
-        assert!(!OverwritePolicy::Never.permits("a"));
-        assert!(OverwritePolicy::Any.permits("a"));
-        let only = OverwritePolicy::Only("a.zip".into());
-        assert!(only.permits("a.zip"));
-        assert!(!only.permits("b.zip"));
+    fn unversioned_or_damaged_overwrite_does_not_grant_replacement() {
+        for value in ["overwrite", "overwrite:v1:{}", "overwrite:v2:"] {
+            assert_eq!(OverwritePolicy::from_record(value), OverwritePolicy::Never);
+        }
     }
 }

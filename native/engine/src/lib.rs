@@ -4,18 +4,21 @@
 //! 与 [`selection::HostSelection`] 两个 trait 与宿主（daemon / CLI / 原生移动端）
 //! 解耦,不绑定具体的 FFI/信号/传输协议。
 
+mod kernel;
+
 /// 插件通用认证凭据存储与请求注入。
 pub mod auth;
 /// `ProxyMode::Auto` 探测阶段的多路径竞速（Happy Eyeballs 式错峰并行探测）。
 pub(crate) mod auto_probe;
 /// `ProxyMode::Auto`：候选代理解析、多路径任务上下文与路由 wire 标签。
 pub mod auto_proxy;
+mod boot_protection;
 /// BitTorrent / 磁力配置与链接识别（始终编译；无 `bt` feature 时用于明确拒绝）。
 pub mod bt_config;
 /// BitTorrent 会话与下载实现（librqbit）。仅 `bt` feature 下编译。
 #[cfg(feature = "bt")]
 pub mod bt_downloader;
-#[cfg(feature = "bt")]
+#[cfg(any(feature = "bt", windows))]
 pub(crate) mod bt_durability;
 /// BT 防吸血（peer 行为检测 / 封禁账本 / 云名单应用）。与 `bt` feature 同门控。
 #[cfg(feature = "bt")]
@@ -83,6 +86,7 @@ pub mod intercept;
 pub mod logger;
 /// 下载来源标记（Windows Zone.Identifier / macOS quarantine）。
 pub mod mark_of_the_web;
+mod media;
 /// HLS / DASH 收尾的输出容器：设置 + 插件 `remux` 方案 → 封装步骤 → 执行。
 pub mod media_output;
 /// 按本机有效内存（物理内存与 cgroup 限额取小）分档的缓冲预算。
@@ -120,6 +124,15 @@ pub mod proxy_rules;
 /// 排队顺序的增量发布（稳定排序键 + 差异计算）。
 pub mod queue_order;
 pub mod raster;
+pub(crate) mod recording {
+    pub(crate) mod model;
+    pub(crate) mod network;
+    pub(crate) mod output;
+    pub(crate) mod session;
+    pub(crate) mod store;
+    pub(crate) mod track_ingress;
+}
+pub(crate) mod rename;
 /// `ProxyMode::Auto` 各路径单连接速率的跨重启折扣先验。
 pub mod route_health;
 /// RSS 订阅自动下载（feed 轮询 → 规则过滤 → 建任务）。
@@ -134,11 +147,15 @@ pub mod site_auth;
 /// Host-local default HTTP headers for download requests.
 pub mod site_request_headers;
 pub mod site_user_agent;
+pub mod source_kind;
 /// 任务整个下载期的速度曲线与统计（持久化，任务完成后可回看）。
 pub mod speed_history;
 pub mod speed_limiter;
 /// 界面速度的统一口径（固定窗口 + EMA），下载与 BT 上传共用。
 pub(crate) mod speed_meter;
+#[cfg(test)]
+#[path = "../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
 /// 通用订阅 provider 接口（RSS 与插件订阅共用）。
 pub mod subscription;
 pub mod task_activity;
@@ -216,7 +233,7 @@ pub struct EngineConfig {
     pub data_dir_override: Option<PathBuf>,
     /// 数据库连接 URL。`None` = 数据目录下的 SQLite 文件(桌面默认);
     /// `Some("sqlite:…")` / `Some("postgres://…")` = 按 URL 连接
-    /// (headless 服务器用,见 [`db::Db::connect`](Db::connect))。
+    /// (headless 服务器用，见 [`Db::connect_exclusive`])。
     pub database_url: Option<String>,
 }
 
@@ -264,7 +281,7 @@ pub enum EngineError {
 ///     database_url: None,
 /// };
 /// let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection)).await?;
-/// engine.manager.load_and_send_all_tasks().await;
+/// engine.manager.load_and_send_all_tasks().await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -342,6 +359,7 @@ impl Engine {
         sink: Arc<dyn EventSink>,
         selector: Arc<dyn HostSelection>,
     ) -> Result<Self, EngineError> {
+        boot_protection::reconcile(&db, &write_guard, &data_dir).await?;
         // 读回持久化的域名连接上限观察（过期/旧版本数据在加载时丢弃）。
         segment_coordinator::load_domain_conn_caps(&db).await;
         // 读回持久化的 CDN 节点健康度（多节点聚合的跨任务先验，同上范式）。
@@ -355,6 +373,10 @@ impl Engine {
         cdn::hints::load_base_from_config(&db).await;
         // 遥测：回读上次进程遗留的待上传样本（采样常开）。
         cdn::telemetry::load_pending(&db).await;
+        // Migrating implicit membership advances request_revision. Reconcile the
+        // original publication first, while its frozen revision is still valid.
+        output::publication::recover(&db).await?;
+        db.recover_rss_claims().await?;
         // 播种内置队列（main 主队列 / later 稍后下载，幂等）并迁移存量
         // 空 queue_id 任务——必须先于宿主的 `manager.load_queues()`。
         db.seed_builtin_queues().await?;
@@ -490,6 +512,42 @@ impl Engine {
         self.write_guard.clone()
     }
 
+    /// Stop a standalone engine before reopening its workspace. External
+    /// writers and lease monitors must be stopped by the host first.
+    ///
+    /// ```no_run
+    /// # async fn restart(engine: fluxdown_engine::Engine) -> Result<(), String> {
+    /// engine.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        let release = self.writer_retirement();
+        let done = self.manager.take_done_rx();
+        let stopped = self.manager.stop_workers(done).await;
+        let flushed = self.flush_task_activity().await;
+        drop(self);
+        // A detached worker may still be flushing. Never unlock on its behalf.
+        tokio::time::timeout(std::time::Duration::from_secs(10), release)
+            .await
+            .map_err(|_| "engine writers did not retire before shutdown deadline".to_owned())?;
+        stopped.and(flushed)
+    }
+
+    /// Observe release of the last writer without keeping the lease alive.
+    ///
+    /// ```no_run
+    /// # async fn stop(engine: fluxdown_engine::Engine) -> Result<(), String> {
+    /// let released = engine.writer_retirement();
+    /// engine.shutdown().await?;
+    /// released.await;
+    /// # Ok(()) }
+    /// ```
+    pub fn writer_retirement(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let mut release = self.write_guard.release_observer();
+        async move { while release.changed().await.is_ok() {} }
+    }
+
     /// 等待事件队列中的活动全部持久化；停机前调用以免内存尾部丢失。
     pub async fn flush_task_activity(&self) -> Result<(), String> {
         self.activity_journal.flush().await
@@ -571,9 +629,16 @@ impl Engine {
         self.manager.webhook().deliveries()
     }
 
-    /// 清空投递日志（内存 + 落盘）。
-    pub async fn clear_webhook_deliveries(&self) {
-        self.manager.webhook().clear_deliveries().await;
+    /// Process a history operation for the user verified by the local host.
+    pub async fn webhook_history_command(
+        &self,
+        subject: &str,
+        command: webhook::HistoryCommand,
+    ) -> Result<webhook::HistoryReply, String> {
+        self.manager
+            .webhook()
+            .history_command(subject, command)
+            .await
     }
 
     /// 对**草稿**端点单发一次样例事件（不重试，用户在等内联反馈）。

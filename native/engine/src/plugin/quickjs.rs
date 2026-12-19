@@ -150,8 +150,8 @@ impl QuickJsScriptRuntime {
 
     /// 执行一段脚本并调用入口函数，返回 JS 侧字符串结果（resolve 用；hook 返回空串）。
     ///
-    /// `entry` = 入口全局函数名；`arg_json` = 传给入口的参数 JSON；`retry_task_id`
-    /// = Some(task_id) 时 `flux.task.requestRetry` 生效（onError 专用）；
+    /// `entry` = 入口全局函数名；`arg_json` = 传给入口的参数 JSON；`retry_target`
+    /// = Some((task_id, generation)) 时 `flux.task.requestRetry` 生效（onError 专用）；
     /// `artifact_task_id` = Some(task_id) 时 `flux.task.recordArtifact` 生效
     /// （onDone 专用）；均为 None 时对应门面调用被 warn 忽略/拒绝。
     #[allow(clippy::too_many_arguments)]
@@ -163,7 +163,7 @@ impl QuickJsScriptRuntime {
         arg_json: String,
         settings_json: String,
         info_json: String,
-        retry_task_id: Option<String>,
+        retry_target: Option<(String, u64)>,
         artifact_task_id: Option<String>,
         bridge: Option<Arc<dyn PluginBridge>>,
         plugin_id: String,
@@ -218,7 +218,7 @@ impl QuickJsScriptRuntime {
                     &ctx,
                     bridge,
                     &plugin_id,
-                    retry_task_id,
+                    retry_target,
                     artifact_task_id,
                     ffmpeg_permitted,
                     ffmpeg_root,
@@ -645,14 +645,14 @@ impl ScriptRuntime for QuickJsScriptRuntime {
             Err(_) => return,
         };
         let entry = event.hook_fn_name();
-        let retry_task_id = match &event {
-            PluginEvent::Error { task_id, .. } => Some(task_id.clone()),
-            _ => None,
-        };
-        // onDone 专用：flux.task.recordArtifact 登记衍生产物。
-        let artifact_task_id = match &event {
-            PluginEvent::Done { task_id, .. } => Some(task_id.clone()),
-            _ => None,
+        let (retry_target, artifact_task_id) = match event {
+            PluginEvent::Error {
+                task_id,
+                generation,
+                ..
+            } => (Some((task_id, generation)), None),
+            PluginEvent::Done { task_id, .. } => (None, Some(task_id)),
+            _ => (None, None),
         };
         let info_json = info_json(&plugin.identity, &plugin.version, &plugin.app_version);
         let identity = plugin.identity.clone();
@@ -666,7 +666,7 @@ impl ScriptRuntime for QuickJsScriptRuntime {
                 arg_json,
                 settings_json,
                 info_json,
-                retry_task_id,
+                retry_target,
                 artifact_task_id,
                 Some(bridge),
                 identity.clone(),
@@ -808,7 +808,7 @@ pub(super) fn inject_bridge(
     ctx: &Ctx<'_>,
     bridge: &Arc<dyn PluginBridge>,
     plugin_id: &str,
-    retry_task_id: Option<String>,
+    retry_target: Option<(String, u64)>,
     artifact_task_id: Option<String>,
     ffmpeg_permitted: bool,
     ffmpeg_root: Option<crate::intercept::FileScope>,
@@ -1072,8 +1072,9 @@ pub(super) fn inject_bridge(
         let pid = plugin_id.to_string();
         let f = Function::new(ctx.clone(), move |delay: String| {
             let delay_ms = delay.parse::<u64>().unwrap_or(0);
-            match &retry_task_id {
-                Some(tid) => b.request_retry(&pid, tid, delay_ms),
+            match &retry_target {
+                Some((tid, generation)) => super::runtime::RETRY_GENERATION
+                    .sync_scope(*generation, || b.request_retry(&pid, tid, delay_ms)),
                 None => b.log(
                     &pid,
                     PluginLogLevel::Warn,
@@ -1479,6 +1480,91 @@ mod tests {
         }
         fn log(&self, _plugin_id: &str, _level: PluginLogLevel, _message: &str) {}
         fn request_retry(&self, _plugin_id: &str, _task_id: &str, _delay_ms: u64) {}
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_error_retry_keeps_host_generation_hidden_and_unforgeable() {
+        use crate::download_manager::PluginRetryEvent;
+        use crate::plugin::audit::{AuditLog, AuditingBridge};
+        use crate::plugin::bridge::EngineBridge;
+        use crate::plugin::runtime::PluginEvent;
+
+        let rt = QuickJsScriptRuntime::new(1).unwrap();
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        let audit = AuditLog::new(db.clone(), &rt.spawn_handle());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = EngineBridge::new(
+            db.clone(),
+            &crate::proxy_config::ProxyConfig::default(),
+            tx,
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        let engine = Arc::new(engine);
+        let bridge = Arc::new(AuditingBridge::new(engine.clone(), audit.clone()));
+        let script = PluginScript {
+            identity: "test@retry".into(),
+            source: r#"globalThis.onError = async ctx => {
+                if ('generation' in ctx || ctx.taskId !== 'original') return;
+                ctx.taskId = 'other';
+                flux.task.requestRetry({ delayMs: 17, generation: 1, interceptor: true });
+            };"#
+            .into(),
+            entry_fn_hint: PluginEntryKind::Hook,
+            version: "1.0.0".into(),
+            app_version: "0.0.0".into(),
+        };
+
+        // 相邻两代在 JS Number 中不可区分，必须由宿主原样带回。
+        for expected in [u64::MAX - 1, u64::MAX] {
+            rt.invoke_hook(
+                &script,
+                PluginEvent::Error {
+                    task_id: "original".into(),
+                    url: "https://example.com/".into(),
+                    message: "network error".into(),
+                    generation: expected,
+                },
+                "{}".into(),
+                bridge.clone(),
+                ExecutionBudget {
+                    timeout: Duration::from_secs(2),
+                    memory_limit_bytes: 16 * 1024 * 1024,
+                },
+                HostContext::default(),
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(PluginRetryEvent::Retry {
+                    task_id,
+                    delay_ms: 17,
+                    generation,
+                    interceptor: false,
+                }) if task_id == "original" && generation == expected
+            ));
+        }
+        // 即使任务相同，离开同步回调后也不能沿用上次失败的代次。
+        bridge.request_retry("test@retry", "original", 17);
+        engine.request_retry("test@retry", "original", 17);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        audit.flush().await;
+        let rows = db
+            .list_plugin_audit(Some("test@retry"), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "unscoped retry must not be logged as accepted"
+        );
+        for row in rows {
+            assert_eq!(row.target, "original");
+            assert_eq!(row.detail, "delayMs=17");
+        }
     }
 
     /// 回归：QuickJS 内存超限必须归一为 `MemoryLimitExceeded`（而非 `Runtime`），

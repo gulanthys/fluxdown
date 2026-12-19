@@ -3,14 +3,25 @@
 //! 两种来源，殊途同归（见 [`crate::download_manager::DownloadManager::create_local_seed`]）：
 //! - 只给内容路径：由 [`build_torrent`] 现场为其生成种子（对大文件是分钟级的哈希，
 //!   必须在 actor 之外调用）；
-//! - 同时给出现成的 `.torrent`：只校验它与所选路径的形态匹配，哈希由续种路径异步校验。
+//! - 同时给出现成的 `.torrent`：核对所选内容的成员和长度，哈希由续种路径异步校验。
 //!
 //! 内容路径的布局与完成态任务一致：任务 `save_dir` = 路径的父目录、`file_name` = 路径末段，
 //! 续种时单文件落在 `save_dir`、多文件以 `save_dir/<file_name>` 为根。
 
+use std::io::{Read as _, Seek as _};
 use std::path::Path;
 
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+mod inputs;
+#[path = "download_manager/job_exit.rs"]
+mod job_exit;
+mod jobs;
+mod output;
+
+pub use jobs::{LocalSeedJobs, LocalSeedRegistration, PreparedLocalSeed, TorrentSource};
+pub(crate) use jobs::{MountProof, authorize_mount, mount_proof, request_skip};
 
 /// 本机做种的准备 / 登记错误。
 #[derive(Debug, Error)]
@@ -21,6 +32,9 @@ pub enum LocalSeedError {
     /// 生成种子或落库失败。
     #[error("{0}")]
     Operation(String),
+    /// Publication succeeded but durability or object identity could not be confirmed.
+    #[error("torrent output may already exist; verify it before retrying: {0}")]
+    OutputUnconfirmed(String),
     /// 同一个种子（info hash）已被另一任务持有，未重复创建。
     #[error("duplicate torrent: already managed by task {task_id}")]
     Duplicate {
@@ -62,12 +76,14 @@ pub struct LocalSeedOptions {
 fn split_content_path(path: &Path) -> Result<(String, String), LocalSeedError> {
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
         .filter(|name| !name.is_empty())
         .ok_or_else(|| LocalSeedError::InvalidArgument("path has no file name".to_owned()))?;
     let parent = path
         .parent()
-        .map(|parent| parent.to_string_lossy().into_owned())
+        .and_then(Path::to_str)
+        .map(str::to_owned)
         .filter(|parent| !parent.is_empty())
         .ok_or_else(|| {
             LocalSeedError::InvalidArgument("path has no parent directory".to_owned())
@@ -75,22 +91,45 @@ fn split_content_path(path: &Path) -> Result<(String, String), LocalSeedError> {
     Ok((parent, name))
 }
 
-fn content_metadata(path: &Path) -> Result<std::fs::Metadata, LocalSeedError> {
-    if !path.is_absolute() {
-        return Err(LocalSeedError::InvalidArgument(
-            "path must be absolute".to_owned(),
-        ));
-    }
-    let metadata = std::fs::metadata(path).map_err(|error| {
-        LocalSeedError::InvalidArgument(format!("cannot read content path: {error}"))
-    })?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return Err(LocalSeedError::InvalidArgument(
-            "path must be a file or directory".to_owned(),
-        ));
-    }
-    Ok(metadata)
+fn invalid(message: impl ToString) -> LocalSeedError {
+    LocalSeedError::InvalidArgument(message.to_string())
 }
+
+fn check_cancelled(cancel: &CancellationToken) -> Result<(), LocalSeedError> {
+    if cancel.is_cancelled() {
+        return Err(LocalSeedError::Operation(
+            "local seed job cancelled".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+// The metadata file is bounded on import. Compare the pinned handle directly;
+// even a matching size and timestamp are not evidence of the bytes handed off.
+fn verify_bytes(
+    mut file: &std::fs::File,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> Result<(), LocalSeedError> {
+    let read_error = |error| LocalSeedError::Operation(format!("verify torrent bytes: {error}"));
+    check_cancelled(cancel)?;
+    file.rewind().map_err(read_error)?;
+    let mut buf = [0; 16 * 1024];
+    for chunk in bytes.chunks(buf.len()) {
+        check_cancelled(cancel)?;
+        file.read_exact(&mut buf[..chunk.len()])
+            .map_err(read_error)?;
+        if chunk != &buf[..chunk.len()] {
+            return Err(invalid("torrent differs from the prepared bytes"));
+        }
+    }
+    check_cancelled(cancel)?;
+    if file.read(&mut buf[..1]).map_err(read_error)? != 0 {
+        return Err(invalid("torrent grew during verification"));
+    }
+    Ok(())
+}
+
 /// 任务的分享材料：info hash、展示名与可直接发给别人的磁力链接。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentShare {
@@ -301,10 +340,18 @@ pub async fn build_torrent(
     path: &Path,
     options: &TorrentBuildOptions,
 ) -> Result<Vec<u8>, LocalSeedError> {
-    content_metadata(path)?;
-    options
-        .validate()
-        .map_err(|error| LocalSeedError::InvalidArgument(error.to_string()))?;
+    LocalSeedJobs::default()
+        .prepare_local_seed(path, TorrentSource::Build(options), None)
+        .await
+        .map(jobs::PreparedLocalSeed::into_bytes)
+}
+
+async fn generate(
+    path: &Path,
+    options: &TorrentBuildOptions,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, LocalSeedError> {
+    check_cancelled(cancel)?;
     let (_, name) = split_content_path(path)?;
     let creation_date = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -329,15 +376,17 @@ pub async fn build_torrent(
             comment: non_blank(&options.comment),
             created_by: Some(options.created_by.trim()),
             creation_date,
+            cancel: Some(cancel.clone()),
             ..Default::default()
         },
         &librqbit::spawn_utils::BlockingSpawner::new(1),
     )
     .await
     .map_err(|error| LocalSeedError::Operation(format!("create torrent: {error:#}")))?;
+    check_cancelled(cancel)?;
     created
         .as_bytes()
-        .map(|bytes| bytes.to_vec())
+        .map(Vec::from)
         .map_err(|error| LocalSeedError::Operation(format!("encode torrent: {error:#}")))
 }
 
@@ -346,47 +395,24 @@ fn non_blank(value: &str) -> Option<&str> {
     Some(value.trim()).filter(|value| !value.is_empty())
 }
 
-/// 校验 `torrent_bytes` 与内容路径 `path` 形态匹配并产出落库计划。
-///
-/// 文件夹可对应任意多文件种子；单个文件必须对应「只含该文件、名字相同」的单文件种子，
-/// 否则续种校验必然失败，不如在这里就给出明确原因。
+/// 为已有的种子字节核对内容成员及其长度，产出落库计划。此操作涉及同步磁盘读取，
+/// 宿主请求应在 actor 外通过 [`LocalSeedJobs::prepare_local_seed`] 取得可复核的结果。
 ///
 /// # Errors
 /// 路径不可用、种子无法解析、种子与路径不匹配。
 pub fn plan_local_seed(
     path: &Path,
     torrent_bytes: Vec<u8>,
-) -> Result<LocalSeedPlan, LocalSeedError> {
-    let metadata = content_metadata(path)?;
-    let (save_dir, file_name) = split_content_path(path)?;
-    let meta = crate::bt_downloader::probe_torrent_meta(String::new(), torrent_bytes.clone());
-    if !meta.error.is_empty() {
-        return Err(LocalSeedError::InvalidArgument(meta.error));
-    }
-    if metadata.is_file() {
-        let single = meta.files.len() == 1
-            && meta.name == file_name
-            && meta
-                .files
-                .first()
-                .is_some_and(|file| file.path == file_name);
-        if !single {
-            return Err(LocalSeedError::InvalidArgument(
-                "the torrent does not describe the selected file".to_owned(),
-            ));
-        }
-    } else if meta.files.is_empty() {
-        return Err(LocalSeedError::InvalidArgument(
-            "the torrent contains no files".to_owned(),
-        ));
-    }
-    Ok(LocalSeedPlan {
-        torrent_bytes,
-        save_dir,
-        file_name,
-        is_directory: metadata.is_dir(),
-        total_bytes: meta.total_bytes,
-    })
+) -> Result<LocalSeedRegistration, LocalSeedError> {
+    let cancel = CancellationToken::new();
+    let mut inputs = inputs::Inputs::capture(path)?;
+    let plan = inputs.plan(torrent_bytes, &cancel)?;
+    inputs.recheck(&plan.torrent_bytes, &cancel)?;
+    Ok(LocalSeedRegistration::new(
+        inputs,
+        plan,
+        LocalSeedJobs::default(),
+    ))
 }
 
 #[cfg(test)]

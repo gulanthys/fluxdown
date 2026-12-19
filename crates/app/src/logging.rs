@@ -13,46 +13,66 @@
 //! - panic（含回溯）与启动失败原因。
 
 use std::fmt::{self, Write as _};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use fluxdown_logfile::{Level, LogFile, startup};
+use fluxdown_storage_guard::{Registry, Role};
 use gpui::{App, Window};
 use tracing::{Event, Subscriber, field};
 use tracing_log::{AsLog as _, LogTracer, NormalizeEvent as _};
 use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*};
+
+use crate::launch::InstanceLock;
 
 /// 按配置级别放行的 target 前缀：本仓库 crate 与 GPUI 全家（平台层诊断都在这里）。
 const VERBOSE_TARGET_PREFIXES: &[&str] = &["fluxdown", "gpui"];
 /// 新窗口在这段时间内仍未完成首帧即告警（透明 / 空白窗口的直接证据）。
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
 
-/// 安装日志：会话头、panic hook、`log` 门面。agent 数据目录写不进去时（Windows 上目录 ACL 只授权给
-/// 旧账户 SID 等）改写 `local_service::local_fallback_dir` 下的 `logs/`，启动失败仍有迹可查；都
-/// 失败时静默（GUI 子系统没有 stderr 可报）。
-pub(crate) fn init() {
+fn open_log(
+    registry: &Arc<Registry>,
+    lock: &Arc<InstanceLock>,
+    root: &Path,
+) -> std::io::Result<&'static LogFile> {
+    let scope = registry.acquire(root, Role::DesktopLog)?;
+    lock.verify()?;
+    let verify = scope.pin_logs()?;
+    let lock = lock.clone();
+    fluxdown_logfile::init_guarded(
+        &root.join("logs"),
+        "desktop",
+        session_header(),
+        move |path, file| {
+            lock.verify()?;
+            scope.verify()?;
+            verify(path, file)
+        },
+    )
+}
+
+/// 仅主实例安装日志；回退目录需要独立授权，日志不可用不阻止界面启动。
+pub(crate) fn init(registry: &Arc<Registry>, lock: &Arc<InstanceLock>) {
     let agent_dir = crate::app::agent_data_dir();
-    let primary_dir = agent_dir.join("logs");
-    let (log, primary_error) =
-        match fluxdown_logfile::init_global(&primary_dir, "desktop", session_header()) {
-            Ok(log) => (log, None),
-            Err(error) => {
-                let Some(fallback) =
-                    fluxdown_protocol::local_service::local_fallback_dir(&agent_dir)
-                else {
+    let log = match open_log(registry, lock, &agent_dir) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("desktop log unavailable: {error}");
+            let Some(fallback) = fluxdown_protocol::local_service::local_fallback_dir(&agent_dir)
+            else {
+                return;
+            };
+            match open_log(registry, lock, &fallback) {
+                Ok(log) => log,
+                Err(error) => {
+                    eprintln!("fallback desktop log unavailable: {error}");
                     return;
-                };
-                let Ok(log) = fluxdown_logfile::init_global(
-                    &fallback.join("logs"),
-                    "desktop",
-                    session_header(),
-                ) else {
-                    return;
-                };
-                (log, Some(error))
+                }
             }
-        };
+        }
+    };
     fluxdown_logfile::install_panic_hook();
     match std::env::var("RUST_LOG") {
         Ok(value) if !value.trim().is_empty() => match EnvFilter::try_new(value.trim()) {
@@ -101,12 +121,6 @@ pub(crate) fn init() {
     let max = filter.verbose.max(filter.others);
     if log::set_boxed_logger(Box::new(DesktopLogger { log, filter })).is_ok() {
         log::set_max_level(max);
-    }
-    if let Some(error) = primary_error {
-        log::warn!(
-            "desktop log directory {} is not writable ({error}); logging to the fallback directory instead",
-            primary_dir.display()
-        );
     }
 }
 
@@ -545,6 +559,64 @@ fn elapsed_ms(epoch: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unregistered_desktop_root_stays_empty() {
+        let dir = std::env::temp_dir().join(format!("fd-unregistered-{}", std::process::id()));
+        let (registry, root) = crate::launch::fixture(&dir);
+        let other = dir.join("other");
+        std::fs::create_dir(&other).expect("unregistered directory");
+        assert!(InstanceLock::try_acquire(&registry, &other).is_err());
+        let lock = InstanceLock::try_acquire(&registry, &root)
+            .unwrap()
+            .unwrap();
+        assert!(open_log(&registry, &lock, &other).is_err());
+        assert!(other.read_dir().unwrap().next().is_none());
+        drop(lock);
+        drop(registry);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Windows opens the process lock without delete sharing, preventing this replacement.
+    #[cfg(unix)]
+    #[test]
+    fn replaced_instance_lock_stops_desktop_log_writes() {
+        // The logger and both leases live until process exit; isolate them from other tests.
+        const CHILD: &str = "FLUXDOWN_TEST_DESKTOP_LOG_CHILD";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let dir = std::env::temp_dir().join(format!("fd-log-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let child = dir.join("fixture");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, &child)
+                .status();
+            let ran = child.join("data/logs/desktop.log").try_exists();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.unwrap().success() && ran.unwrap());
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let (registry, root) = crate::launch::fixture(&dir);
+        let lock = InstanceLock::try_acquire(&registry, &root)
+            .unwrap()
+            .unwrap();
+        let log = open_log(&registry, &lock, &root).unwrap();
+        let path = root.join("logs/desktop.log");
+        log.log_unthrottled(Level::Warn, "before replacement");
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(before.contains("before replacement"));
+        let name = root.join("desktop.lock");
+        std::fs::rename(&name, root.join("old.lock")).unwrap();
+        std::fs::write(&name, b"replacement").unwrap();
+        assert!(
+            InstanceLock::try_acquire(&registry, &root)
+                .unwrap()
+                .is_none()
+        );
+        log.log_unthrottled(Level::Warn, "after replacement");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    }
 
     #[test]
     fn args_are_reduced_to_flags_and_positional_count() {

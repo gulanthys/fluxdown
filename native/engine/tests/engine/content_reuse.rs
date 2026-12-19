@@ -6,35 +6,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use fluxdown_engine::bt_config::BtConfig;
+use fluxdown_engine::Engine;
 use fluxdown_engine::download_manager::{
     FileExistsBehavior, NewTaskSpec, TaskDone, TaskDonePhase, progress_reporter,
 };
 use fluxdown_engine::downloader::ProgressUpdate;
 use fluxdown_engine::events::{EngineEvent, EventSink};
 use fluxdown_engine::model::{SourceBytes, TaskInfo};
-use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::task_edit::EditTask;
-use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use super::managed_store::Work;
+
 const DATA: &[u8] = b"published artifact contents";
 const DIFFERENT: &[u8] = b"changed artifact contents!!";
-
-struct Work(PathBuf);
-
-impl Drop for Work {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("could not remove SHA-256 reuse test directory: {error}");
-        }
-    }
-}
 
 struct Http {
     port: u16,
@@ -200,30 +188,11 @@ async fn fixture_with_progress() -> (
     mpsc::Receiver<TaskDone>,
     mpsc::Receiver<ProgressUpdate>,
 ) {
-    let root =
-        std::env::temp_dir().join(format!("fluxdown-content-reuse-{}", uuid::Uuid::new_v4()));
-    let work = Work(root);
-    for dir in ["default/nested", "history", "requested", "outside", "db"] {
-        tokio::fs::create_dir_all(work.0.join(dir)).await.unwrap();
+    let work = Work::new();
+    let mut engine = work.engine(["default", "history", "requested"], 1).await;
+    for dir in ["default/nested", "outside"] {
+        tokio::fs::create_dir(work.0.join(dir)).await.unwrap();
     }
-    let mut engine = Engine::new(
-        EngineConfig {
-            max_concurrent: 1,
-            speed_limit_bps: 0,
-            upload_limit_bps: 0,
-            default_save_dir: work.0.join("default").to_str().unwrap().to_owned(),
-            app_data_dir: work.0.join("db").to_str().unwrap().to_owned(),
-            bt_config: BtConfig::default(),
-            proxy_config: ProxyConfig::default(),
-            user_agent: String::new(),
-            data_dir_override: Some(work.0.join("db")),
-            database_url: None,
-        },
-        Arc::new(NoopSink),
-        Arc::new(NoopSelection),
-    )
-    .await
-    .unwrap();
     let progress = engine.manager.take_progress_rx().unwrap();
     let done = engine.manager.take_done_rx().unwrap();
     (work, engine, done, progress)
@@ -402,6 +371,7 @@ async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
         .await
         .unwrap();
     plugins.set_enabled(&identity, true).await.unwrap();
+    drop(plugins);
 
     engine
         .manager
@@ -456,7 +426,7 @@ async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
         format!("sha256={:x}", Sha256::digest(b"remuxed contents"))
     );
     assert_eq!(hash.file_hash, completed.file_hash);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -484,7 +454,67 @@ async fn default_directory_match_completes_without_request_or_copy() {
         engine.manager.delete_task(&id, true).await.unwrap();
         assert_eq!(tokio::fs::read(&existing).await.unwrap(), DATA);
     }
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn quarantine_marks_new_download_but_not_adopted_file() -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (_work, existing, downloaded) = runtime.block_on(async {
+        let (work, mut engine, mut done) = fixture().await;
+        let existing = work.0.join("default/nested/original.bin");
+        tokio::fs::write(&existing, DATA).await.unwrap();
+        let target = work.0.join("requested");
+        let server = Http::start(DATA).await;
+        let id = add(
+            &mut engine,
+            &server,
+            &target,
+            "reuse.bin",
+            checksum(),
+            false,
+        )
+        .await;
+        let adopted = completed(&mut engine, &mut done, &id).await;
+        assert!(adopted.duplicate_download);
+        assert_eq!(path(&adopted), existing);
+        assert_eq!(server.requests(), 0);
+
+        let fresh = Http::start(DIFFERENT).await;
+        let id = add(
+            &mut engine,
+            &fresh,
+            &target,
+            "fresh.bin",
+            String::new(),
+            false,
+        )
+        .await;
+        let downloaded = completed(&mut engine, &mut done, &id).await;
+        assert!(!downloaded.duplicate_download);
+        let output = path(&downloaded);
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), DIFFERENT);
+        engine.shutdown().await.expect("retire engine writers");
+        (work, existing, output)
+    });
+    // Finished dispatches the mark; dropping this isolated runtime joins its blocking writers.
+    drop(runtime);
+
+    for (file, expected) in [(&existing, false), (&downloaded, true)] {
+        let attrs = std::process::Command::new("/usr/bin/xattr")
+            .arg(file)
+            .output()?;
+        assert!(attrs.status.success(), "cannot list attributes of {file:?}");
+        let marked = attrs
+            .stdout
+            .split(|&byte| byte == b'\n')
+            .any(|name| name == b"com.apple.quarantine");
+        assert_eq!(marked, expected, "unexpected quarantine state for {file:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -525,7 +555,7 @@ async fn case_only_rename_never_overwrites_a_distinct_reused_destination() {
         assert_eq!(tokio::fs::read(&old).await.unwrap(), DIFFERENT);
         assert_eq!(tokio::fs::read(path(&link)).await.unwrap(), DATA);
     }
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[cfg(unix)]
@@ -534,7 +564,7 @@ async fn resumed_hls_intermediate_cannot_be_reused_during_remux() {
     let (work, mut engine, mut done) = fixture().await;
     engine.manager.set_max_concurrent(2).await;
     let dir = work.0.join("default");
-    let intermediate = dir.join("clip.ts");
+    let intermediate = dir.join("clip.ts.fdownloading");
     gated_mux(&engine, &work).await;
 
     let playlist =
@@ -604,7 +634,7 @@ async fn resumed_hls_intermediate_cannot_be_reused_during_remux() {
     assert!(!downloaded.duplicate_download);
     assert_eq!(path(&downloaded), requested.join("incoming.bin"));
     assert_eq!(tokio::fs::read(path(&downloaded)).await.unwrap(), DATA);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -654,7 +684,86 @@ async fn checksum_skip_verifies_the_same_name_in_a_custom_destination() {
     assert_eq!(tokio::fs::read(path(&output)).await.unwrap(), DIFFERENT);
     engine.manager.delete_task(&id, true).await.unwrap();
     assert_eq!(tokio::fs::read(existing).await.unwrap(), DATA);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checksum_skip_adopts_the_final_prepare_name_without_receiving_bytes() {
+    prepare_skip(checksum()).await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_adopts_the_final_prepare_name_without_a_checksum() {
+    prepare_skip(String::new()).await;
+}
+
+#[cfg(feature = "plugins")]
+async fn prepare_skip(expected: String) {
+    let (work, mut engine, mut done) = fixture().await;
+    let server = Http::start(DIFFERENT).await;
+    let dir = work.0.join("requested");
+    let existing = dir.join("new.bin");
+    tokio::fs::write(&existing, DATA).await.unwrap();
+    let plugin_dir = work.0.join("prepare");
+    tokio::fs::create_dir(&plugin_dir).await.unwrap();
+    let manifest = serde_json::json!({
+        "identity": "tester@prepare-skip",
+        "name": "Prepare skip test",
+        "version": "1.0.0",
+        "permissions": ["intercept"],
+        "interceptors": {
+            "entry": "intercept.js",
+            "stages": ["prepare"],
+            "match": { "urls": [format!("http://127.0.0.1:{}/*", server.port)] }
+        }
+    });
+    tokio::fs::write(plugin_dir.join("manifest.json"), manifest.to_string())
+        .await
+        .unwrap();
+    tokio::fs::write(
+        plugin_dir.join("intercept.js"),
+        r#"globalThis.intercept = async () => ({fileName: "new.bin"});"#,
+    )
+    .await
+    .unwrap();
+    let pm = engine.manager.plugin_manager().unwrap();
+    let plugin = pm.install_dev(&plugin_dir).await.unwrap();
+    pm.grant_consent(&plugin, &["intercept".to_owned()], &[])
+        .await
+        .unwrap();
+    pm.set_enabled(&plugin, true).await.unwrap();
+    drop(pm);
+    engine
+        .manager
+        .set_file_exists_behavior(FileExistsBehavior::Skip);
+    let id = add(
+        &mut engine,
+        &server,
+        &dir,
+        "old.bin",
+        expected.clone(),
+        false,
+    )
+    .await;
+    let task = completed(&mut engine, &mut done, &id).await;
+    assert_eq!(server.requests(), 0);
+    assert_eq!(path(&task), existing);
+    assert_eq!(task.file_hash, expected);
+    assert_eq!(task.total_bytes, DATA.len() as i64);
+    assert!(
+        engine
+            .db
+            .load_task_source_bytes(&id)
+            .await
+            .unwrap()
+            .is_zero()
+    );
+    assert!(!dir.join("old.bin").exists());
+    engine.manager.delete_task(&id, true).await.unwrap();
+    assert_eq!(tokio::fs::read(existing).await.unwrap(), DATA);
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -682,7 +791,7 @@ async fn checksum_without_size_uses_response_length_before_reading_body() {
     assert_eq!(path(&task), existing);
     assert_eq!(server.requests(), 1);
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -801,7 +910,7 @@ async fn history_match_protects_the_source_from_edit_delete_and_restart() {
         .unwrap();
     assert_eq!(deleted.deleted, 1);
     assert_eq!(tokio::fs::read(original).await.unwrap(), DATA);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -859,7 +968,7 @@ async fn deleting_owner_and_all_reuse_tasks_removes_shared_file() {
         !original.exists(),
         "all references were selected for file deletion"
     );
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -938,7 +1047,7 @@ async fn out_of_scope_or_same_size_changed_bytes_are_not_reused() {
     assert!(!plain.duplicate_download);
     assert_eq!(tokio::fs::read(path(&plain)).await.unwrap(), DIFFERENT);
     assert!(changed_server.requests() > 0);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -986,7 +1095,7 @@ async fn recorded_artifact_outside_default_directory_is_reused_and_kept() {
         1
     );
     assert_eq!(tokio::fs::read(original).await.unwrap(), DATA);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1015,7 +1124,7 @@ async fn complete_response_digest_reuses_without_reading_body() {
     assert_eq!(server.requests(), 1);
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     assert!(engine.db.load_segments(&id).await.unwrap().is_empty());
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1062,7 +1171,7 @@ async fn segmented_size_hint_does_not_reuse_an_unexpected_html_response() {
         task.error_message
     );
     assert!(!target.exists());
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1106,7 +1215,7 @@ async fn pre_body_reuse_preserves_a_foreign_partial_created_during_the_request()
         assert_eq!(server.requests(), 1);
         assert_eq!(tokio::fs::read(partial).await.unwrap(), b"foreign partial");
     }
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1125,26 +1234,45 @@ async fn segmented_first_response_reuses_without_reading_body_or_leaving_preallo
             file_name: "incoming.bin".to_owned(),
             hint_file_size: PAYLOAD.len() as i64,
             segments: 4,
+            start_paused: true,
             ..Default::default()
         })
         .await
         .unwrap();
+    // Seed history before assigning the worker. The actor must not impersonate it.
+    let source_bytes = SourceBytes {
+        cdn: 10,
+        proxy: 20,
+        nic: 30,
+    };
+    engine.db.set_segments_epoch(&id, 0).await.unwrap();
+    engine
+        .db
+        .checkpoint_source_bytes(&id, 0, source_bytes)
+        .await
+        .unwrap();
+    engine.manager.resume_task(&id).await;
     let candidate = tokio::time::timeout(Duration::from_secs(10), done.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(candidate.task_id, id);
     assert!(matches!(&candidate.phase, TaskDonePhase::ReuseCandidate(_)));
-    let source_bytes = SourceBytes {
-        cdn: 10,
-        proxy: 20,
-        nic: 30,
-    };
-    engine
-        .db
-        .add_task_source_bytes(&id, candidate.generation as i64, source_bytes)
-        .await
-        .unwrap();
+    assert_eq!(
+        engine.db.load_task_source_bytes(&id).await.unwrap(),
+        source_bytes
+    );
+    assert!(
+        engine
+            .db
+            .checkpoint_source_bytes(
+                &id,
+                candidate.generation as i64,
+                source_bytes.saturating_add(source_bytes),
+            )
+            .await
+            .is_err()
+    );
     engine.manager.on_task_done(&candidate).await;
     let task = completed(&mut engine, &mut done, &id).await;
     assert!(task.duplicate_download);
@@ -1158,7 +1286,7 @@ async fn segmented_first_response_reuses_without_reading_body_or_leaving_preallo
     assert_eq!(server.requests(), 1);
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     assert!(engine.db.load_segments(&id).await.unwrap().is_empty());
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1213,7 +1341,7 @@ async fn no_header_hashes_staged_bytes_and_discards_only_the_duplicate() {
     assert_ne!(path(&redownloaded), path(&original));
     assert_eq!(tokio::fs::read(path(&original)).await.unwrap(), DATA);
     assert_eq!(tokio::fs::read(path(&redownloaded)).await.unwrap(), DATA);
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1241,7 +1369,7 @@ async fn staged_reuse_preserves_verified_sha512_checksum() {
     assert_eq!(task.checksum, checksum);
     assert_eq!(task.file_hash, checksum);
     assert!(!target.join("incoming.bin").exists());
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1332,7 +1460,7 @@ async fn redownload_last_duplicate(checksum_must_fail: bool) {
         assert_eq!(copy.status, 3, "{}", copy.error_message);
         assert_eq!(tokio::fs::read(path(&copy)).await.unwrap(), DIFFERENT);
     }
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[tokio::test]
@@ -1421,7 +1549,7 @@ async fn rename_and_missing_file_redownload_keep_their_new_copy_after_pause() {
         assert_eq!(path(&copy), chosen);
         assert_eq!(tokio::fs::read(&original).await.unwrap(), &PAYLOAD[..]);
         assert_eq!(tokio::fs::read(&chosen).await.unwrap(), &PAYLOAD[..]);
-        engine.manager.shutdown().await;
+        work.finish(engine).await;
     }
 }
 
@@ -1464,7 +1592,7 @@ async fn staged_reuse_preserves_a_replacement_created_while_the_actor_decides() 
         assert!(adopted.duplicate_download);
         assert_eq!(path(&adopted), original);
         assert_eq!(tokio::fs::read(partial).await.unwrap(), DIFFERENT);
-        engine.manager.shutdown().await;
+        work.finish(engine).await;
     }
 }
 
@@ -1534,7 +1662,7 @@ async fn late_deduplicated_dash_track_cannot_be_reused_during_remux() {
         tokio::fs::read(occupied).await.unwrap(),
         b"occupied after startup"
     );
-    engine.manager.shutdown().await;
+    work.finish(engine).await;
 }
 
 #[cfg(unix)]
@@ -1677,7 +1805,7 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
         let adopted = completed(&mut engine, &mut done, &released).await;
         assert!(adopted.duplicate_download);
         assert_eq!(path(&adopted), intermediate);
-        engine.manager.shutdown().await;
+        work.finish(engine).await;
     }
 }
 
@@ -1725,6 +1853,7 @@ async fn refined_http_output_cannot_be_reused_during_plugin_finalize() {
     let script = format!(
         r#"globalThis.intercept = async (ctx) => {{
           await flux.fetch({{url: "{}"}});
+          if (ctx.fileName === "drift.pdf") return {{}};
           return {{replaceWith: ctx.fileName === "report.pdf" ? "replaced.bin" : ctx.fileName}};
         }};"#,
         plugin_gate.url("release")
@@ -1738,6 +1867,7 @@ async fn refined_http_output_cannot_be_reused_during_plugin_finalize() {
         .await
         .unwrap();
     pm.set_enabled(&plugin, true).await.unwrap();
+    drop(pm);
 
     let publisher = add(&mut engine, &publishing, &dir, "report", checksum(), false).await;
     let refined = dir.join("report.pdf");
@@ -1816,5 +1946,38 @@ async fn refined_http_output_cannot_be_reused_during_plugin_finalize() {
     assert!(plugin_gate.requests() > before);
     assert_eq!(path(&unchanged), dir.join("unchanged.pdf"));
     assert_eq!(unchanged.file_hash, checksum());
-    engine.manager.shutdown().await;
+
+    release.send_replace(false);
+    let before = plugin_gate.requests();
+    let drift = add(
+        &mut engine,
+        &publishing,
+        &dir,
+        "drift.pdf",
+        String::new(),
+        false,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while plugin_gate.requests() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no-op finalize reached the gate");
+    let output = dir.join("drift.pdf");
+    tokio::fs::rename(&output, dir.join("saved.pdf"))
+        .await
+        .unwrap();
+    tokio::fs::write(&output, DIFFERENT).await.unwrap();
+    release.send_replace(true);
+    let failed = terminal(&mut engine, &mut done, &drift).await;
+    assert_eq!(failed.status, 4, "{}", failed.error_message);
+    assert!(
+        failed.error_message.contains("原文件已变更"),
+        "{}",
+        failed.error_message
+    );
+    assert_eq!(tokio::fs::read(output).await.unwrap(), DIFFERENT);
+    work.finish(engine).await;
 }

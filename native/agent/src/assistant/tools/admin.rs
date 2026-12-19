@@ -144,7 +144,7 @@ pub(super) async fn manage_queues(rpc: &impl ToolRpc, args: Value) -> Result<Val
             }
             rpc.call(
                 method::DAEMON_QUEUE_REORDER,
-                json!({ "queueId": queue_id, "taskIds": task_ids }),
+                json!({ "queueId": queue_id, "taskIds": task_ids, "scope": "selected" }),
             )
             .await?;
         }
@@ -340,6 +340,10 @@ mod tests {
         .await
         .expect("ok");
         assert_eq!(ok["tasks"], 2);
+        assert_eq!(
+            mock.calls_of(method::DAEMON_QUEUE_REORDER)[0]["scope"],
+            "selected"
+        );
         assert_eq!(
             mock.calls_of(method::DAEMON_QUEUE_REORDER)[0]["taskIds"],
             json!(["waiting2", "waiting"])

@@ -25,6 +25,8 @@ use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::storage_fixture as storage;
+
 const ZIP_BODY: &[u8] = b"PK\x03\x04 fake zip payload for the POST-only endpoint";
 const FORM: &str = "zipFileName=OneDrive.zip&files=%7B%22items%22%3A%5B%5D%7D";
 const ZIP_PATH: &str = "/transform/zip?cs=abc";
@@ -95,6 +97,8 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         return;
     };
     server.log.lock().unwrap().push(format!("{method} {path}"));
+    let submitted = path == ZIP_PATH && method == "POST" && body == FORM;
+    let plain = path == PLAIN_PATH && method == "GET";
     let zip = || {
         if server.truncate_next_zip.swap(false, Ordering::SeqCst) {
             zip_response(&ZIP_BODY[..ZIP_BODY.len() / 2])
@@ -142,11 +146,9 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         .into_bytes();
         response.extend_from_slice(REPLACEMENT_HTML_BODY);
         response
-    } else if path == PLAIN_PATH && method == "GET" {
+    } else if plain {
         zip_response(ZIP_BODY)
-    } else if (path == ZIP_PATH && method == "POST" && body == FORM)
-        || (path == SIGNED_PATH && method == "GET")
-    {
+    } else if submitted || (path == SIGNED_PATH && method == "GET") {
         zip()
     } else if path == FORM_PATH && method == "POST" && body == FORM {
         format!(
@@ -158,7 +160,36 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         b"HTTP/1.1 405 Method Not Allowed\r\nAllow: OPTIONS, POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .to_vec()
     };
-    let _ignored = stream.write_all(&response).await;
+    let mut remaining = response.as_slice();
+    if submitted || plain {
+        let gate = server.next_zip_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            // 已收到完整请求并开始响应，但任务尚不可能完成。
+            let (prefix, tail) = remaining.split_at(remaining.len() - 1);
+            stream.write_all(prefix).await.unwrap();
+            gate.started.notify_one();
+            gate.release.notified().await;
+            remaining = tail;
+        }
+    }
+    if let Err(error) = stream.write_all(remaining).await {
+        // 暂停任务可以在最后一字节发出前关闭连接。
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            "write response: {error}"
+        );
+    }
+}
+
+#[derive(Default)]
+struct ZipGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 type ShareResponse = (&'static str, &'static str, &'static [u8]);
@@ -166,9 +197,37 @@ type ShareResponse = (&'static str, &'static str, &'static [u8]);
 #[derive(Default)]
 struct Server {
     log: Mutex<Vec<String>>,
+    next_zip_gate: Mutex<Option<Arc<ZipGate>>>,
     truncate_next_zip: AtomicBool,
     truncate_next_html: AtomicBool,
     share_response: Mutex<Option<ShareResponse>>,
+}
+
+async fn managed_output(base: &std::path::Path) -> Arc<fluxdown_storage_guard::Registry> {
+    use fluxdown_engine::db::Db;
+    use fluxdown_storage_guard::Role;
+
+    let control = base.join("control");
+    let data = base.join("data");
+    let out = base.join("out");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    let index = storage::provision(&control, &[(&data, &["engine"])]).unwrap();
+    let (db, owner) = Db::open_registered(&data, None, index.acquire(&data, Role::Engine).unwrap())
+        .await
+        .unwrap();
+    db.close().await;
+    drop((db, owner));
+    let library = index
+        .acquire(&data, Role::Engine)
+        .unwrap()
+        .reserve_library(&data.join("flux_down.db"), *uuid::Uuid::new_v4().as_bytes())
+        .unwrap()
+        .library();
+    drop(index);
+    let document =
+        serde_json::from_slice(&std::fs::read(control.join("scopes.json")).unwrap()).unwrap();
+    storage::publish(&control, document, &[(&out, library)]).unwrap()
 }
 
 struct Harness {
@@ -177,30 +236,52 @@ struct Harness {
     addr: SocketAddr,
     server: Arc<Server>,
     work_dir: std::path::PathBuf,
+    index: Option<Arc<fluxdown_storage_guard::Registry>>,
 }
 
 async fn open_engine(
     work_dir: &std::path::Path,
+    index: Option<&Arc<fluxdown_storage_guard::Registry>>,
 ) -> (
     Engine,
     tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
 ) {
-    let dir = work_dir.to_string_lossy().to_string();
+    let data = if index.is_some() {
+        work_dir.with_file_name("data")
+    } else {
+        work_dir.to_owned()
+    };
     let config = EngineConfig {
         max_concurrent: 5,
         speed_limit_bps: 0,
         upload_limit_bps: 0,
-        default_save_dir: dir.clone(),
-        app_data_dir: dir,
+        default_save_dir: work_dir.to_string_lossy().into_owned(),
+        app_data_dir: data.to_string_lossy().into_owned(),
         bt_config: BtConfig::default(),
         proxy_config: ProxyConfig::default(),
         user_agent: String::new(),
-        data_dir_override: Some(work_dir.to_path_buf()),
+        data_dir_override: Some(data.clone()),
         database_url: None,
     };
-    let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
+    let mut engine = if let Some(index) = index {
+        let scope = index
+            .acquire(&data, fluxdown_storage_guard::Role::Engine)
+            .unwrap();
+        let (db, guard) = fluxdown_engine::db::Db::open_registered(&data, None, scope)
+            .await
+            .unwrap();
+        Engine::from_db(
+            config,
+            db,
+            guard,
+            Arc::new(NoopSink),
+            Arc::new(NoopSelection),
+        )
         .await
-        .expect("engine");
+    } else {
+        Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection)).await
+    }
+    .expect("engine");
     if let Some(mut rx) = engine.manager.take_progress_rx() {
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
     }
@@ -210,12 +291,24 @@ async fn open_engine(
 
 impl Harness {
     async fn new(name: &str) -> Self {
+        Self::start(name, false).await
+    }
+
+    async fn start(name: &str, managed: bool) -> Self {
         let work_dir =
             std::env::temp_dir().join(format!("fluxdown_post_only_{name}_{}", std::process::id()));
         if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         }
         tokio::fs::create_dir_all(&work_dir).await.unwrap();
+        let (work_dir, index) = if managed {
+            let base = work_dir.canonicalize().unwrap();
+            #[cfg(windows)]
+            let base = std::path::PathBuf::from(base.to_str().unwrap().trim_start_matches(r"\\?\"));
+            (base.join("out"), Some(managed_output(&base).await))
+        } else {
+            (work_dir, None)
+        };
 
         let server = Arc::new(Server::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -229,13 +322,14 @@ impl Harness {
             });
         }
 
-        let (engine, done_rx) = open_engine(&work_dir).await;
+        let (engine, done_rx) = open_engine(&work_dir, index.as_ref()).await;
         Self {
             engine,
             done_rx,
             addr,
             server,
             work_dir,
+            index,
         }
     }
 
@@ -243,22 +337,23 @@ impl Harness {
     /// 旧引擎必须先整体释放（含数据目录写入租约），新引擎才能打开。
     async fn restart_engine(self) -> Self {
         let Self {
-            mut engine,
+            engine,
             done_rx,
             addr,
             server,
             work_dir,
+            index,
         } = self;
-        engine.manager.shutdown().await;
         drop(done_rx);
-        drop(engine);
-        let (engine, done_rx) = open_engine(&work_dir).await;
+        engine.shutdown().await.expect("drain engine writers");
+        let (engine, done_rx) = open_engine(&work_dir, index.as_ref()).await;
         Self {
             engine,
             done_rx,
             addr,
             server,
             work_dir,
+            index,
         }
     }
 
@@ -285,6 +380,16 @@ impl Harness {
             .insert("Authorization".into(), "Bearer fixture".into());
         spec.checksum = CHECKSUM.into();
         spec
+    }
+
+    async fn start_held_zip(&mut self, spec: NewTaskSpec) -> (String, Arc<ZipGate>) {
+        let gate = Arc::new(ZipGate::default());
+        *self.server.next_zip_gate.lock().unwrap() = Some(gate.clone());
+        let id = self.engine.manager.create_task(spec).await.expect("create");
+        tokio::time::timeout(Duration::from_secs(10), gate.started.notified())
+            .await
+            .expect("server should receive the request and start the zip response");
+        (id, gate)
     }
 
     async fn finish(&mut self, task_id: &str) -> fluxdown_engine::model::TaskInfo {
@@ -323,11 +428,35 @@ impl Harness {
     }
 
     async fn cleanup(self) {
-        let work_dir = self.work_dir.clone();
+        let mut work_dir = self.work_dir.clone();
+        if self.index.is_some() {
+            assert!(work_dir.pop());
+        }
         drop(self);
         if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
             eprintln!("cleanup {}: {error}", work_dir.display());
         }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_challenge_does_not_grant_a_second_submission() {
+    for method in [Some("POST"), None] {
+        let mut h = Harness::new("challenge_once").await;
+        *h.server.share_response.lock().unwrap() =
+            Some(("403 Forbidden", "cf-mitigated: challenge\r\n", b""));
+        let mut spec = h.share_spec(method);
+        spec.hint_file_size = -1;
+        spec.extra_headers
+            .insert("User-Agent".into(), "Browser/1".into());
+        let id = h.engine.manager.create_task(spec).await.unwrap();
+        let task = h.finish(&id).await;
+        assert_eq!(task.status, 4, "{}", task.error_message);
+        assert_eq!(
+            h.requests(),
+            [format!("{} {HTML_PATH}", method.unwrap_or("GET"))]
+        );
+        h.cleanup().await;
     }
 }
 
@@ -347,8 +476,66 @@ async fn captured_post_downloads_with_a_single_submission() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
+async fn submitted_post_survives_segment_change_without_replay() {
+    let mut h = Harness::new("post_segments").await;
+    let (id, post) = h.start_held_zip(h.spec(Some("POST"), false)).await;
+    assert!(h.engine.manager.set_task_segments(&id, 8).await.unwrap());
+    assert_eq!(h.engine.db.get_task_segments(&id).await.unwrap(), 8);
+    assert!(h.engine.manager.has_pending_downloads());
+    assert!(h.engine.manager.pending_resume_task_ids().is_empty());
+
+    post.release.notify_one();
+    let task = h.finish(&id).await;
+    assert_eq!(task.status, 3, "error={}", task.error_message);
+    assert_eq!(h.output(&task).await, ZIP_BODY);
+    assert_eq!(h.requests(), [format!("POST {ZIP_PATH}")]);
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn submitted_post_requires_explicit_resume_after_boost() {
+    let mut h = Harness::new("post_boost").await;
+    let (id, post) = h.start_held_zip(h.spec(Some("POST"), false)).await;
+    let priority = NewTaskSpec {
+        url: format!("http://{}{PLAIN_PATH}", h.addr),
+        file_name: "priority.zip".into(),
+        ..h.spec(None, false)
+    };
+    let (priority_id, get) = h.start_held_zip(priority).await;
+    h.engine
+        .manager
+        .set_priority_task(priority_id.clone())
+        .await
+        .expect("boost");
+    post.release.notify_one();
+    assert_eq!(h.finish(&id).await.status, 2, "POST must yield to Boost");
+
+    // 先收齐暂停回执，再让优先任务完成；处理它的完成回执会同步触发 Boost 恢复。
+    get.release.notify_one();
+    let task = h.finish(&priority_id).await;
+    assert_eq!(task.status, 3, "error={}", task.error_message);
+    assert!(!h.engine.manager.has_pending_downloads());
+    let paused = h.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(paused.status, 2);
+    assert_eq!(paused.request_method, "POST");
+    let mut requests = h.requests();
+    requests.retain(|request| !request.ends_with(PLAIN_PATH));
+    assert_eq!(requests, [format!("POST {ZIP_PATH}")]);
+
+    h.clear_requests();
+    h.engine.manager.resume_task(&id).await;
+    let task = h.finish(&id).await;
+    assert_eq!(task.status, 3, "error={}", task.error_message);
+    assert_eq!(h.output(&task).await, ZIP_BODY);
+    assert_eq!(h.requests(), [format!("POST {ZIP_PATH}")]);
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
 async fn redownloading_a_cleared_post_task_requires_a_new_browser_request() {
-    let mut h = Harness::new("redownload_cleared").await;
+    let mut h = Harness::start("redownload_cleared", true).await;
     let spec = h.spec(Some("POST"), false);
     let task_id = h.engine.manager.create_task(spec).await.expect("create");
     let completed = h.finish(&task_id).await;

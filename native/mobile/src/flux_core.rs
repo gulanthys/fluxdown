@@ -18,10 +18,8 @@ use crate::update::{AppUpdateConfig, AppUpdater};
 
 #[derive(uniffi::Object)]
 pub struct FluxCore {
-    /// `Drop` 时转后台关闭：宿主语言可能在任意（含异步）上下文里释放对象，直接丢弃
-    /// runtime 会 panic。
     runtime: Option<Runtime>,
-    local: Arc<Mutex<Option<LocalHost>>>,
+    local: Arc<Mutex<LocalHost>>,
     updater: OnceLock<Arc<AppUpdater>>,
 }
 
@@ -34,10 +32,30 @@ impl FluxCore {
     }
 }
 
+/// 最后一个引用可能在 Tokio 工作线程上释放。排空任务持有 runtime 本身，正常退出
+/// 和任务展开都只做非阻塞关闭，不依赖另起线程或宿主语言的 future 执行器。
+struct RuntimeOwner(Option<Runtime>);
+
+impl Drop for RuntimeOwner {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 impl Drop for FluxCore {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+            let handle = runtime.handle().clone();
+            let owner = RuntimeOwner(Some(runtime));
+            let local = Arc::clone(&self.local);
+            handle.spawn(async move {
+                if let Err(error) = local.lock().await.close().await {
+                    tracing::error!(%error, "local host failed to retire before runtime exit");
+                }
+                drop(owner);
+            });
         }
     }
 }
@@ -69,49 +87,36 @@ impl FluxCore {
             .map_err(|error| FluxError::transport(format!("tokio runtime failed: {error}")))?;
         Ok(Arc::new(Self {
             runtime: Some(runtime),
-            local: Arc::new(Mutex::new(None)),
+            local: Arc::new(Mutex::new(LocalHost::default())),
             updater: OnceLock::new(),
         }))
     }
 
     /// 启动（仅一次）进程内 daemon + 嵌入式 agent，并返回连到它的会话。
-    /// 已在运行时复用同一个本机主机（忽略 `config`）。
+    /// 复用运行中的主机前仍核对平台持有的数据目录身份。
     pub async fn open_local(&self, config: LocalHostConfig) -> Result<Arc<HostSession>, FluxError> {
-        let handle = self.handle()?.clone();
         let local = Arc::clone(&self.local);
-        let runtime = handle.clone();
-        on_runtime(&handle, async move {
-            let mut guard = local.lock().await;
-            if guard.is_none() {
-                *guard = Some(LocalHost::start(&config).await?);
-            }
-            let Some(host) = guard.as_ref() else {
-                return Err(FluxError::internal("local host missing after start"));
-            };
-            let (session, driver) = open_session(
-                &runtime,
-                host.connector(),
-                host.session_token(),
-                Timing::default(),
-            )
-            .await?;
-            host.track_session(driver);
-            Ok(session)
+        on_runtime(self.handle()?, async move {
+            local.lock().await.open(&config).await
         })
         .await
     }
 
     /// Android diagnostic sink directory, or `None` before the sink is initialized.
-    /// This does not acquire the host lock or perform IO.
+    /// The engine checks the current session without acquiring the async host lock.
     pub fn android_log_directory(&self, engine: bool) -> Option<String> {
         #[cfg(target_os = "android")]
         {
-            let directory = if engine {
-                fluxdown_daemon::active_android_log_dir()
+            if engine {
+                fluxdown_daemon::active_android_log_dir()?
+                    .into_os_string()
+                    .into_string()
+                    .ok()
             } else {
-                fluxdown_agent::logging::active_android_log_dir()
-            };
-            directory.and_then(|path| path.to_str()).map(str::to_owned)
+                fluxdown_agent::logging::active_android_log_dir()?
+                    .to_str()
+                    .map(str::to_owned)
+            }
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -154,14 +159,14 @@ impl FluxCore {
                 local
                     .try_lock()
                     .ok()
-                    .and_then(|host| host.as_ref().map(LocalHost::egress_source))
+                    .and_then(|host| host.agent().map(|agent| agent.egress_source()))
             });
             let local = Arc::clone(&self.local);
             let member = fluxdown_agent::update::MemberCredentials::dynamic(move || {
                 local
                     .try_lock()
                     .ok()
-                    .and_then(|host| host.as_ref().map(LocalHost::member_tokens))
+                    .and_then(|host| host.agent().map(|agent| agent.member_tokens()))
             });
             Arc::new(AppUpdater::new(handle, config, egress, member))
         })))
@@ -173,16 +178,40 @@ impl FluxCore {
             return;
         };
         let local = Arc::clone(&self.local);
-        let stopped = on_runtime(handle, async move {
-            let host = local.lock().await.take();
-            if let Some(host) = host {
-                host.shutdown().await;
-            }
-            Ok(())
-        })
-        .await;
+        let stopped = on_runtime(handle, async move { local.lock().await.shutdown().await }).await;
         if let Err(error) = stopped {
             tracing::warn!(%error, "shutting down the local host failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FluxCore;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn dropping_on_a_core_worker_keeps_the_runtime_until_local_handoff() {
+        let core = FluxCore::new().expect("core");
+        let handle = core.handle().expect("runtime").clone();
+        let local = Arc::clone(&core.local);
+        let in_flight = local.lock().await;
+        let witness = handle.spawn(std::future::pending::<()>());
+        handle
+            .spawn(async move { drop(core) })
+            .await
+            .expect("drop must not block or panic on a runtime worker");
+        handle
+            .spawn(async { tokio::task::yield_now().await })
+            .await
+            .expect("runtime must remain available to the in-flight owner");
+        drop(in_flight);
+        let stopped = timeout(Duration::from_secs(5), witness)
+            .await
+            .expect("runtime still running after handoff")
+            .expect_err("pending task should be cancelled by runtime exit");
+        assert!(stopped.is_cancelled());
     }
 }

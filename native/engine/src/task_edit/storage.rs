@@ -1,7 +1,9 @@
 //! Publish relocated task files without overwriting targets or removing the old copy before commit.
+use super::rollback::{EditRollback, UndoCondition, UndoError};
 use crate::db::{DashRawVideo, Db, DbError};
-use crate::download_manager::content_reuse::linked_path_in;
+use crate::download_manager::content_reuse::protection::References;
 use crate::file_hash::PersistentFileVersion;
+use crate::kernel::delivery;
 #[cfg(all(feature = "bt", windows))]
 use crate::{
     bt_downloader::reassert_windows_flat_binding,
@@ -16,10 +18,9 @@ use crate::{
     bt_durability::sync_dir,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "bt")]
-use std::collections::HashSet;
+use sha2::{Digest as _, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 use tokio::io::AsyncWriteExt;
@@ -39,14 +40,201 @@ pub(crate) struct MovePlan {
     pub new_name: String,
     pub pairs: Vec<(PathBuf, PathBuf)>,
     pub created: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<MoveOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roots: Option<[RootBinding; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    planned: Vec<EntryStamp>,
+    // Exact CAS preimage, including unknown fields in an older publisher's journal.
+    #[serde(skip)]
+    persisted: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     regular: BTreeMap<PathBuf, RegularCopy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    aliases: BTreeMap<PathBuf, AliasMove>,
     #[cfg(feature = "bt")]
     #[serde(default, skip_serializing_if = "FlatEditCopies::is_empty")]
     pub flat: FlatEditCopies,
+    #[cfg(not(feature = "bt"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flat: Option<serde_json::Value>,
     // Committed with the new task path. Recovery only needs the file proof.
     #[serde(skip)]
     pub(crate) raw_video: Option<(PathBuf, DashRawVideo)>,
+}
+
+// Both spellings designate one entry. Persist the exclusive intermediate name
+// before the first hop so recovery never has to guess which file to restore.
+#[derive(Serialize, Deserialize)]
+struct AliasMove {
+    temporary: PathBuf,
+    version: PersistentFileVersion,
+    parent: (u64, u64),
+    video: Option<DashRawVideo>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasSlot {
+    From,
+    Temporary,
+    To,
+}
+
+impl AliasMove {
+    fn layout(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> std::io::Result<(AliasSlot, PersistentFileVersion)> {
+        let parent = from.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        if to.parent() != Some(parent)
+            || self.temporary.parent() != Some(parent)
+            || delivery::parents(from, to)? != [self.parent; 2]
+            || from == to
+            || self.temporary == from
+            || self.temporary == to
+            || self
+                .temporary
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(".fdrename-"))
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_none()
+        {
+            return Err(std::io::Error::other("invalid alias binding"));
+        }
+        // Both public lookups may succeed for a single directory entry. Only
+        // enumeration tells us which spelling survived the interrupted hop.
+        let mut found = None;
+        for entry in std::fs::read_dir(parent)? {
+            let name = entry?.file_name();
+            let name = Some(name.as_os_str());
+            let slot = if name == from.file_name() {
+                (AliasSlot::From, from)
+            } else if name == to.file_name() {
+                (AliasSlot::To, to)
+            } else if name == self.temporary.file_name() {
+                (AliasSlot::Temporary, self.temporary.as_path())
+            } else {
+                continue;
+            };
+            if found.replace(slot).is_some() {
+                return Err(std::io::Error::other("multiple alias entries"));
+            }
+        }
+        let (slot, path) = found.ok_or_else(|| std::io::Error::other("missing alias entry"))?;
+        let version = delivery::moved_version(path, &self.version)?;
+        // An unexpected case variant of an absent name must not be occupied.
+        for other in [from, to, self.temporary.as_path()] {
+            if other != path
+                && let Some(current) = delivery::inspect(other)?
+                && (slot == AliasSlot::Temporary || other == self.temporary || current != version)
+            {
+                return Err(std::io::Error::other("alias name occupied"));
+            }
+        }
+        Ok((slot, version))
+    }
+
+    fn transfer(&self, from: &Path, to: &Path, restoring: bool) -> std::io::Result<()> {
+        let anchors = [self.parent; 2];
+        let (slot, version) = self.layout(from, to)?;
+        if !restoring && (slot != AliasSlot::From || version != self.version) {
+            return Err(std::io::Error::other("alias source changed"));
+        }
+        let staged = match slot {
+            AliasSlot::To => return delivery::sync(to),
+            AliasSlot::Temporary => version,
+            AliasSlot::From => delivery::land(from, &self.temporary, anchors, &version)?,
+        };
+        delivery::land(&self.temporary, to, anchors, &staged)?;
+        if self.layout(from, to)?.0 != AliasSlot::To {
+            return Err(std::io::Error::other("alias spelling changed"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RootBinding {
+    path: PathBuf,
+    resolved: PathBuf,
+    stamp: EntryStamp,
+}
+
+impl RootBinding {
+    async fn capture(path: &Path) -> Result<Self, String> {
+        let mut ancestor = path;
+        loop {
+            match tokio::fs::canonicalize(ancestor).await {
+                Ok(resolved) => {
+                    let (_, stamp) = require_entry(&resolved).await.map_err(source_error)?;
+                    if !stamp.directory {
+                        return Err("invalid-directory".into());
+                    }
+                    return Ok(Self {
+                        path: ancestor.to_owned(),
+                        resolved,
+                        stamp,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or("invalid-directory")?;
+                }
+                Err(error) => return Err(source_error(error)),
+            }
+        }
+    }
+
+    async fn check(&self, path: &Path) -> Result<(), String> {
+        let resolved = tokio::fs::canonicalize(&self.path)
+            .await
+            .map_err(source_error)?;
+        let (_, current) = require_entry(&resolved).await.map_err(source_error)?;
+        if self.resolved != resolved || !self.stamp.same_owner(&current) {
+            return Err("move: original storage directory changed".into());
+        }
+        if path != self.path {
+            let relative = path
+                .strip_prefix(&self.path)
+                .map_err(|_| "invalid-directory")?;
+            let now = Self::capture(path).await?;
+            if !self.resolved.join(relative).starts_with(&now.resolved)
+                || !now.resolved.starts_with(&self.resolved)
+            {
+                return Err("move: destination directory changed".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct MoveOwner {
+    operation: [u8; 16],
+    previous: Option<[u8; 16]>,
+    source: [u8; 32],
+    committed: bool,
+}
+
+impl MoveOwner {
+    fn source(task: &crate::model::TaskInfo) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update((task.created_at.len() as u64).to_le_bytes());
+        hash.update(task.created_at.as_bytes());
+        hash.update(task.url.as_bytes());
+        hash.finalize().into()
+    }
+
+    fn new(old: &crate::model::TaskInfo, new: &crate::model::TaskInfo) -> Option<Self> {
+        Some(Self {
+            operation: new.properties.edit_id?,
+            previous: old.properties.edit_id,
+            source: Self::source(old),
+            committed: false,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +244,10 @@ struct RegularCopy {
     target: EntryStamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_version: Option<PersistentFileVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_version: Option<PersistentFileVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -407,6 +599,12 @@ impl FlatEditCopies {
     }
 }
 
+pub(crate) enum Preparation<'a> {
+    Edit(&'a super::PreparedEdit),
+    #[cfg(test)]
+    LegacyFixture,
+}
+
 impl MovePlan {
     pub(crate) fn new(
         old: &crate::model::TaskInfo,
@@ -420,11 +618,148 @@ impl MovePlan {
             old_name: old.file_name.clone(),
             new_dir: new.save_dir.clone(),
             new_name: new.file_name.clone(),
+            owner: MoveOwner::new(old, new),
             pairs,
             #[cfg(feature = "bt")]
             flat,
             ..Self::default()
         }
+    }
+
+    pub(crate) async fn bind_inputs(&mut self) -> Result<(), String> {
+        if self.pairs.is_empty() {
+            return Ok(());
+        }
+        let old = RootBinding::capture(Path::new(&self.old_dir)).await?;
+        let new = RootBinding::capture(Path::new(&self.new_dir)).await?;
+        self.roots = Some([old, new]);
+        self.planned.reserve(self.pairs.len());
+        for (source, _) in &self.pairs {
+            let (_, stamp) = require_entry(source).await.map_err(source_error)?;
+            self.planned.push(stamp);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn bind_rename(&mut self, aliases: Vec<bool>) -> Result<(), String> {
+        for ((source, target), alias) in self.pairs.iter().zip(aliases) {
+            if !alias {
+                continue;
+            }
+            let version = delivery::inspect(source)
+                .map_err(source_error)?
+                .ok_or("missing-source-file")?;
+            if delivery::inspect(target).map_err(source_error)?.as_ref() != Some(&version) {
+                return Err("target-exists".into());
+            }
+            self.aliases.insert(
+                target.clone(),
+                AliasMove {
+                    temporary: source.with_file_name(format!(".fdrename-{}", uuid::Uuid::new_v4())),
+                    version,
+                    parent: delivery::parents(source, target).map_err(source_error)?[0],
+                    video: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn check_aliases(&self, installed: bool) -> std::io::Result<()> {
+        if self.aliases.is_empty() {
+            return Ok(());
+        }
+        if self.owner.is_none() || self.roots.is_none() {
+            return Err(std::io::Error::other("missing alias ownership"));
+        }
+        let mut seen = HashSet::with_capacity(self.aliases.len());
+        for (source, target) in &self.pairs {
+            let Some(alias) = self.aliases.get(target) else {
+                continue;
+            };
+            if !seen.insert(target) || self.regular.contains_key(target) {
+                return Err(std::io::Error::other("ambiguous alias target"));
+            }
+            #[cfg(feature = "bt")]
+            if self.flat.files.contains_key(target) {
+                return Err(std::io::Error::other("ambiguous flat alias target"));
+            }
+            let (slot, _) = alias.layout(source, target)?;
+            if installed && slot != AliasSlot::To {
+                return Err(std::io::Error::other("alias spelling changed"));
+            }
+        }
+        if seen.len() != self.aliases.len() {
+            return Err(std::io::Error::other("unpaired alias target"));
+        }
+        Ok(())
+    }
+
+    async fn restore_aliases(&self, db: &Db) -> Result<(), String> {
+        if self.aliases.is_empty() {
+            return Ok(());
+        }
+        self.check_aliases(false).map_err(source_error)?;
+        let owner = self.owner.as_ref().ok_or("missing alias operation")?;
+        let task = db
+            .load_task_by_id(&self.task_id)
+            .await
+            .map_err(|e| format!("db: {e:#}"))?
+            .ok_or("not-found")?;
+        let (mut undo, pairs) =
+            EditRollback::after_stop(owner.previous, &task.properties.edit_id, &self.pairs)
+                .map_err(|_| "edit-conflict")?;
+        for (source, target) in pairs {
+            if let Some(alias) = self.aliases.get(target) {
+                undo.record_success(
+                    (source, target, alias),
+                    UndoCondition {
+                        installed_version: alias.version.clone(),
+                        installed_parent: alias.parent,
+                        original_parent: alias.parent,
+                    },
+                );
+            }
+        }
+        undo.rollback_rejected(|_, (source, target, alias), expected| {
+            let [installed_parent, original_parent] =
+                delivery::parents(target, source).map_err(UndoError::Port)?;
+            let bound = UndoCondition {
+                installed_version: alias.version.clone(),
+                installed_parent,
+                original_parent,
+            };
+            expected.undo_if_bound(&bound, || alias.transfer(target, source, true))
+        })
+        .map_err(|e| format!("alias rollback: {e:?}"))?;
+        for (source, target) in pairs {
+            if let Some(video) = self
+                .aliases
+                .get(target)
+                .and_then(|alias| alias.video.as_ref())
+            {
+                let restored = video
+                    .renamed(source)
+                    .await
+                    .map_err(|e| format!("rename: {e:#}"))?;
+                db.record_dash_video_output(
+                    &self.task_id,
+                    &self.old_name,
+                    &restored.encode().map_err(|e| format!("rename: {e:#}"))?,
+                )
+                .await
+                .map_err(|e| format!("rename: {e:#}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_roots(&self) -> Result<(), String> {
+        if let Some([old, new]) = &self.roots {
+            old.check(Path::new(&self.old_dir)).await?;
+            new.check(Path::new(&self.new_dir)).await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn journal_key(task_id: &str) -> String {
@@ -435,13 +770,72 @@ impl MovePlan {
         Self::journal_key(&self.task_id)
     }
 
-    #[cfg(feature = "bt")]
-    pub(crate) fn arm_flat_cleanup(&mut self) -> Result<String, serde_json::Error> {
-        self.flat.cleanup_armed = true;
-        serde_json::to_string(self)
+    fn check_owner(&self, edit: &super::PreparedEdit) -> Result<(), super::TaskEditCommitError> {
+        if self.task_id != edit.original.task_id
+            || self.old_dir != edit.original.save_dir
+            || self.old_name != edit.original.file_name
+            || self.new_dir != edit.updated.save_dir
+            || self.new_name != edit.updated.file_name
+            || self.owner != MoveOwner::new(&edit.original, &edit.updated)
+        {
+            return Err(super::TaskEditCommitError::Conflict);
+        }
+        Ok(())
     }
 
-    pub(crate) async fn verify_raw_video(&self) -> Result<(), DbError> {
+    pub(super) async fn commit_journal(
+        &mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        edit: &super::PreparedEdit,
+    ) -> Result<String, super::TaskEditCommitError> {
+        use super::TaskEditCommitError::Conflict;
+        self.check_owner(edit)?;
+        let before = self.persisted.as_deref().ok_or(Conflict)?;
+        if let Some(owner) = &mut self.owner {
+            owner.committed = true;
+        }
+        #[cfg(feature = "bt")]
+        if !self.flat.is_empty() {
+            self.flat.cleanup_armed = true;
+        }
+        let raw = serde_json::to_string(self)
+            .map_err(|e| DbError::InvalidConfig(format!("move journal: {e}")))?;
+        let updated = sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
+            .bind(&raw)
+            .bind(self.key())
+            .bind(before)
+            .execute(&mut **tx)
+            .await
+            .map_err(DbError::from)?;
+        if updated.rows_affected() != 1 {
+            return Err(Conflict);
+        }
+        Ok(raw)
+    }
+
+    pub(super) fn accept_journal(&mut self, raw: String) {
+        self.persisted = Some(raw);
+    }
+
+    pub(super) async fn verify_publication(&self) -> Result<(), DbError> {
+        self.check_roots().await.map_err(DbError::InvalidConfig)?;
+        self.check_aliases(true)?;
+        for (target, copy) in &self.regular {
+            for (path, stamp, version) in [
+                (&copy.source_path, &copy.source, &copy.source_version),
+                (target, &copy.target, &copy.target_version),
+            ] {
+                let (_, current) = require_entry(path).await?;
+                if !stamp.same_version(&current)
+                    || (version.is_some()
+                        && PersistentFileVersion::capture(path).await?.as_ref() != version.as_ref())
+                {
+                    return Err(DbError::InvalidConfig(
+                        "relocated task file changed before commit".into(),
+                    ));
+                }
+            }
+        }
         if let Some((path, video)) = &self.raw_video
             && !video.matches_file(path).await?
         {
@@ -450,25 +844,138 @@ impl MovePlan {
         Ok(())
     }
 
-    async fn save(&self, db: &Db) -> Result<(), String> {
+    async fn prepare(&mut self, db: &Db, preparation: Preparation<'_>) -> Result<(), String> {
         let raw = serde_json::to_string(self).map_err(|e| format!("move journal: {e}"))?;
-        db.set_config(&self.key(), &raw)
-            .await
-            .map_err(|e| format!("move journal: {e:#}"))
+        match preparation {
+            Preparation::Edit(edit) => {
+                self.check_owner(edit).map_err(|error| error.message())?;
+                if self.planned.len() != self.pairs.len() || self.roots.is_none() {
+                    return Err("edit-conflict".into());
+                }
+                db.prepare_move(edit, self, &raw)
+                    .await
+                    .map_err(|error| error.message())?;
+            }
+            #[cfg(test)]
+            Preparation::LegacyFixture => {
+                let inserted = sqlx::query(
+                    "INSERT INTO config(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING RETURNING key",
+                )
+                .bind(self.key())
+                .bind(&raw)
+                .fetch_optional(db.pool())
+                .await
+                .map_err(|error| format!("move journal: {error:#}"))?;
+                if inserted.is_none() {
+                    return Err("edit-conflict".into());
+                }
+            }
+        }
+        self.persisted = Some(raw);
+        Ok(())
     }
 
-    #[cfg(feature = "bt")]
-    async fn save_flat_proof(&self, db: &Db) -> Result<(), String> {
+    async fn save(&mut self, db: &Db) -> Result<(), String> {
         let raw = serde_json::to_string(self).map_err(|e| format!("move journal: {e}"))?;
-        db.set_config_durable(&self.key(), &raw)
+        let mut write = db
+            .durable_storage_write()
             .await
-            .map_err(|e| format!("move journal: {e:#}"))
+            .map_err(|e| format!("move journal: {e:#}"))?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            let previous = self.persisted.as_ref().ok_or(sqlx::Error::RowNotFound)?;
+            let change = sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
+                .bind(&raw)
+                .bind(self.key())
+                .bind(previous)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(change.rows_affected())
+        }
+        .await;
+        if write
+            .finish(result)
+            .await
+            .map_err(|e| format!("move journal: {e:#}"))?
+            != 1
+        {
+            return Err("edit-conflict".into());
+        }
+        self.persisted = Some(raw);
+        Ok(())
     }
 
-    /// The old files remain authoritative until the metadata transaction succeeds.
-    pub async fn publish(&mut self, db: &Db, cancel: &CancellationToken) -> Result<(), String> {
+    async fn confirm_direction(&self, db: &Db, committed: bool) -> Result<(), String> {
+        let raw = self.persisted.as_ref().ok_or("missing task edit journal")?;
+        if db
+            .get_config(&self.key())
+            .await
+            .map_err(|e| format!("move journal: {e:#}"))?
+            .as_ref()
+            != Some(raw)
+        {
+            return Err("task edit journal changed".into());
+        }
+        self.check_roots().await?;
+        if let Some(owner) = &self.owner {
+            let task = db
+                .load_task_by_id(&self.task_id)
+                .await
+                .map_err(|e| format!("move recovery: {e:#}"))?
+                .ok_or("missing task edit owner")?;
+            let (dir, name, expected) = if committed {
+                (&self.new_dir, &self.new_name, Some(owner.operation))
+            } else {
+                (&self.old_dir, &self.old_name, owner.previous)
+            };
+            if &task.save_dir != dir
+                || &task.file_name != name
+                || task.properties.edit_id != expected
+                || MoveOwner::source(&task) != owner.source
+            {
+                return Err("task no longer owns this relocation".into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn release(db: &Db, key: String, persisted: Option<String>) -> Result<(), String> {
+        let change = sqlx::query("DELETE FROM config WHERE key = $1 AND value = $2")
+            .bind(key)
+            .bind(persisted.ok_or("missing task edit journal")?)
+            .execute(db.pool())
+            .await
+            .map_err(|e| format!("move cleanup journal: {e:#}"))?;
+        if change.rows_affected() != 1 {
+            return Err("task edit journal changed".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn publish(&mut self, db: &Db, cancel: &CancellationToken) -> Result<(), String> {
         self.publish_with(
             db,
+            Preparation::LegacyFixture,
+            cancel,
+            #[cfg(feature = "bt")]
+            false,
+            #[cfg(feature = "bt")]
+            sync_dir,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish_edit(
+        &mut self,
+        db: &Db,
+        edit: &super::PreparedEdit,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        self.publish_with(
+            db,
+            Preparation::Edit(edit),
             cancel,
             #[cfg(feature = "bt")]
             false,
@@ -481,14 +988,31 @@ impl MovePlan {
     pub(crate) async fn publish_with(
         &mut self,
         db: &Db,
+        preparation: Preparation<'_>,
         cancel: &CancellationToken,
         #[cfg(feature = "bt")] force_copy: bool,
         #[cfg(feature = "bt")] sync_directory: SyncDir,
     ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("edit-cancelled".into());
+        }
         if self.pairs.is_empty() {
             return Ok(());
         }
-        for (_, target) in &self.pairs {
+        self.check_roots().await?;
+        for (source, target) in &self.pairs {
+            if let Some(alias) = self.aliases.get_mut(target) {
+                if source == &Path::new(&self.old_dir).join(&self.old_name) {
+                    alias.video = db
+                        .dash_pair_video_checkpoint(&self.task_id)
+                        .await
+                        .map_err(|e| format!("rename: {e:#}"))?
+                        .validated(source)
+                        .await
+                        .map_err(|e| format!("rename: {e:#}"))?;
+                }
+                continue;
+            }
             if tokio::fs::try_exists(target)
                 .await
                 .map_err(|e| format!("move: {e}"))?
@@ -498,22 +1022,35 @@ impl MovePlan {
         }
         {
             let _publication = db.lock_reuse_publication().await;
-            let links = db
-                .reused_file_paths()
+            let links = References::load(db)
                 .await
                 .map_err(|error| format!("move: {error:#}"))?;
             for (source, target) in &self.pairs {
                 if db.is_bt_move_path(source).await || db.is_bt_move_path(target).await {
                     return Err("edit-busy".into());
                 }
-                if linked_path_in(&links, source, &[]).await {
+                if links.protects(source, &[]).await {
                     return Err("shared-source-file".into());
                 }
-                if linked_path_in(&links, target, &[]).await {
+                if links.protects(target, &[]).await {
                     return Err("target-exists".into());
                 }
             }
-            self.save(db).await?;
+            if cancel.is_cancelled() {
+                return Err("edit-cancelled".into());
+            }
+            if matches!(preparation, Preparation::Edit(_)) {
+                db.ensure_no_path_edits(
+                    self.pairs
+                        .iter()
+                        .flat_map(|(from, to)| [from.as_path(), to.as_path()]),
+                )
+                .await?;
+            }
+            self.prepare(db, preparation).await?;
+        }
+        if cancel.is_cancelled() {
+            return Err("edit-cancelled".into());
         }
         #[cfg(feature = "bt")]
         let tracks_flat_destination = if self
@@ -555,12 +1092,25 @@ impl MovePlan {
                 .await
                 .map_err(|e| format!("move: {e}"))?;
         }
+        self.check_roots().await?;
+        if let Some([_, new]) = &mut self.roots
+            && new.path != Path::new(&self.new_dir)
+        {
+            *new = RootBinding::capture(Path::new(&self.new_dir)).await?;
+            self.save(db).await?;
+        }
         let primary = Path::new(&self.old_dir).join(&self.old_name);
         for index in 0..self.pairs.len() {
             if cancel.is_cancelled() {
                 return Err("edit-cancelled".into());
             }
             let source = &self.pairs[index].0;
+            if let Some(expected) = self.planned.get(index) {
+                let (_, current) = require_entry(source).await.map_err(source_error)?;
+                if !expected.same_version(&current) {
+                    return Err("move: planned source changed".into());
+                }
+            }
             #[cfg(feature = "bt")]
             if self.flat.tracks(source) {
                 let target = &self.pairs[index].1;
@@ -586,24 +1136,25 @@ impl MovePlan {
                 };
                 self.flat.files.insert(target.clone(), file);
                 self.created.push(target.clone());
-                self.save_flat_proof(db).await?;
+                self.save(db).await?;
+                let target = &self.pairs[index].1;
                 #[cfg(not(windows))]
                 if let Some(output) = output {
-                    let digest = copy_flat_file(input, output, cancel).await?;
+                    let digest = copy_with_digest(input, output, cancel).await?;
                     let file = self
                         .flat
                         .files
                         .get_mut(target)
                         .ok_or("missing flat copy proof")?;
                     file.copy_digest = Some(digest);
-                    self.save_flat_proof(db).await?;
+                    self.save(db).await?;
                 } else {
                     input.sync_all().await.map_err(|e| format!("move: {e}"))?;
                 }
                 #[cfg(windows)]
                 {
                     let output = output.ok_or("missing flat copy handle")?;
-                    let digest = copy_flat_file(input, output, cancel).await?;
+                    let digest = copy_with_digest(input, output, cancel).await?;
                     let (handle, private_stamp, identity) = flat_io(move || {
                         let handle = open_rename_file(&private)?;
                         let stamp = FlatFileStamp::from_file(&handle)?;
@@ -625,7 +1176,8 @@ impl MovePlan {
                         .publication = Some(WindowsFlatEditPublication { identity, digest });
                     // Save an independent witness before the rename can change
                     // the creation timestamp and invalidate the private stamp.
-                    self.save_flat_proof(db).await?;
+                    self.save(db).await?;
+                    let target = &self.pairs[index].1;
                     let published = target.clone();
                     let stamp = flat_io(move || {
                         rename_open_file(&handle, &published, false)?;
@@ -648,6 +1200,22 @@ impl MovePlan {
                         file.target = stamp;
                         self.save(db).await?;
                     }
+                }
+                continue;
+            }
+            let target = &self.pairs[index].1;
+            if let Some(alias) = self.aliases.get(target) {
+                alias
+                    .transfer(source, target, false)
+                    .map_err(|e| format!("rename: {e}"))?;
+                if let Some(video) = &alias.video {
+                    self.raw_video = Some((
+                        target.clone(),
+                        video
+                            .renamed(target)
+                            .await
+                            .map_err(|e| format!("rename: {e:#}"))?,
+                    ));
                 }
                 continue;
             }
@@ -681,12 +1249,19 @@ impl MovePlan {
     }
 
     pub async fn rollback(self, db: &Db) -> Result<(), String> {
+        if self.persisted.is_none() {
+            // Planning, cancellation or the initial INSERT failed before publication.
+            // In particular this is not authority to delete another operation's row.
+            return Ok(());
+        }
+        self.confirm_direction(db, false).await?;
+        self.restore_aliases(db).await?;
         let key = self.key();
         #[cfg(all(feature = "bt", not(windows)))]
         let sync_flat_target = !self.flat.is_empty();
         remove_regular_entries(db, &self.task_id, &self.regular, false).await?;
         for target in self.created.iter().rev() {
-            if self.regular.contains_key(target) {
+            if self.regular.contains_key(target) || self.aliases.contains_key(target) {
                 continue;
             }
             #[cfg(feature = "bt")]
@@ -709,6 +1284,14 @@ impl MovePlan {
                 }
                 if owned_stamp(source, &file.source).await?.as_ref() != Some(&file.source) {
                     return Err("move rollback: original flat file changed or missing".into());
+                }
+                if let Some(expected) = file.proof().digest {
+                    let path = source.clone();
+                    let stamp = file.source.clone();
+                    let digest = flat_io(move || flat_move_digest(&path, &stamp)).await?;
+                    if digest != expected {
+                        return Err("move rollback: original flat file contents changed".into());
+                    }
                 }
                 #[cfg(windows)]
                 if let Some(windows) = file.windows {
@@ -752,9 +1335,7 @@ impl MovePlan {
             })
             .await?;
         }
-        db.delete_config(&key)
-            .await
-            .map_err(|e| format!("move rollback journal: {e:#}"))
+        Self::release(db, key, self.persisted).await
     }
 
     pub async fn clean_sources(self, db: &Db) -> Result<(), String> {
@@ -771,6 +1352,11 @@ impl MovePlan {
         db: &Db,
         #[cfg(feature = "bt")] sync_directory: SyncDir,
     ) -> Result<(), String> {
+        if self.pairs.is_empty() && self.persisted.is_none() {
+            return Ok(());
+        }
+        self.confirm_direction(db, true).await?;
+        self.check_aliases(true).map_err(source_error)?;
         #[cfg(feature = "bt")]
         let mut plan = self;
         #[cfg(not(feature = "bt"))]
@@ -797,7 +1383,7 @@ impl MovePlan {
                 // changed record before retiring any source; this also syncs
                 // the preceding task location and ownership writes.
                 plan.flat.cleanup_armed = true;
-                plan.save_flat_proof(db).await?;
+                plan.save(db).await?;
             }
             #[cfg(windows)]
             let windows = plan.flat.files.values().any(|file| file.windows.is_some());
@@ -820,14 +1406,12 @@ impl MovePlan {
             if plan.flat.files.contains_key(target) {
                 continue;
             }
-            if !plan.regular.contains_key(target) {
+            if !plan.aliases.contains_key(target) && !plan.regular.contains_key(target) {
                 require_unbound(source).await?;
             }
         }
         remove_regular_entries(db, &plan.task_id, &plan.regular, true).await?;
-        db.delete_config(&plan.key())
-            .await
-            .map_err(|e| format!("move cleanup journal: {e:#}"))
+        Self::release(db, plan.key(), plan.persisted).await
     }
 
     #[cfg(feature = "bt")]
@@ -912,7 +1496,7 @@ impl MovePlan {
                 .await?;
                 // Record the successful namespace barrier before removing its
                 // tombstone, so replay can distinguish a later absent name.
-                self.save_flat_proof(db).await?;
+                self.save(db).await?;
             }
         }
         flat_io(move || {
@@ -1037,6 +1621,26 @@ impl MovePlan {
     }
 }
 
+pub(crate) async fn pending(db: &Db, id: &str) -> Result<bool, DbError> {
+    Ok(db.move_prepare_pending(id) || db.get_config(&MovePlan::journal_key(id)).await?.is_some())
+}
+
+// Batch admission and background scans need the blocked IDs, not the potentially
+// large member lists and digests in each journal.
+pub(crate) async fn pending_ids(db: &Db) -> Result<HashSet<String>, DbError> {
+    let keys =
+        sqlx::query_scalar::<_, String>("SELECT key FROM config WHERE key LIKE $1 ESCAPE '\\'")
+            .bind(format!("{}%", JOURNAL_PREFIX.replace('_', "\\_")))
+            .fetch_all(db.pool())
+            .await?;
+    let mut ids = db.pending_move_prepares();
+    ids.extend(
+        keys.into_iter()
+            .filter_map(|key| key.strip_prefix(JOURNAL_PREFIX).map(str::to_owned)),
+    );
+    Ok(ids)
+}
+
 pub(crate) async fn recover(db: &Db) -> Result<(), String> {
     recover_with(
         db,
@@ -1057,10 +1661,21 @@ pub(crate) async fn recover_with(
         .map_err(|e| format!("move recovery: {e:#}"))?
     {
         let result: Result<(), String> = async {
-            let plan: MovePlan =
+            let mut plan: MovePlan =
                 serde_json::from_str(&raw).map_err(|_| "invalid task relocation journal")?;
+            plan.persisted = Some(raw);
+            if db.move_prepare_pending(&plan.task_id) {
+                return Err("move preparation unconfirmed".into());
+            }
+            #[cfg(not(feature = "bt"))]
+            if plan.flat.is_some() {
+                return Err("flat torrent relocation requires BT recovery".into());
+            }
             if plan.key() != key {
                 return Err("mismatched task relocation journal".into());
+            }
+            if !Path::new(&plan.old_dir).is_absolute() || !Path::new(&plan.new_dir).is_absolute() {
+                return Err("unbound task relocation directory".into());
             }
             let task = db
                 .load_task_by_id(&plan.task_id)
@@ -1068,6 +1683,13 @@ pub(crate) async fn recover_with(
                 .map_err(|e| format!("move recovery: {e:#}"))?
                 .ok_or("move recovery: task no longer exists")?;
             let committed = task.save_dir == plan.new_dir && task.file_name == plan.new_name;
+            if plan
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.committed != committed)
+            {
+                return Err("task edit direction does not match the committed location".into());
+            }
             if !committed && (task.save_dir != plan.old_dir || task.file_name != plan.old_name) {
                 return Err("move recovery: task no longer matches either journal location".into());
             }
@@ -1076,6 +1698,21 @@ pub(crate) async fn recover_with(
                 return Err("armed task relocation has no matching committed task".into());
             }
             if committed {
+                // An offline, already committed destination is not a failed
+                // transaction. Keep both sides reserved; never infer a rollback.
+                // Legacy or mismatched journals still fail startup.
+                if let (Some(owner), Some([old, new])) = (&plan.owner, &plan.roots)
+                    && task.properties.edit_id == Some(owner.operation)
+                    && MoveOwner::source(&task) == owner.source
+                    && new.path == Path::new(&plan.new_dir)
+                    && tokio::fs::symlink_metadata(&new.path)
+                        .await
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    old.check(Path::new(&plan.old_dir)).await?;
+                    crate::log_warn!("[task-edit] destination offline; retaining journal {key}");
+                    return Ok(());
+                }
                 plan.clean_sources_with(
                     db,
                     #[cfg(feature = "bt")]
@@ -1086,7 +1723,8 @@ pub(crate) async fn recover_with(
                 // Publication may have stopped just after creating a target.
                 // An unproved name must block recovery until it is resolved.
                 for (_, target) in &plan.pairs {
-                    if plan.regular.contains_key(target) {
+                    // rollback preflights the whole alias group before the first undo.
+                    if plan.regular.contains_key(target) || plan.aliases.contains_key(target) {
                         continue;
                     }
                     #[cfg(feature = "bt")]
@@ -1201,25 +1839,57 @@ async fn remove_regular_entries(
         if !keep_stamp.same_version(&retained) {
             return Err("move recovery: retained copy changed".into());
         }
-        if committed
-            && let Some(expected) = &copy.target_version
+        let expected = if committed {
+            &copy.target_version
+        } else {
+            &copy.source_version
+        };
+        if let Some(expected) = expected
             && PersistentFileVersion::capture(keep)
                 .await
                 .map_err(|error| format!("move recovery: {error}"))?
                 .as_ref()
                 != Some(expected)
         {
-            return Err("move recovery: retained DASH video changed".into());
+            return Err("move recovery: retained file version changed".into());
+        }
+        if let Some(digest) = &copy.digest {
+            verify_digest(keep, digest).await?;
+        } else if !keep_stamp.directory
+            && !copy.source.same_owner(&copy.target)
+            && expected.is_none()
+            && observed.is_some()
+        {
+            // A legacy cross-volume proof has no independent saved digest. Only
+            // matching bytes on the two bound objects can justify discarding one.
+            let digest = regular_digest(remove).await?;
+            verify_digest(keep, &digest).await?;
         }
         let Some((_, observed)) = observed else {
             continue;
         };
-        if !(if committed {
-            remove_stamp.same_version(&observed)
+        let installed = if committed {
+            &copy.source_version
         } else {
-            remove_stamp.same_owner(&observed)
-        }) {
+            &copy.target_version
+        };
+        if !remove_stamp.same_owner(&observed)
+            || (committed && !remove_stamp.same_version(&observed))
+        {
             return Err("move cleanup: copy changed".into());
+        }
+        // Partial copies have no final stamp. Once sealed, the original handle's
+        // identity alone cannot authorize deleting an in-place rewrite.
+        if let Some(version) = installed {
+            if let Some(digest) = &copy.digest {
+                verify_digest(remove, digest).await?;
+            }
+            let current = PersistentFileVersion::capture(remove)
+                .await
+                .map_err(|error| format!("move cleanup: {error}"))?;
+            if current.as_ref() != Some(version) {
+                return Err("move cleanup: file version changed".into());
+            }
         }
         remove_known_entry(remove, remove_stamp.directory).await?;
     }
@@ -1606,23 +2276,38 @@ async fn create_copy_destination(target: &Path) -> Result<tokio::fs::File, Strin
     }
 }
 
-async fn copy_open_file(
-    input: &mut tokio::fs::File,
-    output: &mut tokio::fs::File,
-) -> Result<(), String> {
-    tokio::io::copy(input, output)
-        .await
-        .map_err(|e| format!("move: {e}"))?;
-    finish_copy(input, output).await
+async fn regular_digest(path: &Path) -> Result<String, String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let (mut file, before) = require_entry(path).await.map_err(source_error)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).await.map_err(source_error)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    let (_, after) = require_entry(path).await.map_err(source_error)?;
+    if !before.same_version(&after) {
+        return Err("move: file changed during verification".into());
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
-#[cfg(feature = "bt")]
-async fn copy_flat_file(
+async fn verify_digest(path: &Path, expected: &str) -> Result<(), String> {
+    if regular_digest(path).await? != expected {
+        return Err("move: file contents changed".into());
+    }
+    Ok(())
+}
+
+async fn copy_with_digest(
     mut input: tokio::fs::File,
     mut output: tokio::fs::File,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    use sha2::{Digest as _, Sha256};
     use tokio::io::AsyncReadExt as _;
 
     let mut digest = Sha256::new();
@@ -1735,14 +2420,23 @@ async fn copy_regular_tree(
         if !directory && output.is_none() && !source_stamp.same_version(&target_stamp) {
             return Err("move: source binding changed during publication".into());
         }
+        let (input, source_version) = if output.is_some() {
+            let file = input.into_std().await;
+            let version = PersistentFileVersion::of(&file).map_err(source_error)?;
+            (tokio::fs::File::from_std(file), Some(version))
+        } else {
+            (input, None)
+        };
         let copy = RegularCopy {
             source_path: source.clone(),
             source: source_stamp,
             target: target_stamp,
             target_version: None,
+            source_version,
+            digest: None,
         };
         plan.regular.insert(target.clone(), copy);
-        if video.is_some() {
+        if output.is_some() {
             // Record ownership before the long copy so recovery can unlink
             // a partly written target while leaving its source checkpoint intact.
             plan.save(db).await?;
@@ -1759,30 +2453,28 @@ async fn copy_regular_tree(
             {
                 pending.push((entry.path(), target.join(entry.file_name())));
             }
-        } else if let Some(mut output) = output {
-            let mut input = input;
-            let result = tokio::select! {
-                () = cancel.cancelled() => Err("edit-cancelled".into()),
-                result = copy_open_file(&mut input, &mut output) => result,
-            };
-            // A cancelled Tokio write can still hold the file open during rollback.
-            let output = output.into_std().await;
-            result?;
-            let written = EntryStamp::from_file(&output).map_err(|e| format!("move: {e}"))?;
-            drop(output);
+        } else if let Some(output) = output {
+            let digest = copy_with_digest(input, output, cancel).await?;
             let (published, observed) = require_entry(&target)
                 .await
                 .map_err(|e| format!("move: {e}"))?;
-            if !written.same_version(&observed) || copy.source.len != observed.len {
+            if !copy.target.same_owner(&observed) || copy.source.len != observed.len {
                 return Err("move: target binding changed during publication".into());
             }
             let (_, source_now) = require_entry(&source).await.map_err(source_error)?;
-            if !copy.source.same_version(&source_now) {
+            if !copy.source.same_version(&source_now)
+                || PersistentFileVersion::capture(&source)
+                    .await
+                    .map_err(source_error)?
+                    != copy.source_version
+            {
                 return Err("move: source changed during publication".into());
             }
+            let version = PersistentFileVersion::of(&published.into_std().await)
+                .map_err(|error| format!("move: {error}"))?;
+            verify_digest(&target, &digest).await?;
+            copy.digest = Some(digest);
             if let Some(video) = video {
-                let version = PersistentFileVersion::of(&published.into_std().await)
-                    .map_err(|error| format!("move: {error}"))?;
                 let video = video
                     .relocated(&source, &target)
                     .await
@@ -1795,9 +2487,9 @@ async fn copy_regular_tree(
                 {
                     return Err("move: relocated DASH video changed during publication".into());
                 }
-                copy.target_version = Some(version);
                 plan.raw_video = Some((target, video));
             }
+            copy.target_version = Some(version);
             copy.target = observed;
         } else {
             #[cfg(unix)]
@@ -1893,15 +2585,170 @@ mod regular_tests {
         updated.save_dir.clone_from(&plan.new_dir);
         updated.file_name.clone_from(&plan.new_name);
         Ok(PreparedEdit {
+            fence: crate::task_edit::EditFence::load(db, &original, true).await?,
             original,
             updated,
             cookies: String::new(),
-            referrer: String::new(),
             headers: Default::default(),
             profile: None,
+            context_changed: false,
             reconnect: false,
             relocate: true,
         })
+    }
+
+    async fn alias_fixture(root: &Path) -> Result<(Db, MovePlan), Box<dyn std::error::Error>> {
+        let mut plan = move_fixture(root, "Video.mp4")?;
+        plan.new_dir.clone_from(&plan.old_dir);
+        plan.new_name = "video.mp4".into();
+        let source = plan.pairs[0].0.clone();
+        let target = source.with_file_name(&plan.new_name);
+        plan.pairs[0].1.clone_from(&target);
+        std::fs::write(&source, b"raw video")?;
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        db.insert_task(
+            &plan.task_id,
+            "https://example.com/video.mp4",
+            &plan.old_name,
+            &plan.old_dir,
+            1,
+            9,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            2,
+        )
+        .await?;
+        let mut edit = edit_for_move(&db, &plan).await?;
+        edit.updated.properties.edit_id = Some([1; 16]);
+        plan.owner = super::MoveOwner::new(&edit.original, &edit.updated);
+        plan.bind_inputs().await?;
+        if target.try_exists()? {
+            plan.bind_rename(vec![true]).await?;
+        } else {
+            // Exercise the same persisted layouts on case-sensitive CI volumes.
+            plan.aliases.insert(
+                target.clone(),
+                super::AliasMove {
+                    temporary: source.with_file_name(format!(".fdrename-{}", uuid::Uuid::new_v4())),
+                    version: super::delivery::inspect(&source)?.ok_or("missing alias source")?,
+                    parent: super::delivery::parents(&source, &target)?[0],
+                    video: None,
+                },
+            );
+        }
+        Ok((db, plan))
+    }
+
+    #[tokio::test]
+    async fn alias_recovery_restores_each_interrupted_hop_and_checkpoint_twice() {
+        for hops in 0..=3 {
+            let root = tempfile::tempdir().unwrap();
+            let (db, mut plan) = alias_fixture(root.path()).await.unwrap();
+            let (source, target) = plan.pairs[0].clone();
+            db.record_dash_pair_video_output(&plan.task_id, &source, 9, "")
+                .await
+                .unwrap();
+            let alias = plan.aliases.get_mut(&target).unwrap();
+            alias.video = db
+                .dash_pair_video_checkpoint(&plan.task_id)
+                .await
+                .unwrap()
+                .validated(&source)
+                .await
+                .unwrap();
+            assert!(alias.video.is_some());
+            let temporary = alias.temporary.clone();
+            plan.prepare(&db, super::Preparation::LegacyFixture)
+                .await
+                .unwrap();
+            // The third hop interrupts the inverse transfer.
+            for (from, to) in [
+                (&source, &temporary),
+                (&temporary, &target),
+                (&target, &temporary),
+            ]
+            .into_iter()
+            .take(hops)
+            {
+                std::fs::rename(from, to).unwrap();
+            }
+            for _ in 0..2 {
+                recover(&db).await.unwrap();
+                let entries = std::fs::read_dir(&plan.old_dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>();
+                assert_eq!(entries, std::slice::from_ref(&source));
+                assert_eq!(std::fs::read(&source).unwrap(), b"raw video");
+                assert_eq!(
+                    db.validated_pair_video_bytes(&plan.task_id, &source)
+                        .await
+                        .unwrap(),
+                    Some(9)
+                );
+                assert_eq!(db.get_config(&plan.key()).await.unwrap(), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn alias_recovery_rejects_changed_parent_even_with_the_original_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, mut plan) = alias_fixture(root.path()).await.unwrap();
+        let (source, target) = plan.pairs[0].clone();
+        let temporary = plan.aliases[&target].temporary.clone();
+        plan.prepare(&db, super::Preparation::LegacyFixture)
+            .await
+            .unwrap();
+        let displaced = root.path().join("displaced");
+        std::fs::rename(&plan.old_dir, &displaced).unwrap();
+        std::fs::create_dir(&plan.old_dir).unwrap();
+        std::fs::rename(displaced.join(&plan.old_name), &temporary).unwrap();
+        assert!(recover(&db).await.is_err());
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"raw video");
+        assert!(!source.try_exists().unwrap());
+        assert_eq!(db.get_config(&plan.key()).await.unwrap(), plan.persisted);
+    }
+
+    #[tokio::test]
+    async fn alias_recovery_rejects_competing_entries_and_unproved_ordinary_targets() {
+        for conflict in ["temporary", "public", "replacement", "ordinary"] {
+            let root = tempfile::tempdir().unwrap();
+            let (db, mut plan) = alias_fixture(root.path()).await.unwrap();
+            let (source, target) = plan.pairs[0].clone();
+            let temporary = plan.aliases[&target].temporary.clone();
+            let ordinary = source.with_file_name("other.bin");
+            if conflict == "ordinary" {
+                let other = source.with_file_name("original.bin");
+                std::fs::write(&other, b"original").unwrap();
+                plan.pairs.push((other, ordinary.clone()));
+            }
+            plan.prepare(&db, super::Preparation::LegacyFixture)
+                .await
+                .unwrap();
+            std::fs::rename(&source, &temporary).unwrap();
+            let (owned, foreign) = match conflict {
+                "temporary" => {
+                    std::fs::rename(&temporary, &target).unwrap();
+                    (&target, &temporary)
+                }
+                "public" => (&temporary, &target),
+                "replacement" => {
+                    std::fs::rename(&temporary, &ordinary).unwrap();
+                    (&ordinary, &target)
+                }
+                _ => (&temporary, &ordinary),
+            };
+            std::fs::write(foreign, b"foreign").unwrap();
+            for _ in 0..2 {
+                assert!(recover(&db).await.is_err());
+                assert_eq!(std::fs::read(owned).unwrap(), b"raw video");
+                assert_eq!(std::fs::read(foreign).unwrap(), b"foreign");
+                assert_eq!(db.get_config(&plan.key()).await.unwrap(), plan.persisted);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1986,7 +2833,7 @@ mod regular_tests {
 
     #[tokio::test]
     async fn raw_video_checkpoint_survives_relocation_recovery() {
-        for committed in [false, true] {
+        for (committed, rewrite_target) in [(false, false), (true, false), (false, true)] {
             let root = tempfile::tempdir().unwrap();
             let mut plan = move_fixture(root.path(), "video.mp4").unwrap();
             let (source, target) = plan.pairs[0].clone();
@@ -2017,6 +2864,18 @@ mod regular_tests {
             }
             let key = plan.key();
             drop(plan);
+            if rewrite_target {
+                let pending = db.get_config(&key).await.unwrap().unwrap();
+                let (_, before) = super::require_entry(&target).await.unwrap();
+                std::fs::write(&target, b"new video").unwrap();
+                let (_, after) = super::require_entry(&target).await.unwrap();
+                assert!(before.same_owner(&after));
+                assert!(recover(&db).await.is_err());
+                assert_eq!(std::fs::read(&target).unwrap(), b"new video");
+                assert_eq!(std::fs::read(&source).unwrap(), b"raw video");
+                assert_eq!(db.get_config(&key).await.unwrap(), Some(pending));
+                continue;
+            }
             recover(&db).await.unwrap();
 
             let (kept, removed) = if committed {
@@ -2069,6 +2928,43 @@ mod regular_tests {
         assert_eq!(std::fs::read(source).unwrap(), b"retained");
         assert!(!target.exists());
         assert_eq!(db.get_config(&plan.key()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn old_rollback_cannot_remove_the_next_journal_or_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = move_fixture(root.path(), "file.bin").unwrap();
+        let (source, target) = plan.pairs[0].clone();
+        std::fs::write(&source, b"contents").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        plan.publish(&db, &CancellationToken::new()).await.unwrap();
+        let key = plan.key();
+        db.set_config(&key, "successor").await.unwrap();
+        assert!(plan.rollback(&db).await.is_err());
+        assert_eq!(
+            db.get_config(&key).await.unwrap().as_deref(),
+            Some("successor")
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"contents");
+        assert_eq!(std::fs::read(&source).unwrap(), b"contents");
+    }
+
+    #[tokio::test]
+    async fn concurrent_prepare_cannot_replace_or_release_an_existing_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = move_fixture(root.path(), "file.bin").unwrap();
+        let (source, target) = plan.pairs[0].clone();
+        std::fs::write(&source, b"contents").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let key = plan.key();
+        db.set_config(&key, "first").await.unwrap();
+        assert_eq!(
+            plan.publish(&db, &CancellationToken::new()).await,
+            Err("edit-conflict".into())
+        );
+        plan.rollback(&db).await.unwrap();
+        assert_eq!(db.get_config(&key).await.unwrap().as_deref(), Some("first"));
+        assert!(!target.exists());
     }
 
     #[tokio::test]
@@ -2150,6 +3046,36 @@ mod tests {
     const CONTENTS: &[u8] = b"original";
     const CHANGED: &[u8] = b"modified";
 
+    #[test]
+    fn alias_rollback_after_interrupted_first_hop_preserves_competitors() -> std::io::Result<()> {
+        use super::{AliasMove, delivery};
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join("original");
+        let new = dir.path().join("renamed");
+        std::fs::write(&old, CONTENTS)?;
+        let plan = AliasMove {
+            temporary: dir.path().join("intermediate"),
+            version: delivery::inspect(&old)?.unwrap(),
+            parent: delivery::parents(&old, &new)?[0],
+            video: None,
+        };
+        std::fs::write(&new, CHANGED)?;
+        assert!(plan.transfer(&old, &new, false).is_err());
+        assert_eq!(std::fs::read(&new)?, CHANGED);
+        assert_eq!(std::fs::read(&plan.temporary)?, CONTENTS);
+        std::fs::remove_file(&new)?;
+        std::fs::write(&old, CHANGED)?;
+        assert!(plan.transfer(&new, &old, true).is_err());
+        assert_eq!(std::fs::read(&old)?, CHANGED);
+        assert_eq!(std::fs::read(&plan.temporary)?, CONTENTS);
+        std::fs::remove_file(&old)?;
+        plan.transfer(&new, &old, true)?;
+        plan.transfer(&new, &old, true)?;
+        assert_eq!(std::fs::read(&old)?, CONTENTS);
+        assert!(!plan.temporary.try_exists()?);
+        Ok(())
+    }
+
     async fn publish_flat_copy(root: &Path) -> Result<(Db, MovePlan), Box<dyn std::error::Error>> {
         let from = root.join("from");
         let to = root.join("to");
@@ -2168,8 +3094,14 @@ mod tests {
             ..Default::default()
         };
         let db = Db::connect("sqlite::memory:").await?;
-        plan.publish_with(&db, &CancellationToken::new(), true, sync_dir)
-            .await?;
+        plan.publish_with(
+            &db,
+            super::Preparation::LegacyFixture,
+            &CancellationToken::new(),
+            true,
+            sync_dir,
+        )
+        .await?;
         Ok((db, plan))
     }
 
@@ -2198,6 +3130,18 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn flat_rollback_retains_the_only_good_copy_after_same_stamp_source_write() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, plan) = publish_flat_copy(root.path()).await.unwrap();
+        let (source, target) = plan.pairs[0].clone();
+        let key = plan.key();
+        change_contents_preserving_stamp(&source, CHANGED).unwrap();
+        assert!(plan.rollback(&db).await.is_err());
+        assert_eq!(std::fs::read(target).unwrap(), CONTENTS);
+        assert_eq!(std::fs::read(source).unwrap(), CHANGED);
+        assert!(db.get_config(&key).await.unwrap().is_some());
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn flat_copy_cleanup_rejects_target_write_during_source_hash() {
@@ -2281,7 +3225,7 @@ mod tests {
         .unwrap();
         plan.flat.cleanup_armed = true;
         plan.retire_windows_flat_source(0, sync_dir).unwrap();
-        plan.save_flat_proof(&db).await.unwrap();
+        plan.save(&db).await.unwrap();
 
         let (source, target) = &plan.pairs[0];
         let windows = plan.flat.files[target].windows.as_ref().unwrap();

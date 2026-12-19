@@ -441,22 +441,184 @@ fn slow_call_does_not_block_inline_requests_or_event_delivery() {
     std::fs::remove_dir_all(&data_dir).expect("remove daemon test data dir");
 }
 
+#[path = "../../../storage_guard/tests/support/mod.rs"]
+mod storage_fixture;
+
+#[test]
+fn standalone_refuses_unregistered_storage_before_first_write() {
+    let data = unique_temp_dir("unregistered-daemon");
+    let result = Command::new(env!("CARGO_BIN_EXE_fluxdownd"))
+        .env("FLUXDOWN_DATA_DIR", &data)
+        .env_remove("FLUXDOWN_DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!data.exists());
+}
+
+#[test]
+fn registered_external_sqlite_holds_both_roots_until_shutdown() {
+    use fluxdown_storage_guard::Role;
+
+    let root = unique_temp_dir("external-sqlite");
+    let data = root.join("data");
+    let other = root.join("other");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(data.join("daemon.token"), format!("{TOKEN}\n")).unwrap();
+    let registry = storage_fixture::provision(
+        &data.with_extension("control"),
+        &[(&data, &["engine", "daemon"]), (&other, &["engine"])],
+    )
+    .unwrap();
+    let url = format!("sqlite:{}/flux_down.db?mode=rwc", other.display());
+    for _ in 0..2 {
+        let address = reserve_loopback_address();
+        let mut daemon = ProcessGuard::spawn_with_database(address, &data, Some(&url));
+        wait_for_file(&data.join("daemon-endpoint.json"), Duration::from_secs(30));
+        assert!(other.join("flux_down.db").is_file());
+        assert!(!data.join("flux_down.db").exists());
+        for dir in [&data, &other] {
+            assert_eq!(
+                registry.acquire(dir, Role::Engine).err().unwrap().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        let mut socket = open_websocket(address);
+        authenticate(&mut socket, TOKEN);
+        let response = rpc_call(&mut socket, 3, method::SYSTEM_SHUTDOWN, None);
+        assert_eq!(response["result"]["ok"], json!(true), "{response}");
+        daemon.wait_for_success(Duration::from_secs(30));
+        for dir in [&data, &other] {
+            drop(registry.acquire(dir, Role::Engine).unwrap());
+        }
+    }
+    drop(registry);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn external_sqlite_requires_its_own_registered_parent() {
+    let root = unique_temp_dir("daemon-external-db");
+    let data = root.join("data");
+    let other = root.join("external directory");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let registry =
+        storage_fixture::provision(&root.join("control"), &[(&data, &["engine", "daemon"])])
+            .unwrap();
+    let mut config = fluxdown_daemon::config::DaemonConfig::embedded(data.clone(), None);
+    config.database_url = Some(format!(
+        "sqlite://{}/external%20directory/other.db?mode=rwc",
+        root.display()
+    ));
+    let result =
+        fluxdown_daemon::runtime::run_registered(config, Default::default(), None, registry).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("role not registered")
+    );
+    assert!(data.read_dir().unwrap().next().is_none());
+    assert!(other.read_dir().unwrap().next().is_none());
+    let mut config = fluxdown_daemon::config::DaemonConfig::embedded(data.clone(), None);
+    config.database_url = Some(format!("sqlite://{}/other.db?mode=rwc", data.display()));
+    let control = root.join("control").canonicalize().unwrap();
+    let pin = fluxdown_storage_guard::identity(
+        &std::fs::File::open(control.join("scopes.json")).unwrap(),
+    )
+    .unwrap();
+    let registry = fluxdown_storage_guard::Registry::open(&control, pin).unwrap();
+    let result =
+        fluxdown_daemon::runtime::run_registered(config, Default::default(), None, registry).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("unregistered database member")
+    );
+    assert!(data.read_dir().unwrap().next().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// Only the integration test executable accepts a fixture pin. The shipped
+// fluxdownd always resolves its declaration from the machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "child of ProcessGuard"]
+async fn provisioned_child() {
+    let config = fluxdown_daemon::config::DaemonConfig::from_env().unwrap();
+    let control = config
+        .data_dir_override
+        .as_ref()
+        .unwrap()
+        .with_extension("control")
+        .canonicalize()
+        .unwrap();
+    let pin = serde_json::from_str(&std::env::var("TEST_INDEX_PIN").unwrap()).unwrap();
+    let registry = fluxdown_storage_guard::Registry::open(&control, pin).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut stop = signal(SignalKind::terminate()).unwrap();
+        let shutdown = cancel.clone();
+        tokio::spawn(async move {
+            stop.recv().await;
+            shutdown.cancel();
+        });
+    }
+    fluxdown_daemon::runtime::run_registered(config, cancel, None, registry)
+        .await
+        .unwrap();
+}
+
 struct ProcessGuard {
     child: Option<Child>,
+    owned_control: Option<PathBuf>,
 }
 
 impl ProcessGuard {
     fn spawn(address: SocketAddr, data_dir: &Path) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_fluxdownd"))
+        Self::spawn_with_database(address, data_dir, None)
+    }
+
+    fn spawn_with_database(address: SocketAddr, data_dir: &Path, url: Option<&str>) -> Self {
+        let control = data_dir.with_extension("control");
+        let owned_control = if control.try_exists().unwrap() {
+            None
+        } else {
+            storage_fixture::provision(&control, &[(data_dir, &["engine", "daemon"])]).unwrap();
+            Some(control.clone())
+        };
+        let pin = fluxdown_storage_guard::identity(
+            &std::fs::File::open(control.join("scopes.json")).unwrap(),
+        )
+        .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_remove("FLUXDOWN_DATABASE_URL");
+        if let Some(url) = url {
+            command.env("FLUXDOWN_DATABASE_URL", url);
+        }
+        let child = command
+            .args([
+                "--ignored",
+                "--exact",
+                "process_contract::provisioned_child",
+            ])
+            .env("TEST_INDEX_PIN", serde_json::to_string(&pin).unwrap())
+            .env_remove("FLUXDOWN_DAEMON_TOKEN_FILE")
             .env("FLUXDOWN_DAEMON_BIND", address.to_string())
             .env("FLUXDOWN_DATA_DIR", data_dir)
-            .env_remove("FLUXDOWN_DATABASE_URL")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn fluxdownd");
-        Self { child: Some(child) }
+        Self {
+            child: Some(child),
+            owned_control,
+        }
     }
 
     fn wait_for_success(&mut self, timeout: Duration) {
@@ -510,6 +672,11 @@ impl Drop for ProcessGuard {
             if let Err(error) = child.wait() {
                 eprintln!("failed to reap fluxdownd during test cleanup: {error}");
             }
+        }
+        if let Some(control) = &self.owned_control
+            && let Err(error) = std::fs::remove_dir_all(control)
+        {
+            eprintln!("failed to remove test registry: {error}");
         }
     }
 }

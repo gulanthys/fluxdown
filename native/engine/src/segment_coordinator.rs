@@ -36,12 +36,14 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::Client;
-use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 mod file_layout;
+#[path = "kernel/range_checkpoint.rs"]
+mod range_checkpoint;
+use range_checkpoint::{CheckpointError, RangeCheckpoint, RangeFile, RangeOrigin, StoredRanges};
 mod multipath;
 mod request_path;
 mod splice_audit;
@@ -60,7 +62,7 @@ use crate::logger::{log_info, log_warn};
 use crate::model::SourceBytes;
 use crate::output;
 use crate::speed_limiter::SpeedLimiter;
-use crate::temp_file_guard::TempFileGuard;
+use crate::temp_file_guard::{TempFileGuard, WriteMode};
 use crate::transfer_activity::{TaskRuntime, TaskSegment, TransferGuard, TransferTracker};
 
 // ---------------------------------------------------------------------------
@@ -516,11 +518,6 @@ const HINT_UNCAP_MAX: usize = 64;
 const RANGE_VERDICT_UNKNOWN: u8 = 0;
 const RANGE_VERDICT_SUPPORTED: u8 = 1;
 const RANGE_VERDICT_UNSUPPORTED: u8 = 2;
-
-/// Below this threshold the existing fallback can discard the partial file.
-/// A deeper checkpoint is kept until a full-stream replacement is verified.
-/// This never classifies HTTP connection/rate-limit rejections as ignored Range.
-const RANGE_FAMILY_DISCARD_MAX: i64 = 8 * 1024 * 1024;
 
 /// 扩容有效判据：扩容后窗口吞吐 >= 扩容前吞吐 × 此系数才继续扩容，
 /// 否则冻结（新增连接没有带来净收益，继续加只会触发服务器风控）。
@@ -1019,6 +1016,7 @@ const MIN_SYNC_GAP: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct FileSyncGate {
     inner: Arc<StdMutex<GateState>>,
+    layout: Arc<tokio::sync::RwLock<()>>,
     notify: Arc<Notify>,
 }
 
@@ -1035,6 +1033,7 @@ struct GateState {
 impl FileSyncGate {
     fn new() -> Self {
         Self {
+            layout: Arc::new(tokio::sync::RwLock::new(())),
             inner: Arc::new(StdMutex::new(GateState {
                 syncing: false,
                 last_completed_start: None,
@@ -1171,29 +1170,24 @@ impl FileSyncGate {
     }
 }
 
-/// 抽干 worker 侧 durable 进度表，对照 coordinator 权威 `segments` 过滤后供批量落库。
-///
-/// - 未知 `seg_index` 或已 `Completed` 的条目丢弃（完成写由 worker 覆盖 fsync 后立即落库，
-///   不走批量通道；Completed 后 dual-write 无意义且可能用旧水位回退）。
-/// - 值钳制到 `seg.size()`，防止拆分收窄后的越界水位。
+// Retain the interval covered by the sync, not the current visualization bounds.
+type DurableProgress = StdMutex<HashMap<i32, (i64, i64, i64)>>;
+
 fn take_durable_progress_rows(
-    durable_progress: &StdMutex<HashMap<i32, i64>>,
+    durable_progress: &DurableProgress,
     segments: &BTreeMap<i32, LiveSegment>,
-) -> Vec<(i32, i64, i64)> {
+) -> Vec<(i32, i64, i64, i64)> {
     let pending = {
         let mut guard = durable_progress.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
     };
     let mut rows = Vec::with_capacity(pending.len());
-    for (idx, bytes) in pending {
-        let Some(seg) = segments.get(&idx) else {
-            continue;
-        };
-        if seg.state == SegState::Completed {
-            continue;
+    for (idx, (bytes, start, end)) in pending {
+        if segments.get(&idx).is_some_and(|seg| {
+            seg.state != SegState::Completed && seg.start_byte == start && seg.end_byte == end
+        }) {
+            rows.push((idx, bytes, start, end));
         }
-        // (segment_index, downloaded_bytes, start_byte)——start_byte 供批量 WHERE 守卫。
-        rows.push((idx, bytes.min(seg.size()).max(0), seg.start_byte));
     }
     rows
 }
@@ -1303,6 +1297,7 @@ struct WorkerAssignment {
 /// parent segment that was shrunk by a split (for targeted DB persistence).
 struct NextWork {
     assignment: WorkerAssignment,
+    split_permit: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     /// If this work came from an in-half split, this is the index of the
     /// segment that was shrunk.  `None` when reusing an existing Pending segment.
     split_parent: Option<i32>,
@@ -1432,21 +1427,19 @@ fn sample_run_source_bytes(
     Some(base.saturating_add(*peak))
 }
 
-/// 把本次运行新增的加速来源字节落库（`run` 为单调累计，`flushed` 为已落库部分）。
-/// 仅成功后推进 `flushed`，失败下一 tick 重试同一增量，绝不重复计数。
+/// 持久化包含历史基数的绝对水位；仅本代写入获确认后推进 `flushed`。
 async fn flush_source_bytes(
     db: &Db,
     task_id: &str,
     spawn_gen: i64,
-    run: SourceBytes,
+    total: SourceBytes,
     flushed: &mut SourceBytes,
 ) {
-    let delta = run.saturating_sub(*flushed);
-    if delta.is_zero() {
+    if total.saturating_sub(*flushed).is_zero() {
         return;
     }
-    match db.add_task_source_bytes(task_id, spawn_gen, delta).await {
-        Ok(()) => *flushed = flushed.max(run),
+    match db.checkpoint_source_bytes(task_id, spawn_gen, total).await {
+        Ok(()) => *flushed = flushed.max(total),
         Err(e) => log_info!(
             "[coordinator] task {} source bytes flush failed (non-fatal): {e:#}",
             task_id
@@ -1517,6 +1510,8 @@ struct SegmentByteCounts {
     // checkpoint incrementally; replacement ranges only add to this on commit.
     retained: AtomicI64,
     replacement: Option<ReplacementByteCounts>,
+    // Shared across retries, other tracks and a possible fallback to a full GET.
+    meter: Option<crate::download_manager::Received>,
 }
 
 struct ReplacementByteCounts {
@@ -1525,13 +1520,53 @@ struct ReplacementByteCounts {
 }
 
 impl SegmentByteCounts {
-    fn new(baseline: i64, verifies_replacement: bool) -> Self {
+    fn new(
+        baseline: i64,
+        verifies_replacement: bool,
+        meter: Option<crate::download_manager::Received>,
+    ) -> Self {
         Self {
             retained: AtomicI64::new(baseline),
             replacement: verifies_replacement.then(|| ReplacementByteCounts {
                 displayed: AtomicI64::new(baseline),
                 received: AtomicI64::new(0),
             }),
+            meter,
+        }
+    }
+
+    fn response_stream(
+        &self,
+        resp: reqwest::Response,
+    ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin {
+        // Include the held prefix and framing lookahead, even if the range is
+        // later split, cancelled while throttled, or rejected before commit.
+        crate::downloader::response_stream(resp).inspect(move |chunk| {
+            if let Ok(bytes) = chunk {
+                if let Some(meter) = &self.meter {
+                    meter.record(bytes.len());
+                }
+                if let Some(counts) = &self.replacement {
+                    counts
+                        .received
+                        .fetch_add(bytes.len() as i64, Ordering::Relaxed);
+                }
+            }
+        })
+    }
+
+    fn progress(&self, task_id: &str) -> ProgressUpdate {
+        ProgressUpdate {
+            task_id: task_id.to_owned(),
+            transfer_bytes: self
+                .meter
+                .as_ref()
+                .map(|meter| meter.total())
+                .or_else(|| self.received()),
+            receipt: self.meter.as_ref().map(|meter| meter.sample()),
+            staged_download: self.replacement.is_some(),
+            status: 1,
+            ..Default::default()
         }
     }
 
@@ -1588,7 +1623,7 @@ struct WorkerSpawnCtx {
     last_modified: String,
     sync_gate: FileSyncGate,
     /// worker 周期 durable 进度（seg_index → 段内已 fsync 覆盖字节）；coordinator 批量落库。
-    durable_progress: Arc<StdMutex<HashMap<i32, i64>>>,
+    durable_progress: Arc<DurableProgress>,
     scope: ReportScope,
     spawn_gen: i64,
 }
@@ -1731,8 +1766,13 @@ pub async fn run_coordinated_download(
     // 落盘布局：非稀疏文件系统（FAT32 / exFAT SD 卡等）上整文件预分配与高偏移
     // 起写都要同步写零，起步延迟随文件大小线性增长（#974）。须先于建段：布局
     // 决定新建段数与续传完整性判据。
-    let file_layout =
-        file_layout::detect(dest, total_bytes as u64, replacement_len.is_some()).await?;
+    let file_layout = file_layout::detect(
+        dest,
+        total_bytes as u64,
+        replacement_len.is_some(),
+        &temp_file_guard,
+    )
+    .await?;
     if !file_layout.preallocates() {
         log_info!(
             "[coordinator] task {} 目标文件系统延伸需写零：不预分配，贴近 EOF 推进写入（窗口 {} 字节）",
@@ -1744,9 +1784,10 @@ pub async fn run_coordinated_download(
 
     // ----- 0.5 夺取段行布局属主权 --------------------------------------------
     // 必须先于 load_segments/建行：从这一刻起，旧 spawn 迟到的段进度写入
-    // （update_segment_progress_bounded 的 epoch 存在性守卫）全类失效——
+    // （SegmentWriter::checkpoint 的 epoch 存在性守卫）全类失效——
     // 不存在"重建后、夺权前"的空窗；持久化失败必须在启动 worker 前停止。
     db.set_segments_epoch(task_id, spawn_gen).await?;
+    let layout = db.segment_writer(task_id, spawn_gen);
 
     // ----- 1. Build initial segment map from DB or fresh calculation ---------
     let existing = db.load_segments(task_id).await?;
@@ -1773,7 +1814,7 @@ pub async fn run_coordinated_download(
         };
         let (fresh, db_segs) = build_fresh_segments(plan_count, total_bytes);
         segments = fresh;
-        db.insert_segments(task_id, &db_segs).await?;
+        layout.initialize(&db_segs).await?;
         next_index = plan_count;
     } else {
         // Restore from DB (resume scenario).
@@ -1904,14 +1945,12 @@ pub async fn run_coordinated_download(
                     delta,
                     threshold
                 );
-                db.delete_segments(task_id).await?;
                 let (fresh, db_segs) = build_fresh_segments(rebuild_plan_count, total_bytes);
+                layout
+                    .rebuild(&db_segs, scope.owns_task_total.then_some(total_bytes))
+                    .await?;
                 segments = fresh;
-                db.insert_segments(task_id, &db_segs).await?;
                 next_index = rebuild_plan_count;
-                if scope.owns_task_total {
-                    db.update_task_total_bytes(task_id, total_bytes).await?;
-                }
                 // Return early — segments are already valid, skip validate_coverage.
                 // Re-run pre-allocation and workers with total_bytes.
                 total_bytes
@@ -1946,17 +1985,12 @@ pub async fn run_coordinated_download(
         // Coverage is broken (e.g. partial split persisted before crash, or file
         // size changed so db_total > total_bytes above).
         // Safest recovery: wipe segments and start fresh.
-        db.delete_segments(task_id).await?;
         let (fresh, db_segs) = build_fresh_segments(rebuild_plan_count, total_bytes);
+        layout
+            .rebuild(&db_segs, scope.owns_task_total.then_some(total_bytes))
+            .await?;
         segments = fresh;
-        db.insert_segments(task_id, &db_segs).await?;
         next_index = rebuild_plan_count;
-        // update_task_total_bytes may have set tasks.total_bytes to db_total earlier
-        // (db_total <= total_bytes path).  After a fresh reset the canonical size is
-        // total_bytes (from probe), so re-sync.
-        if scope.owns_task_total {
-            db.update_task_total_bytes(task_id, total_bytes).await?;
-        }
     }
 
     // Integrity check for resumed files: verify the file on disk is intact.
@@ -2016,31 +2050,22 @@ pub async fn run_coordinated_download(
                 seg.downloaded_bytes = 0;
                 seg.state = SegState::Pending;
             }
-            db.reset_segments_progress(task_id).await?;
+            layout.reset_progress().await?;
         }
     }
 
     // 加速来源累计基数：必须在上面的进度复位之后读取（复位同时清零计数）。
-    // `source_flushed` 是本次运行已落库的部分，`source_peak` 是本次运行的单调累计。
-    let source_base = match db.load_task_source_bytes(task_id).await {
-        Ok(v) => v,
-        Err(e) => {
-            log_info!(
-                "[coordinator] task {} load source bytes failed (counters restart from 0): {e:#}",
-                task_id
-            );
-            SourceBytes::default()
-        }
-    };
+    // `source_flushed` 包含历史基数，`source_peak` 只累计本轮传输。
+    let source_base = db.load_task_source_bytes(task_id).await?;
     let mut source_peak = SourceBytes::default();
-    let mut source_flushed = SourceBytes::default();
+    let mut source_flushed = source_base;
 
     // ----- 2. Pre-allocate file to full size --------------------------------
     // 平台策略（fallocate / SetFileInformationByHandle / set_len 回退）见
     // preallocate_file_len——就地扩容（TrueSizeLarger）复用同一助手延长文件。
     // GrowOnWrite 布局跳过：文件随写入增长（见 file_layout 模块文档）。
     if !spec.verifies_replacement() {
-        truncate_stale_tail(dest, effective_total_bytes as u64).await?;
+        truncate_stale_tail(dest, effective_total_bytes as u64, &temp_file_guard).await?;
         if file_layout.preallocates() {
             preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
         }
@@ -2081,6 +2106,7 @@ pub async fn run_coordinated_download(
     let byte_counts = Arc::new(SegmentByteCounts::new(
         segments.values().map(|s| s.downloaded_bytes).sum(),
         spec.verifies_replacement(),
+        db.received_meter().cloned(),
     ));
     // Segment restoration/coverage repair can move the real starting counter
     // in either direction relative to tasks.downloaded_bytes. Establish it
@@ -2088,18 +2114,14 @@ pub async fn run_coordinated_download(
     let baseline = byte_counts.retained() + scope.base;
     if progress_tx
         .send(ProgressUpdate {
-            task_id: task_id.to_owned(),
             downloaded_bytes: baseline,
             download_baseline: Some(baseline),
-            transfer_bytes: byte_counts.received(),
-            staged_download: spec.verifies_replacement(),
             total_bytes: if scope.total_override > 0 {
                 scope.total_override
             } else {
                 effective_total_bytes
             },
-            status: 1,
-            ..Default::default()
+            ..byte_counts.progress(task_id)
         })
         .await
         .is_err()
@@ -2213,8 +2235,7 @@ pub async fn run_coordinated_download(
     };
     // worker 周期 durable 进度汇聚表：各段仅在 fsync 覆盖推进时写入，
     // coordinator 每 DB_SAVE_INTERVAL_SECS 抽干后一次事务批量落库。
-    let durable_progress: Arc<StdMutex<HashMap<i32, i64>>> =
-        Arc::new(StdMutex::new(HashMap::new()));
+    let durable_progress: Arc<DurableProgress> = Arc::new(StdMutex::new(HashMap::new()));
 
     // fdatasync 合并闸：多段共享，把各 worker 每 3s 的整盘 fsync 合并为全局约每
     // MIN_SYNC_GAP 一次（fdatasync 本就刷整个 inode，per-fd 重复毫无意义）。
@@ -2561,7 +2582,7 @@ pub async fn run_coordinated_download(
                                 child_idx
                             );
                             if let Err(error) = persist_segment_change(
-                                db, task_id, &segments, child_idx, Some(seg_index),
+                                &layout, &segments, &sync_gate, &seg_states, child_idx, Some(seg_index), None,
                             ).await {
                                 worker_cancel.cancel();
                                 for tx in &mut worker_assign_txs { *tx = None; }
@@ -2627,7 +2648,7 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint, split_window),
+                                split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
                             )
                         };
 
@@ -2636,8 +2657,8 @@ pub async fn run_coordinated_download(
 
                             // Persist new/updated segments to DB.
                             if let Err(error) = persist_segment_change(
-                                db, task_id, &segments,
-                                new_seg_idx, next.split_parent,
+                                &layout, &segments, &sync_gate, &seg_states,
+                                new_seg_idx, next.split_parent, next.split_permit,
                             ).await {
                                 worker_cancel.cancel();
                                 for tx in &mut worker_assign_txs { *tx = None; }
@@ -2778,7 +2799,7 @@ pub async fn run_coordinated_download(
                                 );
                                 effective_total_bytes = reported_total;
                                 planned_total.store(reported_total, Ordering::Relaxed);
-                                if let Err(error) = db.upsert_segment(task_id, tail_idx, old_total, reported_total - 1, 0).await {
+                                if let Err(error) = layout.upsert_segment( tail_idx, old_total, reported_total - 1, 0).await {
                                     worker_cancel.cancel();
                                     for tx in &mut worker_assign_txs { *tx = None; }
                                     final_error = Some(error.into());
@@ -2860,15 +2881,15 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                                    split_cost(&request_path, conn_bps_hint, split_window),
+                                    split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
                                 )
                             };
                             if let Some(next) = next_work {
                                 let new_seg_idx = next.assignment.seg_index;
                                 let redispatch_open = next.assignment.open_ended;
                                 if let Err(error) = persist_segment_change(
-                                    db, task_id, &segments,
-                                    new_seg_idx, next.split_parent,
+                                    &layout, &segments, &sync_gate, &seg_states,
+                                    new_seg_idx, next.split_parent, next.split_permit,
                                 ).await {
                                     worker_cancel.cancel();
                                     for tx in &mut worker_assign_txs { *tx = None; }
@@ -2949,15 +2970,15 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                                    split_cost(&request_path, conn_bps_hint, split_window),
+                                    split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
                                 )
                             };
                             if let Some(next) = next_work {
                                 let new_seg_idx = next.assignment.seg_index;
                                 let redispatch_open = next.assignment.open_ended;
                                 if let Err(error) = persist_segment_change(
-                                    db, task_id, &segments,
-                                    new_seg_idx, next.split_parent,
+                                    &layout, &segments, &sync_gate, &seg_states,
+                                    new_seg_idx, next.split_parent, next.split_permit,
                                 ).await {
                                     worker_cancel.cancel();
                                     for tx in &mut worker_assign_txs { *tx = None; }
@@ -3219,12 +3240,13 @@ pub async fn run_coordinated_download(
                             // 这是配额型端点（fnOS multiple-download）唯一能下完
                             // 的方式。见 absorb_pending_into_open_stream。
                             absorb_pending_into_open_stream(
-                                db,
+                                &layout,
                                 task_id,
                                 &mut segments,
                                 &seg_states,
                                 open_ended_streaming,
                                 &reconnect_hostile,
+                                &sync_gate,
                             )
                             .await;
 
@@ -3233,25 +3255,27 @@ pub async fn run_coordinated_download(
                                 *slot = None;
                             }
 
-                            // 无存活 worker 时，无进度或浅进度的 Range 拒绝仍可清盘回退。
-                            // 深断点上的 403/429/400 可能是配额、并发或请求限制；
+                            // 只有零进度可原地回退。403/429/400 可能是配额、并发或请求限制；
                             // 清盘不会解除限制，只会丢掉可续传的数据。
                             // 只有 200 明确表示服务器忽略 Range，才另存一份普通 GET，
                             // 在校验并保存成功前不碰原断点。
                             let any_alive = worker_assign_txs.iter().any(|tx| tx.is_some())
                                 || segments.values().any(|s| s.state == SegState::Active);
                             if !any_alive && !all_done(&segments) {
-                                let downloaded = byte_counts.retained();
-                                let range_family =
-                                    matches!(error, DownloadError::RangeNotSupported(_));
-                                let discard_ok = downloaded < RANGE_FAMILY_DISCARD_MAX;
                                 let ignored_range = matches!(
                                     &error,
                                     DownloadError::RangeNotSupported(RangeRejection::Http(
                                         reqwest::StatusCode::OK
                                     ))
                                 );
-                                final_error = Some(if !any_data || (range_family && discard_ok) {
+                                final_error = Some(if matches!(
+                                    error,
+                                    DownloadError::RangeNotSupported(RangeRejection::Http(
+                                        reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                                    ))
+                                ) && spec.current().range_window_cap().is_some() {
+                                    error
+                                } else if !any_data {
                                     DownloadError::RangeNotSupported(RangeRejection::Other(
                                         format!("every connection rejected ({error})"),
                                     ))
@@ -3346,14 +3370,14 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint, split_window),
+                                split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
                             )
                         };
                         if let Some(next) = next_work {
                             let new_seg_idx = next.assignment.seg_index;
                             if let Err(error) = persist_segment_change(
-                                db, task_id, &segments,
-                                new_seg_idx, next.split_parent,
+                                &layout, &segments, &sync_gate, &seg_states,
+                                new_seg_idx, next.split_parent, next.split_permit,
                             ).await {
                                 worker_cancel.cancel();
                                 for tx in &mut worker_assign_txs { *tx = None; }
@@ -3409,12 +3433,13 @@ pub async fn run_coordinated_download(
                             conn_sensitive.store(true, Ordering::Relaxed);
                             reconnect_hostile.store(true, Ordering::Relaxed);
                             absorb_pending_into_open_stream(
-                                db,
+                                &layout,
                                 task_id,
                                 &mut segments,
                                 &seg_states,
                                 open_ended_streaming,
                                 &reconnect_hostile,
+                                &sync_gate,
                             )
                             .await;
                         }
@@ -3458,7 +3483,7 @@ pub async fn run_coordinated_download(
                         &mut segments,
                         &mut next_index,
                         current_min_split,
-                        split_cost(&request_path, conn_bps_hint, split_window),
+                        split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
                     )
                     .or_else(|| {
                         if current_min_split > TAIL_MIN_SPLIT_BYTES {
@@ -3478,7 +3503,7 @@ pub async fn run_coordinated_download(
                                     &mut segments,
                                     &mut next_index,
                                     TAIL_MIN_SPLIT_BYTES,
-                                    split_cost(&request_path, conn_bps_hint, split_window),
+                                    split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
                                 )
                             } else {
                                 None
@@ -3490,8 +3515,8 @@ pub async fn run_coordinated_download(
                     if let Some(next) = work {
                         let new_seg_idx = next.assignment.seg_index;
                         if let Err(error) = persist_segment_change(
-                            db, task_id, &segments,
-                            new_seg_idx, next.split_parent,
+                            &layout, &segments, &sync_gate, &seg_states,
+                            new_seg_idx, next.split_parent, next.split_permit,
                         ).await {
                             worker_cancel.cancel();
                             for tx in &mut worker_assign_txs { *tx = None; }
@@ -3584,20 +3609,19 @@ pub async fn run_coordinated_download(
                         range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_SUPPORTED;
                     if !serial_mode && !all_done(&segments) && range_ok {
                         while alive < allowed_workers {
-                            sync_downloaded_from_shared(&mut segments, &seg_states);
-                            let Some(next) = find_next_work(
+                            let Some(next) = ramp_refill(
                                 &mut segments,
                                 &mut next_index,
-                                effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint, split_window),
-                            ) else {
+                                split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
+                                &worker_cancel,
+                            ).await else {
                                 break;
                             };
                             let new_seg_idx = next.assignment.seg_index;
                             if let Err(error) = persist_segment_change(
-                                db, task_id, &segments,
-                                new_seg_idx, next.split_parent,
+                                &layout, &segments, &sync_gate, &seg_states,
+                                new_seg_idx, next.split_parent, next.split_permit,
                             ).await {
                                 worker_cancel.cancel();
                                 for tx in &mut worker_assign_txs { *tx = None; }
@@ -3707,13 +3731,13 @@ pub async fn run_coordinated_download(
                         &mut segments,
                         &mut next_index,
                         2 * crate::path_scheduler::EXPLORE_MIN_PIECE,
-                        split_cost(&request_path, conn_bps_hint, split_window),
+                        split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
                     )
                 {
                     let new_seg_idx = next.assignment.seg_index;
                     if let Err(error) = persist_segment_change(
-                        db, task_id, &segments,
-                        new_seg_idx, next.split_parent,
+                        &layout, &segments, &sync_gate, &seg_states,
+                        new_seg_idx, next.split_parent, next.split_permit,
                     ).await {
                         worker_cancel.cancel();
                         for tx in &mut worker_assign_txs { *tx = None; }
@@ -4007,20 +4031,19 @@ pub async fn run_coordinated_download(
                         // 按额度补充 worker：与 Done 派工同一逻辑（Pending 优先，
                         // 否则拆分最大 Active 段），启动与扩容共用 ctx.spawn 路径。
                         while alive < allowed_workers {
-                            sync_downloaded_from_shared(&mut segments, &seg_states);
-                            let Some(next) = find_next_work(
+                            let Some(next) = ramp_refill(
                                 &mut segments,
                                 &mut next_index,
-                                effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint, split_window),
-                            ) else {
+                                split_cost(&request_path, conn_bps_hint, split_window, &sync_gate, &seg_states),
+                                &worker_cancel,
+                            ).await else {
                                 break;
                             };
                             let new_seg_idx = next.assignment.seg_index;
                             if let Err(error) = persist_segment_change(
-                                db, task_id, &segments,
-                                new_seg_idx, next.split_parent,
+                                &layout, &segments, &sync_gate, &seg_states,
+                                new_seg_idx, next.split_parent, next.split_permit,
                             ).await {
                                 worker_cancel.cancel();
                                 for tx in &mut worker_assign_txs { *tx = None; }
@@ -4148,17 +4171,11 @@ pub async fn run_coordinated_download(
                 );
                 if progress_tx
                     .send(ProgressUpdate {
-                        task_id: task_id.to_string(),
                         downloaded_bytes: current_total + scope.base,
-                        transfer_bytes: byte_counts.received(),
-                        staged_download: spec.verifies_replacement(),
                         total_bytes: report_total,
-                        status: 1,
-                        error_message: String::new(),
-                        file_name: String::new(),
                         segment_details: Some(snapshot),
                         runtime: Some(runtime),
-                        ..Default::default()
+                        ..byte_counts.progress(task_id)
                     })
                     .await.is_err() {
                     tracing::debug!("HTTP progress receiver closed");
@@ -4174,13 +4191,12 @@ pub async fn run_coordinated_download(
                 )
                 .is_some()
                 {
-                    flush_source_bytes(db, task_id, spawn_gen, source_peak, &mut source_flushed)
+                    flush_source_bytes(db, task_id, spawn_gen, source_base.saturating_add(source_peak), &mut source_flushed)
                         .await;
                 }
                 let rows = take_durable_progress_rows(&durable_progress, &segments);
                 if !rows.is_empty()
-                    && let Err(e) = db
-                        .update_segments_progress_batch(task_id, spawn_gen, &rows)
+                    && let Err(e) = layout.checkpoint_batch(&rows)
                         .await
                 {
                     log_info!(
@@ -4259,9 +4275,7 @@ pub async fn run_coordinated_download(
     {
         let rows = take_durable_progress_rows(&durable_progress, &segments);
         if !rows.is_empty()
-            && let Err(e) = db
-                .update_segments_progress_batch(task_id, spawn_gen, &rows)
-                .await
+            && let Err(e) = layout.checkpoint_batch(&rows).await
         {
             log_info!(
                 "[coordinator] task {} final durable batch failed (non-fatal): {}",
@@ -4271,8 +4285,15 @@ pub async fn run_coordinated_download(
         }
     }
 
-    // 加速来源累计的最终增量（worker 已全部退出，在途租约已并入槽位回报）。
-    flush_source_bytes(db, task_id, spawn_gen, source_peak, &mut source_flushed).await;
+    // Workers have retired. Retry the absolute watermark even after a lost acknowledgement.
+    flush_source_bytes(
+        db,
+        task_id,
+        spawn_gen,
+        source_base.saturating_add(source_peak),
+        &mut source_flushed,
+    )
+    .await;
 
     if let Some(err) = final_error {
         if matches!(err, DownloadError::ReusedFile { .. }) {
@@ -4283,23 +4304,18 @@ pub async fn run_coordinated_download(
             crate::downloader::discard_reused_segments(db, task_id).await;
         }
         // Report traffic from rejected attempts that arrived after the final UI tick.
-        if let (Some(transfer_bytes), Some((snapshot, runtime))) =
-            (byte_counts.received(), replacement_failure_geometry)
+        if let Some((snapshot, runtime)) = replacement_failure_geometry
             && progress_tx
                 .send(ProgressUpdate {
-                    task_id: task_id.to_owned(),
                     downloaded_bytes: byte_counts.retained() + scope.base,
-                    transfer_bytes: Some(transfer_bytes),
-                    staged_download: true,
                     total_bytes: if scope.total_override > 0 {
                         scope.total_override
                     } else {
                         planned_total.load(Ordering::Relaxed)
                     },
-                    status: 1,
                     segment_details: Some(snapshot),
                     runtime: Some(runtime),
-                    ..Default::default()
+                    ..byte_counts.progress(task_id)
                 })
                 .await
                 .is_err()
@@ -4367,11 +4383,13 @@ pub async fn run_coordinated_download(
     // segment size) back to the DB in a single transaction.  This is the
     // canonical final state: any overshoot from the split race is corrected
     // here, ensuring run_download_inner's integrity check sees correct totals.
-    let flush_updates: Vec<(i32, i64)> = segments
-        .values()
-        .map(|s| (s.index, s.downloaded_bytes))
-        .collect();
-    db.flush_segments_progress(task_id, flush_updates).await?;
+    layout
+        .finish_segments(
+            segments
+                .values()
+                .map(|s| (s.index, s.start_byte, s.end_byte, s.downloaded_bytes)),
+        )
+        .await?;
     // The coordinator's last geometry must reach the reporter before the caller's
     // completion frame; a fast download may never have hit the periodic tick.
     let report_total = if scope.total_override > 0 {
@@ -4396,15 +4414,11 @@ pub async fn run_coordinated_download(
     );
     if progress_tx
         .send(ProgressUpdate {
-            task_id: task_id.to_owned(),
             downloaded_bytes: seg_total + scope.base,
-            transfer_bytes: byte_counts.received(),
-            staged_download: spec.verifies_replacement(),
             total_bytes: report_total,
-            status: 1,
             segment_details: Some(snapshot),
             runtime: Some(runtime),
-            ..Default::default()
+            ..byte_counts.progress(task_id)
         })
         .await
         .is_err()
@@ -4434,8 +4448,12 @@ pub async fn run_coordinated_download(
 /// 启动时把比目标更长的旧临时文件截短。总大小缩小后分段按新总量重建，
 /// [新总量, 旧总量) 留着上一版本的数据或预分配的零，成品会带陈旧尾部。
 /// 仅用于 worker 启动之前：此时没有并发写；就地扩容只会变大，不走这里。
-async fn truncate_stale_tail(dest: &Path, target_len: u64) -> Result<(), DownloadError> {
-    let file = match OpenOptions::new().write(true).open(dest).await {
+async fn truncate_stale_tail(
+    dest: &Path,
+    target_len: u64,
+    guard: &TempFileGuard,
+) -> Result<(), DownloadError> {
+    let file = match guard.open_writer(dest, WriteMode::Existing).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
@@ -4471,11 +4489,8 @@ async fn preallocate_file_len(
     let temp_file_guard = temp_file_guard.clone();
     #[cfg(target_os = "windows")]
     let dest_owned = dest.to_path_buf();
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dest)
+    let file = temp_file_guard
+        .open_writer(dest, WriteMode::Prepare)
         .await?;
     let current_len = file.metadata().await?.len();
     if current_len >= target_len {
@@ -4734,6 +4749,34 @@ fn validate_coverage(
 // Work assignment logic
 // ---------------------------------------------------------------------------
 
+// A busy layout is not an exhausted queue. Only ramp refill waits: workers
+// release read permits before sending events, and the coordinator alone owns
+// the quota and the segment map. Replan after the last sub-write, not before it.
+async fn ramp_refill(
+    segments: &mut BTreeMap<i32, LiveSegment>,
+    next_index: &mut i32,
+    min_split: i64,
+    mut cost: SplitCost<'_>,
+    cancel: &CancellationToken,
+) -> Option<NextWork> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    if let Some(next) = find_next_pending_only(segments) {
+        return Some(next);
+    }
+    let (gate, states) = cost.live.take()?;
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        permit = gate.layout.clone().write_owned() => permit,
+    };
+    sync_downloaded_from_shared(segments, states);
+    let mut next = split_active_work(segments, next_index, min_split, cost)?;
+    next.split_permit = Some(permit);
+    Some(next)
+}
+
 /// Find the next piece of work for an idle worker.
 ///
 /// Strategy (matching IDM behaviour):
@@ -4745,28 +4788,18 @@ fn find_next_work(
     next_index: &mut i32,
     _total_bytes: i64,
     min_split: i64,
-    cost: SplitCost,
+    cost: SplitCost<'_>,
 ) -> Option<NextWork> {
-    // Strategy 1: existing Pending segment.
-    if let Some(seg) = segments.values().find(|s| s.state == SegState::Pending) {
-        let assignment = WorkerAssignment {
-            seg_index: seg.index,
-            seg_start: seg.start_byte,
-            actual_start: seg.start_byte + seg.downloaded_bytes,
-            seg_end: seg.end_byte,
-            open_ended: false,
-            no_range: false,
-        };
-        let idx = seg.index;
-        if let Some(s) = segments.get_mut(&idx) {
-            s.state = SegState::Active;
-        }
-        return Some(NextWork {
-            assignment,
-            split_parent: None,
-        });
-    }
+    find_next_pending_only(segments)
+        .or_else(|| split_active_work(segments, next_index, min_split, cost))
+}
 
+fn split_active_work(
+    segments: &mut BTreeMap<i32, LiveSegment>,
+    next_index: &mut i32,
+    min_split: i64,
+    cost: SplitCost<'_>,
+) -> Option<NextWork> {
     // Strategy 2: split the largest active segment at the dynamic threshold.
     if let Some(work) = try_split_largest(segments, next_index, min_split, cost) {
         return Some(work);
@@ -4835,13 +4868,15 @@ fn find_next_pending_only(segments: &mut BTreeMap<i32, LiveSegment>) -> Option<N
     }
     Some(NextWork {
         assignment,
+        split_permit: None,
         split_parent: None,
     })
 }
 
 /// 拆分的代价模型输入。
 #[derive(Clone, Copy, Default)]
-struct SplitCost {
+struct SplitCost<'a> {
+    live: Option<(&'a FileSyncGate, &'a StdMutex<Vec<SegmentProgressInfo>>)>,
     /// 帮手从发出请求到收到响应头的耗时估计（秒，实测 EWMA；0 = 无样本）。
     setup_secs: f64,
     /// 逐段速率尚无样本（首个完整采样窗之前、短任务全程）时的单连接速率估计：
@@ -4852,12 +4887,15 @@ struct SplitCost {
     max_keep: Option<i64>,
 }
 
-fn split_cost(
+fn split_cost<'a>(
     request_path: &RequestPath,
     conn_bps: Option<f64>,
     max_keep: Option<i64>,
-) -> SplitCost {
+    gate: &'a FileSyncGate,
+    states: &'a StdMutex<Vec<SegmentProgressInfo>>,
+) -> SplitCost<'a> {
     SplitCost {
+        live: Some((gate, states)),
         setup_secs: request_path.setup_secs(),
         conn_bps,
         max_keep,
@@ -4875,7 +4913,7 @@ fn split_cost(
 fn plan_split(
     segments: &BTreeMap<i32, LiveSegment>,
     min_split: i64,
-    cost: SplitCost,
+    cost: SplitCost<'_>,
 ) -> Option<(i32, i64, i64, i64)> {
     if cost.max_keep == Some(0) {
         return None;
@@ -4926,6 +4964,24 @@ fn plan_split(
     Some((best.index, current_pos, remaining, split_point))
 }
 
+// Splitting is optional. If a sub-write is in flight or has already crossed
+// the proposed cut, keep the holder running and reconsider at the next sample.
+impl SplitCost<'_> {
+    fn reserve(
+        self,
+        index: i32,
+        point: i64,
+    ) -> Option<Option<tokio::sync::OwnedRwLockWriteGuard<()>>> {
+        let Some((gate, states)) = self.live else {
+            return Some(None);
+        };
+        let permit = gate.layout.clone().try_write_owned().ok()?;
+        let view = states.lock().unwrap_or_else(|e| e.into_inner());
+        let parent = view.get(seg_state_pos(&view, index)?)?;
+        (parent.start_byte + parent.downloaded_bytes < point).then_some(Some(permit))
+    }
+}
+
 /// IDM-style division of the active segment expected to finish last (see
 /// [`plan_split`]): the holder keeps a rate-proportional share of its
 /// remaining range, the new segment takes the rest.
@@ -4937,7 +4993,7 @@ fn try_split_largest(
     segments: &mut BTreeMap<i32, LiveSegment>,
     next_index: &mut i32,
     min_split: i64,
-    cost: SplitCost,
+    cost: SplitCost<'_>,
 ) -> Option<NextWork> {
     // Only count non-Completed segments — Completed slots do not contribute
     // to the concurrent-connection limit. This allows idle workers to keep
@@ -4951,6 +5007,7 @@ fn try_split_largest(
     }
 
     let (best_idx, current_pos, remaining, split_point) = plan_split(segments, min_split, cost)?;
+    let split_permit = cost.reserve(best_idx, split_point)?;
     let old_end = segments.get(&best_idx)?.end_byte;
 
     // New segment covers [split_point, old_end].
@@ -4995,6 +5052,7 @@ fn try_split_largest(
 
     Some(NextWork {
         assignment,
+        split_permit,
         split_parent: Some(best_idx),
     })
 }
@@ -5017,7 +5075,7 @@ fn try_proactive_split(
     segments: &mut BTreeMap<i32, LiveSegment>,
     next_index: &mut i32,
     min_split: i64,
-    cost: SplitCost,
+    cost: SplitCost<'_>,
 ) -> Option<NextWork> {
     // Do nothing if there's already a pending segment waiting for a worker.
     if segments.values().any(|s| s.state == SegState::Pending) {
@@ -5036,6 +5094,7 @@ fn try_proactive_split(
     }
 
     let (best_idx, _current_pos, _remaining, split_point) = plan_split(segments, min_split, cost)?;
+    let split_permit = cost.reserve(best_idx, split_point)?;
     let old_end = segments.get(&best_idx)?.end_byte;
     let new_index = *next_index;
     *next_index += 1;
@@ -5074,6 +5133,7 @@ fn try_proactive_split(
 
     Some(NextWork {
         assignment,
+        split_permit,
         split_parent: Some(best_idx),
     })
 }
@@ -5167,25 +5227,26 @@ fn rebuild_seg_states(
 /// 两个调用点：连接级拒绝降级（服务器拒绝新连接但首段流仍活着）与 hint 模式
 /// `RangeVerdict { supports_range: false }`（首段 plain GET 流是唯一生命线）。
 async fn absorb_pending_into_open_stream(
-    db: &Db,
+    layout: &crate::db::SegmentWriter<'_>,
     task_id: &str,
     segments: &mut BTreeMap<i32, LiveSegment>,
     seg_states: &Arc<StdMutex<Vec<SegmentProgressInfo>>>,
     open_ended_streaming: Option<i32>,
     reconnect_hostile: &AtomicBool,
+    gate: &FileSyncGate,
 ) -> usize {
     let Some(open_idx) = open_ended_streaming else {
         return 0;
     };
-    let Some(open_end) = segments
+    let Some((open_start, open_end)) = segments
         .get(&open_idx)
         .filter(|s| s.state == SegState::Active)
-        .map(|s| s.end_byte)
+        .map(|s| (s.start_byte, s.end_byte))
     else {
         return 0;
     };
     let mut new_end = open_end;
-    let mut absorbed: Vec<i32> = Vec::new();
+    let mut absorbed = Vec::new();
     while let Some((idx, end)) = segments
         .values()
         .find(|s| {
@@ -5194,17 +5255,18 @@ async fn absorb_pending_into_open_stream(
         .map(|s| (s.index, s.end_byte))
     {
         new_end = end;
-        absorbed.push(idx);
+        absorbed.push((idx, end));
     }
     if absorbed.is_empty() {
         return 0;
     }
-    match db
-        .persist_merge(task_id, open_idx, new_end, &absorbed)
+    let _exclusive = gate.layout.write().await;
+    match layout
+        .persist_merge(open_idx, open_start, open_end, &absorbed)
         .await
     {
         Ok(()) => {
-            for idx in &absorbed {
+            for (idx, _) in &absorbed {
                 segments.remove(idx);
             }
             if let Some(seg) = segments.get_mut(&open_idx) {
@@ -5243,13 +5305,10 @@ async fn absorb_pending_into_open_stream(
 /// split within an already-downloaded region.
 fn sync_downloaded_from_shared(
     segments: &mut BTreeMap<i32, LiveSegment>,
-    seg_states: &Arc<StdMutex<Vec<SegmentProgressInfo>>>,
+    seg_states: &StdMutex<Vec<SegmentProgressInfo>>,
 ) {
-    let snapshot = match seg_states.lock() {
-        Ok(guard) => guard.clone(),
-        Err(e) => e.into_inner().clone(),
-    };
-    for info in &snapshot {
+    let snapshot = seg_states.lock().unwrap_or_else(|e| e.into_inner());
+    for info in snapshot.iter() {
         if let Some(seg) = segments.get_mut(&info.index)
             && seg.state == SegState::Active
         {
@@ -5265,17 +5324,19 @@ fn sync_downloaded_from_shared(
 /// Persist a segment change (new segment from split, or re-assigned pending)
 /// and optionally the parent whose end_byte was shrunk.
 ///
-/// When a `split_parent` is provided, both the child upsert and the parent
-/// end_byte update are persisted in a **single** SQLite transaction via
-/// `Db::persist_split`, preventing crash-induced overlaps.
+/// When a `split_parent` is provided, both the child insert and the parent
+/// end_byte update are persisted in a **single** transaction via
+/// `SegmentWriter::persist_split`, preventing crash-induced overlaps.
 ///
 /// Reassignments preserve the existing durable DB offset; only new splits write rows.
 async fn persist_segment_change(
-    db: &Db,
-    task_id: &str,
+    layout: &crate::db::SegmentWriter<'_>,
     segments: &BTreeMap<i32, LiveSegment>,
+    gate: &FileSyncGate,
+    states: &StdMutex<Vec<SegmentProgressInfo>>,
     changed_index: i32,
     split_parent: Option<i32>,
+    split_permit: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
 ) -> Result<(), DownloadError> {
     // Reassignments already have a DB row. Never upsert live (not yet synced)
     // progress from the visualization map as a durable resume checkpoint.
@@ -5288,16 +5349,40 @@ async fn persist_segment_change(
     let parent = segments
         .get(&parent_idx)
         .ok_or_else(|| DownloadError::Other(format!("missing split parent {parent_idx}")))?;
-    db.persist_split(
-        task_id,
-        child.index,
-        child.start_byte,
-        child.end_byte,
-        0,
-        parent.index,
-        parent.end_byte,
-    )
-    .await?;
+    // No sub-write may cross the handoff. A worker that waited for rate
+    // tokens must re-read the boundary after acquiring the shared permit.
+    let _exclusive = match split_permit {
+        Some(permit) => permit,
+        None => gate.layout.clone().write_owned().await,
+    };
+    {
+        let view = states.lock().unwrap_or_else(|e| e.into_inner());
+        let current = view
+            .iter()
+            .find(|s| s.index == parent_idx)
+            .ok_or(DownloadError::UnverifiedSource)?;
+        if current.start_byte != parent.start_byte
+            || current.end_byte != child.end_byte
+            || current.downloaded_bytes > parent.size()
+        {
+            return Err(DownloadError::UnverifiedSource);
+        }
+    }
+    layout
+        .persist_split(
+            child.index,
+            child.start_byte,
+            child.end_byte,
+            parent.index,
+            parent.start_byte,
+        )
+        .await?;
+    let mut view = states.lock().unwrap_or_else(|e| e.into_inner());
+    let current = view
+        .iter_mut()
+        .find(|s| s.index == parent_idx)
+        .ok_or(DownloadError::UnverifiedSource)?;
+    current.end_byte = parent.end_byte;
     Ok(())
 }
 
@@ -5382,12 +5467,11 @@ fn spawn_worker(
     etag: String,
     last_modified: String,
     sync_gate: FileSyncGate,
-    durable_progress: Arc<StdMutex<HashMap<i32, i64>>>,
+    durable_progress: Arc<DurableProgress>,
     scope: ReportScope,
     spawn_gen: i64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let _temp_file_guard = temp_file_guard;
         // Worker loop: keep accepting assignments until the channel closes.
         while let Some(assignment) = assign_rx.recv().await {
             if cancel_token.is_cancelled() {
@@ -5416,6 +5500,7 @@ fn spawn_worker(
                 .then(|| StdMutex::new(None::<crate::cdn::node_pool::SysPeer>));
 
             let result = do_segment_with_retry(
+                &temp_file_guard,
                 &task_id,
                 assignment.seg_index,
                 &url,
@@ -5640,6 +5725,7 @@ fn is_http_400(e: &DownloadError) -> bool {
 /// Returns the total `downloaded_bytes` for this segment on success.
 #[allow(clippy::too_many_arguments)]
 async fn do_segment_with_retry(
+    guard: &TempFileGuard,
     task_id: &str,
     seg_idx: i32,
     url: &str,
@@ -5675,7 +5761,7 @@ async fn do_segment_with_retry(
     expected_etag: &str,
     expected_last_modified: &str,
     sync_gate: &FileSyncGate,
-    durable_progress: &StdMutex<HashMap<i32, i64>>,
+    durable_progress: &DurableProgress,
     scope: ReportScope,
     spawn_gen: i64,
 ) -> Result<i64, DownloadError> {
@@ -5687,6 +5773,7 @@ async fn do_segment_with_retry(
 
     loop {
         match do_segment(
+            guard,
             task_id,
             seg_idx,
             url,
@@ -5799,15 +5886,19 @@ async fn do_segment_with_retry(
             // 进度的段保留在下方瞬时错误分支重试，一次孤立的 416 不该扔掉整段
             // 已下的字节。归一为 RangeNotSupported 复用其既有上抛路径
             // （coordinator 捕获后触发单流回退，清空临时文件从头重下）。
-            Err(e) if is_range_not_satisfiable(&e) && actual_start == seg_start => {
+            Err(e)
+                if is_range_not_satisfiable(&e)
+                    && (actual_start == seg_start
+                        || spec.current().range_window_cap().is_some()) =>
+            {
                 log_info!(
                     "[segment-retry] task {} seg {} 收到 416 Range Not Satisfiable 且该段无\
                      历史进度，跳过重试直接上报触发单流回退",
                     task_id,
                     seg_idx
                 );
-                return Err(DownloadError::RangeNotSupported(RangeRejection::Other(
-                    format!("416 ({e})"),
+                return Err(DownloadError::RangeNotSupported(RangeRejection::Http(
+                    reqwest::StatusCode::RANGE_NOT_SATISFIABLE,
                 )));
             }
             Err(e) => {
@@ -5832,23 +5923,6 @@ async fn do_segment_with_retry(
                     );
                     return Err(e);
                 }
-                // no_range 段（hint 首枪 plain GET）已写入部分字节后中途断流/停滞：
-                // 若 Range 裁决为不支持，重连只能带 Range（plain GET 无法从偏移
-                // 续传），而带 Range 会作废配额型 token（fnOS 实测）——不重试，
-                // 直接上报（fail-loud + 数据保留），把"是否重下"留给用户决策，
-                // 绝不替端点烧掉可能仍有效的 token。
-                if no_range
-                    && actual_start > seg_start
-                    && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_UNSUPPORTED
-                {
-                    log_info!(
-                        "[segment-retry] task {} seg {} plain 流中途断开且服务器不支持 Range，\
-                         跳过带 Range 的重连直接上报",
-                        task_id,
-                        seg_idx
-                    );
-                    return Err(e);
-                }
                 // Recover actual_start *and* seg_end from DB for partial progress.
                 // seg_end may have been shrunk by a coordinator split since we started.
                 let attempt_start = actual_start;
@@ -5860,6 +5934,20 @@ async fn do_segment_with_retry(
                         // Segment completed during previous attempt.
                         return Ok(seg.downloaded_bytes);
                     }
+                }
+                // 首次 plain GET 断流时，只有刷新后的断点才包含本次落盘的字节。
+                // 从非零偏移重连必须带 Range，可能作废不支持 Range 的端点的配额 token。
+                if no_range
+                    && actual_start > seg_start
+                    && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_UNSUPPORTED
+                {
+                    log_info!(
+                        "[segment-retry] task {} seg {} plain 流中途断开且服务器不支持 Range，\
+                         跳过带 Range 的重连直接上报",
+                        task_id,
+                        seg_idx
+                    );
+                    return Err(e);
                 }
                 // 预算按「连续无实质进展的失败」计：本次尝试落盘超过
                 // RETRY_PROGRESS_RESET_BYTES（慢链路上常见的下一段 → 停滞 → 重连）就
@@ -5921,6 +6009,7 @@ async fn do_segment_with_retry(
 /// at the effective boundary to prevent cross-segment data corruption.
 #[allow(clippy::too_many_arguments)]
 async fn do_segment(
+    guard: &TempFileGuard,
     task_id: &str,
     seg_idx: i32,
     url: &str,
@@ -5966,7 +6055,7 @@ async fn do_segment(
     expected_etag: &str,
     expected_last_modified: &str,
     sync_gate: &FileSyncGate,
-    durable_progress: &StdMutex<HashMap<i32, i64>>,
+    durable_progress: &DurableProgress,
     scope: ReportScope,
     spawn_gen: i64,
 ) -> Result<i64, DownloadError> {
@@ -6014,8 +6103,9 @@ async fn do_segment(
     // 重定向终点复用：只用于 SYS 租约的 Range 请求。钉定节点 / 备选路径按自身路由
     // 解析原始主机；hint 首连接 plain GET 是配额型端点的生命线，均保持原始 URL。
     let reuse_redirect = sys_lease && !plain_first;
+    let (mut used, mut routed, mut revision) = spec.snapshot(url);
     let mut direct = if reuse_redirect {
-        request_path.redirect_target()
+        request_path.redirect_target(revision)
     } else {
         None
     };
@@ -6023,7 +6113,6 @@ async fn do_segment(
     // UA 重发同一请求。`escape_bot_challenge` 对已是中性 UA 的请求不再重发；另设硬上限，
     // 防止身份被并发改写后对同一请求反复重发、分段永久卡住。
     const MAX_UA_RESENDS: u8 = 2;
-    let mut used = spec.current();
     let mut refreshed = false;
     let mut ua_resends: u8 = 0;
     let resp = loop {
@@ -6034,7 +6123,6 @@ async fn do_segment(
         }
         // A cached target is only a shortcut; credentials and track-specific delivery headers
         // still belong to the (possibly refreshed) source URL.
-        let routed = spec.route_url(url);
         let origin_target = routed.as_deref().unwrap_or(url);
         let mut req = if let Some(target) = direct.as_deref() {
             crate::downloader::build_request(client, target, reqwest::Method::GET, &used)
@@ -6074,6 +6162,7 @@ async fn do_segment(
                 );
                 request_path.abandon_redirect();
                 direct = None;
+                (used, routed, revision) = spec.snapshot(url);
                 continue;
             }
         }
@@ -6087,31 +6176,25 @@ async fn do_segment(
             }
         };
         request_path.record_setup(sent_at.elapsed());
-        match spec
-            .escape_bot_challenge(&used, &resp, &trace, db, task_id)
-            .await
-        {
-            Some(_) if ua_resends >= MAX_UA_RESENDS => break resp,
-            Some(neutral) => {
-                ua_resends += 1;
-                drop(resp);
-                used = neutral;
-            }
-            None => {
-                // 被拒（401 / 403 / 410）且有插件声明 refresh：换发凭据后重发同一请求，
-                // 每个请求至多一次，不消耗段重试预算。
-                if !refreshed
-                    && !resp.status().is_success()
-                    && let Some(fresh) = spec.refresh_after_rejection(&used, resp.status()).await?
-                {
-                    refreshed = true;
-                    drop(resp);
-                    used = fresh;
-                    continue;
-                }
-                break resp;
-            }
+        if resp.status().is_success() {
+            break resp;
         }
+        if ua_resends < MAX_UA_RESENDS
+            && spec
+                .escape_bot_challenge(&used, &resp, &trace, db, task_id)
+                .await
+                .is_some()
+        {
+            ua_resends += 1;
+        } else if refreshed {
+            break resp;
+        } else if let Some(response) = spec.retry_rejected(&used, resp).await? {
+            break response;
+        } else {
+            refreshed = true;
+        }
+        (used, routed, revision) = spec.snapshot(url);
+        direct = None;
     };
     let total = planned_total.load(Ordering::Relaxed);
     let upper_bound = if open_ended && !windowed {
@@ -6137,7 +6220,6 @@ async fn do_segment(
     if plain_first || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         html_check?;
     }
-    spec.confirm(&used);
     // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
     if crate::cdn::sys_peer_allowed(sys_lease, resp.url().scheme() == "https")
         && let Some(cell) = sys_peer
@@ -6149,7 +6231,6 @@ async fn do_segment(
             ip: addr.ip(),
         });
     }
-    spec.persist_confirmed_ua(&used, db, task_id).await;
     if safe_for_reuse
         && !spec.verifies_replacement()
         && sys_lease
@@ -6160,9 +6241,6 @@ async fn do_segment(
         && let Some(reuse) = &spec.reuse
     {
         reuse.check_response(db, task_id, cancel, &resp).await?;
-    }
-    if reuse_redirect && direct.is_none() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        request_path.learn_redirect(url, resp.url().as_str());
     }
 
     // --- Range 能力裁决（hint 模式，每任务恰好一次）------------------------
@@ -6581,17 +6659,26 @@ async fn do_segment(
     // 到这里响应已通过状态、Range、validator、大小与编码校验；在 body 流存活
     // 期间登记为“当前 generation 正在被服务”。403/429 只有与这份同时成功证据
     // 并存，才有资格学习域名连接上限。
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    let confirm_response = safe_for_reuse && resp.status().is_success();
+    if confirm_response
+        && reuse_redirect
+        && direct.is_none()
+        && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+    {
+        request_path.learn_redirect(
+            revision,
+            routed.as_deref().unwrap_or(url),
+            resp.url().as_str(),
+        );
+    }
     let _active_response = generation_evidence.response_started(seg_idx);
 
-    let mut stream = crate::downloader::response_stream(resp).inspect(|chunk| {
-        if let (Some(counts), Ok(bytes)) = (&byte_counts.replacement, chunk) {
-            counts
-                .received
-                .fetch_add(bytes.len() as i64, Ordering::Relaxed);
-        }
-    });
+    let mut stream = byte_counts.response_stream(resp);
 
-    let file = OpenOptions::new().write(true).open(dest).await?;
+    let file = guard.open_writer(dest, WriteMode::Existing).await?;
     let seg_remaining = request_end - actual_start + 1;
     let buf_cap = buf_writer_capacity_for_segment(seg_remaining);
     let mut file = tokio::io::BufWriter::with_capacity(buf_cap, file);
@@ -6600,7 +6687,31 @@ async fn do_segment(
     // 后台 fdatasync 用的同文件独立句柄，首个落库周期才创建（短段不付这个 fd）。
     let mut sync_handle: Option<Arc<std::fs::File>> = None;
 
+    let checkpoints = db.segment_writer(task_id, spawn_gen);
     let mut seg_downloaded = actual_start - seg_start;
+    // While the response was waiting for another chunk the coordinator may
+    // have split this segment. Issue a fresh sync under the current permit;
+    // never relabel a receipt taken before the handoff.
+    let checkpoint_partial = async |file: &mut tokio::io::BufWriter<tokio::fs::File>,
+                                    written: i64| {
+        let _permit = sync_gate.layout.read().await;
+        let end = {
+            let states = seg_states.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = seg_state_pos(&states, seg_idx).ok_or(DownloadError::UnverifiedSource)?;
+            let current = &states[pos];
+            if current.start_byte != seg_start || written > current.end_byte - seg_start + 1 {
+                return Err(DownloadError::UnverifiedSource);
+            }
+            current.end_byte
+        };
+        file.flush().await?;
+        file.get_ref().sync_data().await?;
+        checkpoints
+            .checkpoint(seg_idx, written, seg_start, end)
+            .await?;
+        update_seg_state(seg_states, seg_idx, written);
+        Ok::<(), DownloadError>(())
+    };
     let mut last_db_save = Instant::now();
     // durable_offset：仅记录【已被 fdatasync 覆盖】的偏移，供周期落库使用，以维持
     // BUG-COORD-FSYNC 不变式（"DB 偏移 <= 已持久化字节"）。异常退出/段完成路径不
@@ -6608,7 +6719,7 @@ async fn do_segment(
     // pending_snap 暂存"已写入页缓存但尚未被 fsync 覆盖"的最新快照，待后续 fsync
     // 覆盖后提交，使各段落库水位仅滞后约一个落库周期。
     let mut durable_offset = seg_downloaded;
-    let mut pending_snap: Option<(i64, Instant)> = None;
+    let mut pending_snap: Option<(i64, i64, Instant)> = None;
 
     // The effective end byte, which may shrink if the coordinator splits us.
     //
@@ -6627,36 +6738,23 @@ async fn do_segment(
     // 聚合检查 seg_total < effective_total_bytes 捕获，迫使整任务重启而非廉价
     // 的单段重试）。
     let mut boundary_reached = false;
-    let mut verified_remaining = spec
-        .verifies_replacement()
+    let mut verified_remaining = (spec.verifies_replacement() || spec.pending_ua(&used))
         .then(|| upper_bound - actual_start + 1);
 
-    let mut provisional =
-        byte_counts
-            .replacement
-            .as_ref()
-            .map(|counts| ProvisionalSegmentProgress {
-                counts,
-                seg_states,
-                seg_idx,
-                initial: seg_downloaded,
-                written: 0,
-            });
+    let mut provisional = verified_remaining.map(|_| ProvisionalSegmentProgress {
+        counts: byte_counts.replacement.as_ref(),
+        seg_states,
+        seg_idx,
+        initial: seg_downloaded,
+        written: 0,
+    });
     let body_result = 'body: loop {
         tokio::select! {
             _ = cancel.cancelled() => {
                 if provisional.is_some() {
                     break 'body Err(DownloadError::Cancelled);
                 }
-                file.flush().await?;
-                // Resume trusts this offset: a failed sync must not advance its checkpoint.
-                file.get_ref().sync_data().await?;
-                update_seg_state(seg_states, seg_idx, seg_downloaded);
-                db
-                    .update_segment_progress_bounded(
-                        task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
-                    )
-                    .await?;
+                checkpoint_partial(&mut file, seg_downloaded).await?;
                 return Err(DownloadError::Cancelled);
             }
             result = tokio::time::timeout(
@@ -6677,17 +6775,7 @@ async fn do_segment(
                     Ok(c) => c,
                     Err(_) => {
                         if provisional.is_none() {
-                            let checkpoint = async {
-                                file.flush().await?;
-                                file.get_ref().sync_data().await?;
-                                update_seg_state(seg_states, seg_idx, seg_downloaded);
-                                db
-                                    .update_segment_progress_bounded(
-                                        task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
-                                    )
-                                    .await?;
-                                Ok::<(), DownloadError>(())
-                            }.await;
+                            let checkpoint = checkpoint_partial(&mut file, seg_downloaded).await;
                             if let Err(cleanup_error) = checkpoint {
                                 crate::logger::report_warning("http-coordinator", "persist segment after stall", &cleanup_error);
                                 update_seg_state(seg_states, seg_idx, durable_offset);
@@ -6725,7 +6813,7 @@ async fn do_segment(
                         // Calculate the write budget.
                         let current_pos = seg_start + seg_downloaded;
                         let budget = (write_limit(effective_end) - current_pos + 1).max(0) as usize;
-                        let write_len = bytes.len().min(budget);
+                        let mut write_len = bytes.len().min(budget);
 
                         if write_len == 0 {
                             // Reached the (possibly shrunk) boundary — stop.
@@ -6750,36 +6838,41 @@ async fn do_segment(
                                         break 'body Err(DownloadError::Cancelled);
                                     }
                                     // 已写入的子块计入进度，与上方取消分支的落库一致。
-                                    let written = offset as i64;
-                                    seg_downloaded += written;
-                                    byte_counts.retained.fetch_add(written, Ordering::Relaxed);
-                                    file.flush().await?;
-                                    file.get_ref().sync_data().await?;
-                                    update_seg_state(seg_states, seg_idx, seg_downloaded);
-                                    db
-                                        .update_segment_progress_bounded(
-                                            task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
-                                        )
-                                        .await?;
+                                    seg_downloaded += offset as i64;
+                                    checkpoint_partial(&mut file, seg_downloaded).await?;
                                     return Err(DownloadError::Cancelled);
                                 }
                                 allowed = speed_limiter.consume(remaining) => allowed,
                             };
-                            let end = offset + allowed as usize;
+                            let _permit = sync_gate.layout.read().await;
+                            {
+                                let states = seg_states.lock().unwrap_or_else(|e| e.into_inner());
+                                let pos = seg_state_pos(&states, seg_idx)
+                                    .ok_or(DownloadError::UnverifiedSource)?;
+                                if states[pos].start_byte != seg_start {
+                                    return Err(DownloadError::UnverifiedSource);
+                                }
+                                effective_end = states[pos].end_byte;
+                            }
+                            let limit = (write_limit(effective_end) - current_pos + 1).max(0) as usize;
+                            write_len = write_len.min(limit);
+                            if write_len <= offset {
+                                break;
+                            }
+                            let end = (offset + allowed as usize).min(write_len);
                             if let Err(error) = file.write_all(&write_slice[offset..end]).await {
                                 break 'body Err(error.into());
                             }
                             if let Some(progress) = &mut provisional {
                                 progress.advance((end - offset) as i64);
+                            } else {
+                                byte_counts.retained.fetch_add((end - offset) as i64, Ordering::Relaxed);
+                                update_seg_state(seg_states, seg_idx, seg_downloaded + end as i64);
                             }
                             offset = end;
                         }
 
-                        seg_downloaded += write_len as i64;
-                        if provisional.is_none() {
-                            byte_counts.retained.fetch_add(write_len as i64, Ordering::Relaxed);
-                            update_seg_state(seg_states, seg_idx, seg_downloaded);
-                        }
+                        seg_downloaded += offset as i64;
 
                         if let Some(remaining) = verified_remaining {
                             if remaining == 0 {
@@ -6791,7 +6884,7 @@ async fn do_segment(
                         }
 
                         // 边界截断：仅 flush 页缓存，DB 满段写统一走循环后完成路径
-                        // （覆盖式 fdatasync → update_segment_progress_bounded），
+                        // （覆盖式 fdatasync → SegmentWriter::checkpoint），
                         // 避免「环内先写 DB、fsync 在 break 后」违反 BUG-COORD-FSYNC。
                         if write_len < bytes.len() {
                             boundary_reached = true;
@@ -6818,17 +6911,20 @@ async fn do_segment(
                             file.flush().await?;
                             let snap = seg_downloaded;
                             let snap_t = Instant::now();
-                            let prev_durable = durable_offset;
                             let covered = |t: Instant| {
                                 sync_gate.last_completed_start().is_some_and(|s| s >= t)
                             };
                             match pending_snap {
-                                Some((off, t)) if covered(t) => {
-                                    durable_offset = off;
-                                    pending_snap = Some((snap, snap_t));
+                                Some((off, end, t)) if covered(t) => {
+                                    if off > durable_offset && end == effective_end {
+                                        durable_offset = off;
+                                        durable_progress.lock().unwrap_or_else(|e| e.into_inner())
+                                            .insert(seg_idx, (off, seg_start, end));
+                                    }
+                                    pending_snap = Some((snap, effective_end, snap_t));
                                 }
                                 Some(_) => {}
-                                None => pending_snap = Some((snap, snap_t)),
+                                None => pending_snap = Some((snap, effective_end, snap_t)),
                             }
                             let handle = match &sync_handle {
                                 Some(handle) => Arc::clone(handle),
@@ -6841,13 +6937,6 @@ async fn do_segment(
                                 }
                             };
                             sync_gate.kick_background(&handle);
-                            // 仅在 durable 水位推进时写入汇聚表；coordinator 批量落库。
-                            if durable_offset != prev_durable {
-                                durable_progress
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(seg_idx, durable_offset);
-                            }
                             last_db_save = Instant::now();
                         }
                     }
@@ -6855,17 +6944,7 @@ async fn do_segment(
                         if provisional.is_some() {
                             break 'body Err(DownloadError::Request(e));
                         }
-                        let checkpoint = async {
-                            file.flush().await?;
-                            file.get_ref().sync_data().await?;
-                            update_seg_state(seg_states, seg_idx, seg_downloaded);
-                            db
-                                .update_segment_progress_bounded(
-                                    task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
-                                )
-                                .await?;
-                            Ok::<(), DownloadError>(())
-                        }.await;
+                        let checkpoint = checkpoint_partial(&mut file, seg_downloaded).await;
                         if let Err(cleanup_error) = checkpoint {
                             crate::logger::report_warning("http-coordinator", "persist segment after read failure", &cleanup_error);
                             update_seg_state(seg_states, seg_idx, durable_offset);
@@ -6903,6 +6982,7 @@ async fn do_segment(
     // 持久化，崩溃/掉电后会留下 "DB 完成但磁盘为 0" 的空洞且通过完整性检查。
     // 合并闸把尾部多段同时完成的 fsync 风暴收敛为少数几次整盘刷。
     // 放在下方 fadvise(DONTNEED) 之前，使已落盘的干净页可被安全丢弃。
+    let permit = sync_gate.layout.read().await;
     file.flush().await?;
     let snap_t = Instant::now();
     sync_gate.sync_covering(file.get_ref(), snap_t).await?;
@@ -6915,12 +6995,15 @@ async fn do_segment(
     //
     // 重新读取共享状态里可能已被 split 收窄的 end_byte：若 split 恰好把边界
     // 收窄到我们停下的位置，本段实际已完成，不应误报截断。
-    if provisional.is_none() && !boundary_reached && !cancel.is_cancelled() {
-        if let Ok(states) = seg_states.lock()
-            && let Some(pos) = seg_state_pos(&states, seg_idx)
-        {
-            effective_end = states[pos].end_byte;
+    {
+        let states = seg_states.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = seg_state_pos(&states, seg_idx).ok_or(DownloadError::UnverifiedSource)?;
+        if states[pos].start_byte != seg_start {
+            return Err(DownloadError::UnverifiedSource);
         }
+        effective_end = states[pos].end_byte;
+    }
+    if provisional.is_none() && !boundary_reached && !cancel.is_cancelled() {
         let next_pos = seg_start + seg_downloaded;
         if next_pos <= write_limit(effective_end) {
             // 已写到磁盘的部分进度已通过 update_seg_state / update_segment_progress
@@ -6928,14 +7011,9 @@ async fn do_segment(
             // 确保 do_segment_with_retry 以 seg_start + downloaded_bytes 续传本段，
             // 而非从头重下，也不污染已下载字节计数。
             update_seg_state(seg_states, seg_idx, seg_downloaded);
-            db.update_segment_progress_bounded(
-                task_id,
-                seg_idx,
-                seg_downloaded,
-                seg_start,
-                spawn_gen,
-            )
-            .await?;
+            checkpoints
+                .checkpoint(seg_idx, seg_downloaded, seg_start, effective_end)
+                .await?;
             return Err(DownloadError::Other(format!(
                 "segment {} truncated: received {} bytes, expected {} (server closed stream early)",
                 seg_idx,
@@ -6973,9 +7051,32 @@ async fn do_segment(
         }
     }
 
+    let handle = file.into_inner().into_std().await;
+    let lease = guard.clone();
+    let path = dest.to_owned();
+    let handle = tokio::task::spawn_blocking(move || {
+        lease.verify_file(&path, &handle)?;
+        Ok::<_, std::io::Error>(handle)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let mut receipt = SyncedSegment {
+        writer: &checkpoints,
+        _handle: handle,
+        synced: seg_downloaded,
+    };
+    let origin = RangeOrigin {
+        generation: spawn_gen as u64,
+        object: (seg_idx, seg_start, effective_end),
+        length: (effective_end - seg_start + 1) as u64,
+    };
+    receipt.commit(origin, actual_start - seg_start).await?;
     update_seg_state(seg_states, seg_idx, seg_downloaded);
-    db.update_segment_progress_bounded(task_id, seg_idx, seg_downloaded, seg_start, spawn_gen)
-        .await?;
+    drop(permit);
+    if confirm_response {
+        spec.confirm(&used);
+        spec.persist_confirmed_ua(&used, db, task_id).await;
+    }
     if let Some(progress) = &mut provisional {
         byte_counts
             .retained
@@ -6986,10 +7087,108 @@ async fn do_segment(
     Ok(seg_downloaded)
 }
 
+type SegmentOrigin = RangeOrigin<(i32, i64, i64)>;
+
+// Constructed only after the covering sync. The retained handle pins the exact
+// object while the database checks the owner and both ends of the interval.
+struct SyncedSegment<'a> {
+    writer: &'a crate::db::SegmentWriter<'a>,
+    _handle: std::fs::File,
+    synced: i64,
+}
+
+impl SyncedSegment<'_> {
+    async fn commit(&mut self, origin: SegmentOrigin, start: i64) -> Result<(), DownloadError> {
+        let end = self.synced as u64;
+        let (index, first, last) = origin.object;
+        let request = RangeOrigin {
+            generation: origin.generation,
+            object: (index, first, last),
+            length: origin.length,
+        };
+        let mut checkpoint = RangeCheckpoint::open(self, origin)
+            .await
+            .map_err(range_error)?;
+        if checkpoint.contiguous_end() < start as u64 {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        if end > start as u64 {
+            checkpoint
+                .flush_written(&request, start as u64..end)
+                .await
+                .map_err(range_error)?;
+        }
+        if checkpoint.contiguous_end() != end || checkpoint.durable_ranges().len() > 1 {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        Ok(())
+    }
+}
+
+fn range_error(error: CheckpointError<DownloadError>) -> DownloadError {
+    match error {
+        CheckpointError::File(error) => error,
+        _ => DownloadError::UnverifiedSource,
+    }
+}
+
+impl RangeFile for SyncedSegment<'_> {
+    type Object = (i32, i64, i64);
+    type Error = DownloadError;
+
+    async fn load_committed(
+        &mut self,
+        origin: &SegmentOrigin,
+    ) -> Result<Option<StoredRanges<Self::Object>>, DownloadError> {
+        let (index, first, last) = origin.object;
+        let prefix = self.writer.committed(index, first, last).await?;
+        if prefix == 0 {
+            return Ok(None);
+        }
+        let prefix = u64::try_from(prefix).map_err(|_| DownloadError::UnverifiedSource)?;
+        Ok(Some(StoredRanges {
+            origin: RangeOrigin {
+                generation: origin.generation,
+                object: origin.object,
+                length: origin.length,
+            },
+            ranges: std::iter::once(0..prefix).collect(),
+            prefix,
+        }))
+    }
+
+    async fn sync_written(
+        &mut self,
+        _: &SegmentOrigin,
+        span: std::ops::Range<u64>,
+    ) -> Result<(), DownloadError> {
+        if span.end != self.synced as u64 {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        Ok(())
+    }
+
+    async fn replace_checkpoint(
+        &mut self,
+        origin: &SegmentOrigin,
+        ranges: range_checkpoint::RangeCandidate<'_>,
+        prefix: u64,
+    ) -> Result<(), DownloadError> {
+        if !ranges.iter().eq(std::iter::once(&(0..prefix))) || prefix != self.synced as u64 {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        let (index, first, last) = origin.object;
+        self.writer
+            .checkpoint(index, self.synced, first, last)
+            .await?;
+        Ok(())
+    }
+}
+
 /// A replacement range may write beyond its old checkpoint, but those bytes
 /// must not become resumable until the complete response is verified and synced.
 struct ProvisionalSegmentProgress<'a> {
-    counts: &'a ReplacementByteCounts,
+    counts: Option<&'a ReplacementByteCounts>,
     seg_states: &'a Arc<StdMutex<Vec<SegmentProgressInfo>>>,
     seg_idx: i32,
     initial: i64,
@@ -6999,7 +7198,9 @@ struct ProvisionalSegmentProgress<'a> {
 impl ProvisionalSegmentProgress<'_> {
     fn advance(&mut self, written: i64) {
         self.written += written;
-        self.counts.displayed.fetch_add(written, Ordering::Relaxed);
+        if let Some(counts) = self.counts {
+            counts.displayed.fetch_add(written, Ordering::Relaxed);
+        }
         update_seg_state(self.seg_states, self.seg_idx, self.initial + self.written);
     }
 }
@@ -7008,9 +7209,9 @@ impl Drop for ProvisionalSegmentProgress<'_> {
     fn drop(&mut self) {
         if self.written > 0 {
             update_seg_state(self.seg_states, self.seg_idx, self.initial);
-            self.counts
-                .displayed
-                .fetch_sub(self.written, Ordering::Relaxed);
+            if let Some(counts) = self.counts {
+                counts.displayed.fetch_sub(self.written, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -7093,6 +7294,66 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
 
+    #[tokio::test]
+    async fn segment_input_counts_only_read_prefix_and_rejected_range_tail_across_attempts() {
+        use futures_util::StreamExt;
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let meter = crate::download_manager::Received::new("range", tx.downgrade());
+        let first = super::SegmentByteCounts::new(512, false, Some(meter.clone()));
+        let held = crate::downloader::inspected_file(
+            "https://example.org/file",
+            &crate::downloader::RequestSpec::empty_get(),
+            http::Response::new("unread").into(),
+            bytes::Bytes::from_static(b"abc"),
+        );
+        {
+            let mut stream = first.response_stream(held.held.expect("held response"));
+            assert_eq!(first.progress("range").transfer_bytes, Some(0));
+            assert_eq!(stream.next().await.unwrap().unwrap(), &b"abc"[..]);
+            // Cancel before writing the prefix or reading the rest of this body.
+        }
+        assert_eq!(first.retained(), 512);
+        assert_eq!(first.progress("range").transfer_bytes, Some(3));
+
+        let retry = super::SegmentByteCounts::new(512, true, Some(meter));
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>("de"),
+            Ok("f"),
+        ]));
+        let mut stream = retry.response_stream(http::Response::new(body).into());
+        let chunk = stream.next().await.unwrap().unwrap();
+        let mut remaining = 2;
+        let result = crate::downloader::check_verified_range_chunk(
+            &mut remaining,
+            chunk.len(),
+            &mut stream,
+            &tokio_util::sync::CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(result, Err(DownloadError::UnverifiedSource)));
+        let progress = retry.progress("range");
+        assert!(progress.receipt.is_some());
+        assert_eq!(progress.transfer_bytes, Some(6));
+        assert_eq!(retry.retained(), 512);
+        assert_eq!(retry.throughput_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn unmetered_segment_preserves_replacement_only_transfer_samples() {
+        use futures_util::StreamExt;
+
+        for replacement in [false, true] {
+            let counts = super::SegmentByteCounts::new(512, replacement, None);
+            let mut stream = counts.response_stream(http::Response::new("read").into());
+            assert_eq!(stream.next().await.unwrap().unwrap(), &b"read"[..]);
+            let progress = counts.progress("range");
+            assert!(progress.receipt.is_none());
+            assert_eq!(progress.transfer_bytes, replacement.then_some(4));
+        }
+    }
+
     #[test]
     fn committed_reuse_wins_over_sibling_failure_during_worker_drain() {
         let mut outcome = Some(DownloadError::Other("sibling segment failed".into()));
@@ -7121,6 +7382,65 @@ mod tests {
             outcome,
             Some(DownloadError::ReusedFile { size: 8, name, .. }) if name == "existing.bin"
         ));
+    }
+
+    #[tokio::test]
+    async fn allocation_rejects_late_arrivals_and_aliases_before_changing_length() {
+        use crate::temp_file_guard::TempFileGuard;
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("partial");
+        let other = root.path().join("other");
+        let guard = TempFileGuard::acquire(&dest, "writer").await.unwrap();
+        std::fs::write(&dest, b"unrelated").unwrap();
+        #[cfg(unix)]
+        assert!(
+            super::file_layout::detect(&dest, 4096, false, &guard)
+                .await
+                .is_err()
+        );
+        assert!(super::truncate_stale_tail(&dest, 1, &guard).await.is_err());
+        assert!(
+            super::preallocate_file_len(&dest, 4096, &guard)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"unrelated");
+        std::fs::rename(&dest, &other).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &dest).unwrap();
+            assert!(
+                super::preallocate_file_len(&dest, 4096, &guard)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+            std::fs::remove_file(&dest).unwrap();
+        }
+        super::preallocate_file_len(&dest, 8, &guard).await.unwrap();
+        std::fs::write(&dest, b"retained").unwrap();
+        let alias = root.path().join("alias");
+        std::fs::hard_link(&dest, &alias).unwrap();
+        assert!(super::truncate_stale_tail(&dest, 1, &guard).await.is_err());
+        assert!(
+            super::preallocate_file_len(&dest, 4096, &guard)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&alias).unwrap(), b"retained");
+        std::fs::remove_file(&alias).unwrap();
+        super::preallocate_file_len(&dest, 16, &guard)
+            .await
+            .unwrap();
+        super::truncate_stale_tail(&dest, 4, &guard).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"reta");
+        std::fs::remove_file(&dest).unwrap();
+        assert!(
+            super::preallocate_file_len(&dest, 64, &guard)
+                .await
+                .is_err()
+        );
+        assert!(!dest.try_exists().unwrap());
     }
 
     #[tokio::test]
@@ -7229,6 +7549,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ramp_refill_waits_for_writer_and_replans_from_live_offset() {
+        let gate = FileSyncGate::new();
+        let states = Arc::new(StdMutex::new(Vec::new()));
+        let mut segments = BTreeMap::from([(0, make_seg(0, 0, 999, 0, SegState::Active))]);
+        rebuild_seg_states(&segments, &states);
+        let mut index = 1;
+        let reader = gate.layout.read().await;
+        let cost = SplitCost {
+            live: Some((&gate, &states)),
+            ..Default::default()
+        };
+        let cancel = super::CancellationToken::new();
+        let refill = super::ramp_refill(&mut segments, &mut index, 32, cost, &cancel);
+        tokio::pin!(refill);
+        assert!(futures_util::poll!(&mut refill).is_pending());
+        super::update_seg_state(&states, 0, 700);
+        drop(reader);
+        let next = refill.await.expect("same-window refill");
+        assert_eq!(next.split_parent, Some(0));
+        assert!(next.assignment.actual_start > 700);
+        assert_eq!(next.assignment.seg_end, 999);
+        assert!(gate.layout.try_read().is_err());
+    }
+
+    #[tokio::test]
+    async fn ramp_refill_abandons_cancelled_or_exhausted_split() {
+        for cancelled in [true, false] {
+            let gate = FileSyncGate::new();
+            let states = Arc::new(StdMutex::new(Vec::new()));
+            let mut segments = BTreeMap::from([(0, make_seg(0, 0, 999, 0, SegState::Active))]);
+            rebuild_seg_states(&segments, &states);
+            let mut index = 1;
+            let reader = gate.layout.read().await;
+            let cancel = super::CancellationToken::new();
+            let cost = SplitCost {
+                live: Some((&gate, &states)),
+                ..Default::default()
+            };
+            {
+                let refill = super::ramp_refill(&mut segments, &mut index, 32, cost, &cancel);
+                tokio::pin!(refill);
+                assert!(futures_util::poll!(&mut refill).is_pending());
+                if cancelled {
+                    cancel.cancel();
+                    assert!(matches!(
+                        futures_util::poll!(&mut refill),
+                        std::task::Poll::Ready(None)
+                    ));
+                } else {
+                    super::update_seg_state(&states, 0, 1000);
+                    drop(reader);
+                    assert!(refill.await.is_none());
+                }
+            }
+            assert_eq!(index, 1);
+            assert_eq!(segments[&0].end_byte, 999);
+        }
+    }
+
+    #[tokio::test]
     async fn redispatch_keeps_durable_offset_and_split_starts_new_child_at_zero() {
         let db = crate::db::Db::connect("sqlite::memory:")
             .await
@@ -7255,9 +7635,20 @@ mod tests {
             .expect("save durable offset");
         let mut segments = BTreeMap::new();
         segments.insert(0, make_seg(0, 0, 99, 50, SegState::Pending));
-        super::persist_segment_change(&db, "layout", &segments, 0, None)
-            .await
-            .expect("redispatch");
+        let gate = super::FileSyncGate::new();
+        let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        super::rebuild_seg_states(&segments, &states);
+        super::persist_segment_change(
+            &db.segment_writer("layout", 0),
+            &segments,
+            &gate,
+            &states,
+            0,
+            None,
+            None,
+        )
+        .await
+        .expect("redispatch");
         assert_eq!(
             db.load_segments("layout").await.expect("load segment")[0].downloaded_bytes,
             10,
@@ -7265,9 +7656,40 @@ mod tests {
         );
         segments.get_mut(&0).expect("parent").end_byte = 74;
         segments.insert(1, make_seg(1, 75, 99, 0, SegState::Pending));
-        super::persist_segment_change(&db, "layout", &segments, 1, Some(0))
+        let writer = db.segment_writer("layout", 0);
+        let permit = gate.layout.read().await;
+        let cost = SplitCost {
+            live: Some((&gate, &states)),
+            ..Default::default()
+        };
+        assert!(cost.reserve(0, 75).is_none());
+        let split =
+            super::persist_segment_change(&writer, &segments, &gate, &states, 1, Some(0), None);
+        tokio::pin!(split);
+        assert!(matches!(
+            futures_util::poll!(&mut split),
+            std::task::Poll::Pending
+        ));
+        // The worker passed its planned split before the coordinator acquired ownership.
+        super::update_seg_state(&states, 0, 76);
+        drop(permit);
+        assert!(matches!(split.await, Err(DownloadError::UnverifiedSource)));
+        assert!(cost.reserve(0, 75).is_none());
+        assert_eq!(writer.committed(0, 0, 99).await.unwrap(), 10);
+        assert_eq!(db.load_segments("layout").await.unwrap().len(), 1);
+        super::update_seg_state(&states, 0, 50);
+        super::persist_segment_change(&writer, &segments, &gate, &states, 1, Some(0), None)
             .await
             .expect("split");
+        let pending = super::DurableProgress::new(std::collections::HashMap::from([
+            (0, (50, 0, 99)),
+            (1, (2, 75, 99)),
+        ]));
+        assert_eq!(
+            super::take_durable_progress_rows(&pending, &segments),
+            [(1, 2, 75, 99)]
+        );
+        assert!(writer.checkpoint(0, 50, 0, 99).await.is_err());
         let rows = db.load_segments("layout").await.expect("load split");
         assert_eq!(
             rows.iter()
@@ -8710,6 +9132,7 @@ mod tests {
     fn tail_split_waits_for_holder_when_helper_setup_dominates() {
         let remaining = 128 * 1024;
         let slow_setup = SplitCost {
+            live: None,
             setup_secs: 1.2,
             conn_bps: Some(512.0 * 1024.0),
             max_keep: None,
@@ -9434,6 +9857,11 @@ mod tests {
         db.set_segments_epoch("t", 8).await.expect("set epoch");
         let mut stale_flushed = SourceBytes::default();
         flush_source_bytes(&db, "t", 7, peak, &mut stale_flushed).await;
+        assert_eq!(
+            stale_flushed,
+            SourceBytes::default(),
+            "a rejected writer got a flush receipt"
+        );
         assert_eq!(
             db.load_task_source_bytes("t").await.expect("load").proxy,
             1_200

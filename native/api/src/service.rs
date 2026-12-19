@@ -132,6 +132,22 @@ pub enum ApiError {
     Internal(String),
 }
 
+/// One execution host for a history snapshot and all its conditional removals.
+/// Reconnecting invalidates the session, even with identical task revisions.
+#[async_trait]
+pub trait TaskResults: Send + Sync {
+    /// Include active rows so GID prefix resolution covers the whole library.
+    async fn list_task_results(&self) -> Result<Vec<(String, i32, i64)>, ApiError>;
+
+    /// Remove only the observed terminal revision, never the downloaded files.
+    async fn remove_task_result(
+        &self,
+        task_id: &str,
+        status: i32,
+        result_revision: i64,
+    ) -> Result<(), ApiError>;
+}
+
 /// API 宿主能力契约：管理下载、提交外部下载并查询接管结果。
 #[async_trait]
 pub trait ApiHost: Send + Sync {
@@ -195,6 +211,11 @@ pub trait ApiHost: Send + Sync {
 
     /// 删除任务。`delete_files = true` 时同时删除磁盘文件。
     async fn delete_task(&self, task_id: &str, delete_files: bool) -> Result<(), ApiError>;
+
+    /// 固定单次清理的执行主机；不支持条件删除时不得回退到普通删除。
+    fn task_results(&self) -> Result<Box<dyn TaskResults + '_>, ApiError> {
+        Err(task_results_unsupported())
+    }
 
     /// 暂停单个任务。
     async fn pause_task(&self, task_id: &str) -> Result<(), ApiError>;
@@ -731,6 +752,10 @@ pub trait ApiHost: Send + Sync {
         let _ = (fingerprint, url, save_dir, file_name, name_is_hint);
         Err(link_unsupported())
     }
+}
+
+fn task_results_unsupported() -> ApiError {
+    ApiError::Internal("task result removal not supported by this host".to_string())
 }
 
 /// 未支持插件的宿主（如纯 aria2 客户端场景）的统一错误。

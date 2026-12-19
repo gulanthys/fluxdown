@@ -1,3 +1,4 @@
+import Darwin
 import FluxDomain
 import Foundation
 internal import FluxRustBindings
@@ -28,23 +29,85 @@ public enum FluxBridge {
 
     /// 启动（仅一次）进程内 daemon + 嵌入式 agent，并返回连到它的新会话（已完成首个快照）。
     /// - Parameters:
-    ///   - dataDir: 应用私有数据目录（引擎 DB、agent 状态）。
     ///   - saveDir: 默认保存目录（仅在库里尚无 `default_save_dir` 时播种）。
     ///   - deviceName: 系统设备名（`UIDevice.name`），本机设备名缺失或仍是占位名时用作云端默认名；
     ///     `nil` 回落主机名探测。
     public static func openLocal(
-        dataDir: String,
         saveDir: String,
         deviceName: String?
     ) async throws(HostError) -> any FluxDomain.HostSession {
+        try await openLocal(
+            root: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
+            components: dataComponents, saveDir: saveDir, deviceName: deviceName
+        )
+    }
+
+    // iOS 以系统分配的应用容器为锚点。不能先递归创建 Application Support 再检查父目录。
+    private static let dataComponents = ["Library", "Application Support", "fluxdown"]
+    private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+
+    private static func openChild(_ name: String, in parent: Int32) throws -> Int32 {
+        var fd = Darwin.openat(parent, name, directoryFlags)
+        if fd == -1, errno == ENOENT {
+            guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            fd = Darwin.openat(parent, name, directoryFlags)
+        }
+        guard fd != -1 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        return fd
+    }
+
+    private static func openLocal(
+        root: URL, components: [String], saveDir: String, deviceName: String?
+    ) async throws(HostError) -> any FluxDomain.HostSession {
         let core = try instance()
         do {
-            let config = LocalHostConfig(dataDir: dataDir, externalLogDir: nil, saveDir: saveDir, platform: platform, deviceName: deviceName)
+            var data = root
+            var fd = Darwin.open(root.path, directoryFlags)
+            guard fd != -1 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            // 跨越 await 持有最终目录，直到 Rust 取得并核对同一对象。
+            defer { Darwin.close(fd) }
+            for name in components {
+                let child = try openChild(name, in: fd)
+                Darwin.close(fd)
+                fd = child
+                data.appendPathComponent(name, isDirectory: true)
+            }
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try data.setResourceValues(values)
+
+            let config = LocalHostConfig(
+                dataDir: data.path,
+                // Darwin dev_t 是 Int32，按 Rust 的 `st_dev as u64` 先符号扩展。
+                dataDevice: UInt64(bitPattern: Int64(info.st_dev)), dataObject: UInt64(info.st_ino),
+                externalLogDir: nil, externalLogDevice: nil, externalLogObject: nil,
+                saveDir: saveDir, platform: platform, deviceName: deviceName
+            )
             return RustHostSession(try await core.openLocal(config: config))
         } catch {
             throw hostError(error)
         }
     }
+
+    #if DEBUG
+    /// 仅供 @testable 测试：只能使用系统临时目录下新分配的名称，仍逐级打开并验证真实目录。
+    struct TemporaryContainer {
+        private let name = "fluxdown-smoke-\(UUID().uuidString)"
+        private let base = FileManager.default.temporaryDirectory
+        var root: URL { base.appendingPathComponent(name, isDirectory: true) }
+        var saveDir: String { root.appendingPathComponent("downloads", isDirectory: true).path }
+
+        func open() async throws(HostError) -> any FluxDomain.HostSession {
+            try await FluxBridge.openLocal(
+                root: base, components: [name] + FluxBridge.dataComponents, saveDir: saveDir, deviceName: nil
+            )
+        }
+    }
+    #endif
 
     /// 连接远端 `fluxdown-agent --server`：`endpoint` 为 `http(s)://host:port` 或 `ws(s)://host:port`。
     /// 完成连接、鉴权、握手与首个快照后才返回；密钥错误 / 主机不可达在此抛出。

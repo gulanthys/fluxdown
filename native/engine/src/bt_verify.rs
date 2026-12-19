@@ -221,33 +221,32 @@ fn check_landed(
         })
         .collect();
 
-    let sidecar = match bt_partfile::load_sidecar_layout(&check.sidecar_path, &check.save_dir) {
-        Ok(Some(layout))
-            if layout.info_hash().is_empty()
-                || layout.info_hash().eq_ignore_ascii_case(&torrent_hash) =>
-        {
-            Some(layout)
-        }
-        Ok(Some(layout)) => {
-            log_warn!(
-                "[BT] integrity check: parts sidecar info-hash {} != torrent {}; ignoring it",
-                layout.info_hash(),
-                torrent_hash
-            );
-            None
-        }
-        Ok(None) => None,
-        Err(error) => {
-            log_warn!("[BT] integrity check: parts sidecar unusable: {}", error);
-            None
-        }
-    };
-
     let is_selected = |index: usize| {
         check
             .selection
             .as_ref()
             .is_none_or(|selection| selection.contains(&index))
+    };
+    let sidecar = match bt_partfile::load_sidecar_layout(&check.sidecar_path, &check.save_dir) {
+        Ok(Some(layout)) => {
+            let mut selected = files
+                .iter()
+                .enumerate()
+                .filter(|(index, file)| !file.padding && is_selected(*index));
+            if !layout.info_hash().eq_ignore_ascii_case(&torrent_hash)
+                || selected.clone().count() != layout.selected_count()
+                || selected.any(|(index, _)| layout.selected_path(index).is_none())
+            {
+                log_warn!("[BT] integrity check: sidecar does not match the current selection");
+                return Ok(BtIntegrityReport::unverifiable());
+            }
+            Some(layout)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            log_warn!("[BT] integrity check: parts sidecar unusable: {}", error);
+            return Ok(BtIntegrityReport::unverifiable());
+        }
     };
     let real_files = files.iter().filter(|file| !file.padding).count();
     let root = check.save_dir.join(&check.file_name);
@@ -583,6 +582,12 @@ mod tests {
             (2, 0, 1)
         );
 
+        // A stale selection must not redirect the verifier to a same-name neighbor.
+        input.selection = Some(vec![1]);
+        write(&dir.join("b.bin"), files[1].1);
+        let stale = check_landed(&input, || false).unwrap();
+        assert_eq!(stale.status, BtIntegrityStatus::Unverifiable);
+        input.selection = Some(vec![0]);
         write(&landed, b"AAAAAX");
         let report = check_landed(&input, || false).unwrap();
         assert_eq!(report.status, BtIntegrityStatus::Damaged);

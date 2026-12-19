@@ -104,6 +104,25 @@ FluxCloud 远程任务的来源设备开启「包含下载地址」后，导出�
 | **Android**（arm64-v8a / armeabi-v7a / x86_64） | 分架构 `.apk` · 通用 `.apk` |
 | **NAS / 服务器**（headless，x64 / ARM64） | [Docker](https://ghcr.io/zerx-lab/fluxdown-server) · 群晖 DSM 6/7 `.spk` · QNAP `.qpkg` · OpenWrt `.apk`（25.12 起）/ `.ipk` · Unraid CA 模板 · CasaOS / ZimaOS 应用商店 |
 
+### 桌面与服务器启动前的存储登记
+
+安装程序、便携 ZIP、拖放安装、AppImage、deb、tar 包和 NAS 套件均须由可信管理员显式登记。安装和 Web 向导不能建立信任。只使用来源已验证、由管理员控制的 `fluxdownd`，不要提权运行用户可写位置或不可信包中的二进制。Docker 请改用下方流程。
+
+1. 停止所有客户端和写入进程，隔离旧版本与其他主机，备份并完成 SQLite 检查点后关库。残留 WAL、SHM 或 journal 须离线处置，不要直接删除。所有写入方须看到同一组文件和锁。使用已存在的规范绝对目录：引擎 `DATA`、代理状态 `AGENT`、下载目录 `PRODUCT`，以及独立于三者、由管理员保护的空目录 `CONTROL`。`AGENT` 优先用 `FLUXDOWN_AGENT_DATA_DIR`，其次是显式设置的 `FLUXDOWN_DATA_DIR/agent`，否则为应用数据目录（`ProjectDirs("dev", "zerx", "FluxDown")`）下的 `agent`，**不一定**在引擎目录内。
+2. Windows 便携模式保留程序旁的普通文件 `portable`，使用 `portable_data` 和其下的 `agent`，两条命令末尾均加 `--portable`。根目录旧文件、未完成的迁移和原有代理状态须先离线核对处理，不得用空库遮盖。
+3. 仅确认全新、空白部署时，在写入其他数据前以排他新建方式创建零字节的 `DATA/flux_down.db`，绝不截断已有文件。此时或已核实为尚无身份的旧版 FluxDown 库时用 `fresh`，否则填写独立可信记录中的现有库 UUID。排他新建 `CONTROL/libraries`，内容严格为 `FluxDown-Libraries:1` 加一个 LF，无 BOM。下列目录和身份须替换为实际值；`--isolated` 是管理员对上述隔离条件的声明，不会自动实现隔离。
+
+```text
+fluxdownd --provision-storage CONTROL DATA AGENT PRODUCT fresh|UUID --isolated [--portable]
+```
+
+4. 此命令只准备登记文件。保护控制目录、索引和锁文件名不被替换；运行账号须可遍历、读取、加锁并读写 `libraries`。管理员手工发布 `CONTROL/storage.json`，**不得覆盖已有锚**。Unix 将内容复制为 `/etc/fluxdown/storage.json`（macOS 为 `/private/etc/fluxdown/storage.json`）的单链接普通文件；文件和各级父目录须归 root 所有、无符号链接、组和其他人不可写。Windows 在管理员保护的 **64 位** `HKLM\SOFTWARE\FluxDown` 下新建 `REG_SZ` 值 `StorageDeployment`，内容为 JSON 文本而非路径。
+5. 启动前和每次升级时用运行账号验证。文件缺失、损坏或身份变化（含祖先目录）均须停机离线排查，不得重新登记或替换锚。
+
+```text
+fluxdownd --verify-storage DATA AGENT PRODUCT [--portable]
+```
+
 ### 浏览器扩展
 
 安装扩展后，FluxDown 会自动接管浏览器下载：
@@ -118,11 +137,25 @@ FluxCloud 远程任务的来源设备开启「包含下载地址」后，导出�
 
 当前无头服务使用 **`fluxdown-agent --server` + `fluxdownd`**，内嵌 Web 管理界面。Docker 镜像仍沿用 `ghcr.io/zerx-lab/fluxdown-server` 名称。
 
-克隆仓库后，可使用自带的 [Compose 配置](docker/docker-compose.yml)：
+**Docker 全新部署专用：** 先验证镜像和 [Compose 配置](docker/docker-compose.yml)，确认卷名未被占用、没有其他写入方。管理员向已创建但尚未启动的**最终容器**投递一次性登记请求。不要用 `compose run` 或辅助容器，登记与运行所见的整条目录身份必须一致。
 
 ```shell
-docker compose -f docker/docker-compose.yml up -d
+cd docker
+mkdir downloads
+docker volume create fluxdown-data
+docker volume create fluxdown-control
+docker volume create fluxdown-pin
+docker compose create
+request=$(mktemp)
+printf 'new\n' > "$request"
+docker cp "$request" fluxdown-server:/app/provision-storage.once
+rm "$request"
+docker compose start
 ```
+
+旧部署**首次**登记须先按上文离线处理。不新建数据卷和下载目录，用 `FLUXDOWN_DATA_VOLUME` 指定原卷名（含旧 Compose 项目前缀），保留下载挂载，备好 `/data/agent`，离线授予 UID/GID `65532:65532` 对数据和下载目录的写权限。将 `new` 换成独立核实的 UUID；仅已确认无身份的非空旧库用 `legacy`。此流程不能用于修复已登记部署。
+
+重启和升级（`docker compose up -d`）只验证。保留全部挂载及其身份；即使只重建容器，也可能改变祖先目录身份。验证失败应停机离线排查，禁止重发登记请求绕过失败。
 
 打开 `http://<服务器>:17800/`，完成首次运行向导：先输入一次性初始化口令，再设置访问密钥。Docker 部署可在 `docker logs <容器>` 或数据卷里的 `agent/setup-bootstrap` 读取口令；群晖、飞牛 fnOS 与 QNAP 套件会把 `FluxDown-setup-code.txt` 放在下载（Public）共享文件夹，OpenWrt 在 LuCI 中显示。密钥须为 8–128 个 ASCII 可见字符，同时包含字母和数字。请先在可信网络完成初始化，再对外开放服务；远程访问应使用 HTTPS 反向代理。
 
@@ -132,7 +165,7 @@ docker compose -f docker/docker-compose.yml up -d
 
 - server 模式默认监听 `[::]:17800`（IPv4 + IPv6，无 IPv6 时退回 `0.0.0.0`），可通过 `FLUXDOWN_BIND` 修改。
 - 无人值守部署可通过部署环境或密钥管理器提供 `FLUXDOWN_TOKEN`，不要将真实密钥写进提交的文件。它仅在尚未设置密钥时初始化生效。
-- 持久化 `/data`（数据库、日志、访问密钥）与 `/root/Downloads`（下载文件）。自带 Compose 配置使用命名数据卷，下载目录映射到宿主机的 `docker/downloads/`。
+- 持久化 `/data`（数据库、日志、访问密钥）、`/root/Downloads`（宿主机 `docker/downloads/`）以及两个独立受保护的卷 `/control` 和 `/etc/fluxdown`（系统锚 `storage.json`），不得与其他写入方共享。
 - 若下载盘需要休眠，建议把 `/data` 放在 SSD 或缓存池。
 - 原生部署须将 `fluxdown-agent` 与 `fluxdownd` 放在同一目录。
 

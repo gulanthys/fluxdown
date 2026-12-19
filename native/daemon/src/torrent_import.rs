@@ -35,29 +35,25 @@ fn artifact_path(task: &TaskDto) -> Result<PathBuf, RpcErrorObject> {
     Ok(Path::new(&task.save_dir).join(name))
 }
 
-async fn open_artifact(path: &Path) -> std::io::Result<tokio::fs::File> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    #[cfg(windows)]
-    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    options.open(path).await
-}
-
-pub(crate) async fn read_completed_torrent(task: &TaskDto) -> Result<Vec<u8>, RpcErrorObject> {
-    let path = artifact_path(task)?;
-    let metadata = tokio::fs::symlink_metadata(&path)
-        .await
-        .map_err(|error| invalid(format!("torrent file is unavailable: {error:#}")))?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_TORRENT_BYTES {
-        return Err(invalid(
-            "the torrent artifact must be a nonempty regular file no larger than 4 MiB",
-        ));
-    }
-    let file = open_artifact(&path)
-        .await
-        .map_err(|error| invalid(format!("could not open torrent artifact: {error:#}")))?;
+pub(crate) async fn read_completed_torrent(
+    db: &fluxdown_engine::db::Db,
+    task: &TaskDto,
+) -> Result<(fluxdown_engine::db::TorrentSourceFence, Vec<u8>), RpcErrorObject> {
+    artifact_path(task)?;
+    let source = fluxdown_engine::db::TorrentSourceFence::acquire(
+        db,
+        &task.task_id,
+        &task.save_dir,
+        &task.file_name,
+        &task.queue_id,
+    )
+    .await
+    .map_err(|error| invalid(format!("torrent source unavailable: {error:#}")))?;
+    let file = tokio::fs::File::from_std(
+        source
+            .reader()
+            .map_err(|error| invalid(format!("could not read torrent artifact: {error:#}")))?,
+    );
     let opened = file
         .metadata()
         .await
@@ -90,7 +86,7 @@ pub(crate) async fn read_completed_torrent(task: &TaskDto) -> Result<Vec<u8>, Rp
     }
     tokio::task::spawn_blocking(move || {
         if fluxdown_engine::bt_downloader::valid_torrent_metainfo(&bytes) {
-            Ok(bytes)
+            Ok((source, bytes))
         } else {
             Err(invalid("the artifact is not valid torrent metainfo"))
         }
@@ -106,7 +102,31 @@ pub(crate) async fn read_completed_torrent(task: &TaskDto) -> Result<Vec<u8>, Rp
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TORRENT_BYTES, artifact_path, read_completed_torrent};
+    use super::{MAX_TORRENT_BYTES, artifact_path};
+    use fluxdown_engine::db::Db;
+
+    async fn read_completed_torrent(
+        task: &TaskDto,
+    ) -> Result<Vec<u8>, fluxdown_protocol::RpcErrorObject> {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task(
+            &task.task_id,
+            &task.url,
+            &task.file_name,
+            &task.save_dir,
+            1,
+            12,
+            "",
+            &task.queue_id,
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+        super::read_completed_torrent(&db, task)
+            .await
+            .map(|(_, bytes)| bytes)
+    }
     use fluxdown_protocol::{ApplicationErrorCode, TaskDto};
     use serde_json::json;
 
@@ -220,11 +240,6 @@ mod tests {
             .await
             .unwrap();
         std::os::unix::fs::symlink("target", fixture.0.join("course.torrent")).unwrap();
-        assert!(
-            super::open_artifact(&fixture.0.join("course.torrent"))
-                .await
-                .is_err()
-        );
         assert!(
             read_completed_torrent(&fixture.task("course.torrent"))
                 .await

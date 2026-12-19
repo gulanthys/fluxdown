@@ -1,8 +1,7 @@
 //! BT 任务的存储操作：重命名文件（`daemon.task.renameBtFile`）、强制重新校验
 //! （`daemon.task.recheck`）与移动数据（`daemon.task.moveStorage`）。
 //!
-//! 会话里的任务交给 librqbit 当场处理（改名 / 重新校验）；不在会话里的任务直接改 staging
-//! 里的文件，或以暂停态加入会话做一次校验。移动一律在会话之外进行：先把任务摘出会话
+//! 重新校验由 librqbit 处理。改名和移动一律在会话之外进行：先把任务摘出会话
 //! （释放文件句柄，保留快速恢复位图），再按 [`crate::bt_move`] 挪动保存目录下属于任务的
 //! 顶层条目，落库新位置后恢复原来的运行状态。
 
@@ -10,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::content_reuse::{canonicalize_lenient, linked_path_in};
+use super::content_reuse::{canonicalize_lenient, protection::References};
 use super::{
     DownloadManager, ReseedStart, SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED, is_bt_url,
     is_magnet, is_safe_file_name,
@@ -19,8 +18,7 @@ use crate::bt_downloader::{self, BtHandle, SharedBtSession, TorrentSource};
 use crate::bt_move::{self, MoveError, MoveJournal};
 use crate::bt_seeding::SeedingStopReason;
 use crate::bt_task_files::{
-    BtTaskOpError, format_rename_table, normalize_rename, parse_rename_table, rename_staged_file,
-    with_renames,
+    BtTaskOpError, format_rename_table, normalize_rename, parse_rename_table, with_renames,
 };
 use crate::db::Db;
 use crate::logger::{log_info, log_warn};
@@ -106,23 +104,6 @@ impl DownloadManager {
         self.bt_moves.is_running(task_id) || self.edit_jobs.is_running(task_id)
     }
 
-    pub(super) async fn bt_move_pending(&self, task_id: &str) -> bool {
-        match self.db.get_config(&bt_move::journal_key(task_id)).await {
-            Ok(None) => false,
-            Ok(Some(_)) => {
-                log_info!(
-                    "[manager] resume {} ignored: finish moving its data before retrying",
-                    task_id
-                );
-                true
-            }
-            Err(error) => {
-                crate::logger::report_error("download-manager", "check pending BT move", &error);
-                true
-            }
-        }
-    }
-
     /// 读出可做存储操作的 BT 任务：不存在 / 不是 BT 任务为 `NotFound`，数据搬移中为
     /// `StateConflict`。
     async fn load_bt_task_for_op(&self, task_id: &str) -> Result<TaskInfo, BtTaskOpError> {
@@ -142,9 +123,7 @@ impl DownloadManager {
         Ok(task)
     }
 
-    /// 重命名 BT 任务里的一个文件（`path` 是任务目录内的新相对路径，`/` 或 `\` 分隔）。会话
-    /// 里的任务由 librqbit 当场挪动文件；不在会话里的任务直接挪 staging 里的文件（还没落盘
-    /// 的只改记录）。重命名表落库，之后每次加入会话都带上。
+    /// 按种子原索引改名。运行中的任务先交回写权，提交布局后再按新表挂载。
     ///
     /// # Errors
     /// 任务不存在 / 不是 BT 任务（`NotFound`）；已完成、正在收尾 / 搬移、文件选择尚未确认或
@@ -172,90 +151,208 @@ impl DownloadManager {
             .get_task_bt_file_state(task_id)
             .await?
             .unwrap_or_default();
-        let mut table = parse_rename_table(&renames_text);
-        let layout = self.stored_bt_layout(&task).await?;
+        let (from, to, next_table) = self
+            .rename_layout(&task, index, path, &renames_text)
+            .await?;
+        if from == to {
+            return Ok(());
+        }
+        if self.runs.flushing(task_id)
+            || self.integrity_checks.is_running(task_id)
+            || self.file_hash_jobs.is_running(task_id)
+            || self.edit_jobs.is_running(task_id)
+            || self
+                .db
+                .get_config(&bt_move::journal_key(task_id))
+                .await?
+                .is_some()
+        {
+            return Err(BtTaskOpError::StateConflict("the file is busy".into()));
+        }
+        self.db
+            .replacement_guard()
+            .await
+            .map_err(|e| BtTaskOpError::StateConflict(e.to_string()))?;
+        let restart = self.runs.active(task_id);
+        if restart {
+            self.pause_task_for_reconnect(task_id).await;
+            let deadline = tokio::time::Instant::now() + super::DELETE_HANDLE_WAIT;
+            match self.runs.join_for_deletion(task_id, deadline).await {
+                Ok(Some(_)) => {
+                    self.task_limiters.remove(task_id);
+                }
+                _ => {
+                    return Err(BtTaskOpError::StateConflict(
+                        "waiting for the BT writer to stop".into(),
+                    ));
+                }
+            }
+        }
+        let result = self
+            .rename_stopped(&task, index, from, to, renames_text, next_table)
+            .await;
+        if restart {
+            if self
+                .db
+                .get_config(&bt_move::journal_key(task_id))
+                .await?
+                .is_none()
+            {
+                self.resume_task_inner(task_id).await;
+            } else {
+                self.abandon_reconnect_resume(task_id).await;
+            }
+        }
+        result
+    }
+
+    async fn rename_layout(
+        &self,
+        task: &TaskInfo,
+        index: u32,
+        path: &str,
+        raw: &str,
+    ) -> Result<(String, String, String), BtTaskOpError> {
+        let mut table = parse_rename_table(raw);
+        if format_rename_table(&table) != raw {
+            return Err(BtTaskOpError::StateConflict(
+                "invalid stored torrent layout".into(),
+            ));
+        }
+        let layout = self.stored_bt_layout(task).await?.ok_or_else(|| {
+            BtTaskOpError::StateConflict("the torrent metadata is not known yet".into())
+        })?;
+        let current = with_renames(&layout.files, &table);
+        let to = normalize_rename(&current, index, path, cfg!(windows))?;
+        let slot = usize::try_from(index)
+            .map_err(|_| BtTaskOpError::InvalidArgument("invalid index".into()))?;
+        let from = current
+            .get(slot)
+            .ok_or(BtTaskOpError::NotFound)?
+            .path
+            .clone();
+        if layout.files.get(slot).is_some_and(|f| f.path == to) {
+            table.remove(&index);
+        } else {
+            table.insert(index, to.clone());
+        }
+        Ok((from, to, format_rename_table(&table)))
+    }
+
+    async fn rename_stopped(
+        &self,
+        task: &TaskInfo,
+        index: u32,
+        from: String,
+        to: String,
+        old: String,
+        next: String,
+    ) -> Result<(), BtTaskOpError> {
+        let id = &task.task_id;
         let _publication = self
             .db
             .try_lock_reuse_publication()
-            .ok_or_else(|| BtTaskOpError::StateConflict("file operations are busy".to_owned()))?;
-        let stage = bt_downloader::bt_stage_dir(&task.save_dir, task_id);
+            .ok_or_else(|| BtTaskOpError::StateConflict("file operations are busy".into()))?;
+        let stage = bt_downloader::bt_stage_dir(&task.save_dir, id);
         if self.db.is_bt_move_path(&stage).await {
             return Err(BtTaskOpError::StateConflict(
-                "the file is being moved".to_owned(),
+                "the file is being moved".into(),
             ));
         }
-        let live = match &self.bt_session {
-            Some(bt) if bt.cached_handle(task_id).await.is_some() => {
-                Some(bt.rename_file(task_id, index, path).await?)
-            }
-            _ => None,
-        };
-        let normalized = match live {
-            Some(normalized) => normalized,
-            None => {
-                let layout = layout.as_ref().ok_or_else(|| {
-                    BtTaskOpError::StateConflict("the torrent metadata is not known yet".to_owned())
-                })?;
-                let current = with_renames(&layout.files, &table);
-                let normalized = normalize_rename(&current, index, path, cfg!(windows))?;
-                let from = usize::try_from(index)
-                    .ok()
-                    .and_then(|slot| current.get(slot))
-                    .map(|file| file.path.clone())
-                    .ok_or_else(|| {
-                        BtTaskOpError::InvalidArgument(format!("file {index} does not exist"))
-                    })?;
-                if from != normalized {
-                    let to = normalized.clone();
-                    let moved =
-                        tokio::task::spawn_blocking(move || rename_staged_file(&stage, &from, &to))
-                            .await
-                            .map_err(|error| {
-                                BtTaskOpError::Operation(format!("rename worker failed: {error}"))
-                            })?;
-                    match moved {
-                        Ok(_) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            return Err(BtTaskOpError::Conflict(format!(
-                                "'{normalized}' already exists in the task's folder"
-                            )));
-                        }
-                        Err(error) => {
-                            return Err(BtTaskOpError::Operation(format!(
-                                "failed to rename the file: {error}"
-                            )));
-                        }
-                    }
-                }
-                normalized
-            }
-        };
-        // 改回种子里的原路径就是撤销重命名：表里不留这一项。
-        let published = layout.as_ref().and_then(|layout| {
-            usize::try_from(index)
-                .ok()
-                .and_then(|slot| layout.files.get(slot))
-                .map(|file| file.path.clone())
-        });
-        if published.as_deref() == Some(normalized.as_str()) {
-            table.remove(&index);
-        } else {
-            table.insert(index, normalized.clone());
-        }
-        self.db
-            .set_task_bt_file_renames(task_id, &format_rename_table(&table))
-            .await?;
         if let Some(bt) = &self.bt_session {
-            bt.register_file_renames(task_id, session_renames(&table))
-                .await;
+            bt.detach_for_rename(id).await?;
         }
-        log_info!(
-            "[manager] BT task {} file {} renamed to '{}'",
-            task_id,
-            index,
-            normalized
-        );
+        let fence = self.db.bt_move_fence(id).await?;
+        if fence.completed || fence.renames != old || fence.directory != task.save_dir {
+            return Err(BtTaskOpError::StateConflict(
+                "torrent layout changed".into(),
+            ));
+        }
+        let guard = self
+            .db
+            .replacement_guard()
+            .await
+            .map_err(|e| BtTaskOpError::StateConflict(e.to_string()))?;
+        let unstarted = task.downloaded_bytes == 0 && fence.run.is_empty();
+        let intent = tokio::task::spawn_blocking(move || {
+            guard.check_replacement(&stage, &stage)?;
+            bt_move::RenameIntent::prepare(fence, index, from, to, next, unstarted)
+        })
+        .await
+        .map_err(|e| BtTaskOpError::Operation(e.to_string()))?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                BtTaskOpError::Conflict(e.to_string())
+            } else {
+                BtTaskOpError::Operation(e.to_string())
+            }
+        })?;
+        let text =
+            serde_json::to_string(&intent).map_err(|e| BtTaskOpError::Operation(e.to_string()))?;
+        self.db
+            .advance_bt_move(&intent.fence, None, None, Some(&text))
+            .await?;
+        self.finish_rename(intent, &text).await
+    }
+
+    async fn finish_rename(
+        &self,
+        intent: bt_move::RenameIntent,
+        raw: &str,
+    ) -> Result<(), BtTaskOpError> {
+        let guard = self
+            .db
+            .replacement_guard()
+            .await
+            .map_err(|e| BtTaskOpError::StateConflict(e.to_string()))?;
+        let intent = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            let root = bt_downloader::bt_stage_dir(&intent.fence.directory, &intent.fence.task);
+            guard.check_replacement(&root, &root)?;
+            intent.install()?;
+            Ok(intent)
+        })
+        .await
+        .map_err(|e| BtTaskOpError::Operation(e.to_string()))?
+        .map_err(|e| BtTaskOpError::Operation(e.to_string()))?;
+        let mut after = intent.fence.clone();
+        after.renames = intent.next_table;
+        after.revision = after
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| BtTaskOpError::StateConflict("revision exhausted".into()))?;
+        if let Err(error) = self
+            .db
+            .advance_bt_move(&intent.fence, Some(&after), Some(raw), None)
+            .await
+            && self.db.bt_move_fence(&after.task).await? != after
+        {
+            return Err(error.into());
+        }
+        if let Some(bt) = &self.bt_session {
+            bt.register_file_renames(
+                &after.task,
+                session_renames(&parse_rename_table(&after.renames)),
+            )
+            .await;
+        }
         Ok(())
+    }
+
+    async fn replay_rename(&self, task: &TaskInfo, raw: &str) -> Result<(), BtTaskOpError> {
+        let intent: bt_move::RenameIntent =
+            serde_json::from_str(raw).map_err(|e| BtTaskOpError::StateConflict(e.to_string()))?;
+        if self.db.bt_move_fence(&task.task_id).await? != intent.fence || intent.fence.completed {
+            return Err(BtTaskOpError::StateConflict("stale rename intent".into()));
+        }
+        let (from, to, next) = self
+            .rename_layout(task, intent.index, &intent.to_member, &intent.fence.renames)
+            .await?;
+        if from != intent.from_member || to != intent.to_member || next != intent.next_table {
+            return Err(BtTaskOpError::StateConflict(
+                "rename intent no longer matches layout".into(),
+            ));
+        }
+        self.finish_rename(intent, raw).await
     }
 
     /// 强制重新校验未完成的 BT 任务：丢弃已有进度记录，按 staging 里的数据全量重新校验，
@@ -268,6 +365,16 @@ impl DownloadManager {
     /// 会话（`Conflict`）；加入会话失败（`Operation`）。
     pub async fn recheck_bt_task(&mut self, task_id: &str) -> Result<(), BtTaskOpError> {
         let task = self.load_bt_task_for_op(task_id).await?;
+        if self
+            .db
+            .get_config(&bt_move::journal_key(task_id))
+            .await?
+            .is_some()
+        {
+            return Err(BtTaskOpError::StateConflict(
+                "pending BT storage operation".into(),
+            ));
+        }
         match task.status {
             1 | 2 | 4 => {}
             3 => {
@@ -299,7 +406,7 @@ impl DownloadManager {
         let bt = self.bt_session.clone().ok_or_else(|| {
             BtTaskOpError::Operation("the BitTorrent session is not available".to_owned())
         })?;
-        let running = self.active_tasks.contains_key(task_id);
+        let running = self.runs.active(task_id);
         if let Some(handle) = bt.cached_handle(task_id).await {
             let in_error = matches!(handle.stats().state, librqbit::TorrentStatsState::Error);
             if running && !in_error && !handle.is_paused() {
@@ -486,12 +593,9 @@ impl DownloadManager {
             ));
         }
         let key = bt_move::journal_key(task_id);
-        if let Some(journal) = self
-            .db
-            .get_config(&key)
-            .await?
-            .and_then(|text| MoveJournal::parse(&text))
-        {
+        if let Some(text) = self.db.get_config(&key).await? {
+            let journal =
+                bound_journal(&text, &task.save_dir).map_err(BtTaskOpError::StateConflict)?;
             // 上一次搬移没做完（数据分散在两处）：只能接着搬到原定的目标。
             if bt_downloader::save_dirs_differ(&journal.to, &to).await {
                 return Err(BtTaskOpError::StateConflict(format!(
@@ -535,18 +639,27 @@ impl DownloadManager {
             ));
         }
         // 目标检查在暂停之前：被拒的搬移不打断下载。
+        self.db
+            .hold_destinations([task.save_dir.as_str(), to.as_str()])
+            .await?;
         let from = PathBuf::from(&task.save_dir);
         let to_path = PathBuf::from(&to);
         let (names, _) = self.bt_move_names(&task, false).await?;
         check_linked_sources(&self.db, &from, &names).await?;
         self.check_bt_move_target(&from, &to_path, &names).await?;
+        if !names.is_empty() {
+            self.db
+                .replacement_guard()
+                .await
+                .map_err(|e| BtTaskOpError::StateConflict(e.to_string()))?;
+        }
         // 下载中 / 排队中：先静默暂停，等下载循环退出（它的 TaskDone 结束暂停流程）。
         let queued = self.pending_queue.iter().any(|q| q.task_id == task_id);
-        if self.active_tasks.contains_key(task_id) || queued {
+        if self.runs.active(task_id) || queued {
             self.pause_task_silent(task_id).await;
             return Ok(BtMoveStart::Wait { resume_after: true });
         }
-        if self.pending_pauses.contains_key(task_id) {
+        if self.runs.flushing(task_id) {
             return Ok(BtMoveStart::Wait { resume_after });
         }
 
@@ -554,6 +667,9 @@ impl DownloadManager {
         let (names, track_flat) = self.bt_move_names(&task, true).await?;
         check_linked_sources(&self.db, &from, &names).await?;
         self.check_bt_move_target(&from, &to_path, &names).await?;
+        self.db
+            .hold_destinations([task.save_dir.as_str(), to.as_str()])
+            .await?;
         tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
             if !track_flat {
@@ -607,8 +723,58 @@ impl DownloadManager {
             reseed,
             track_flat: Some(track_flat),
         };
-        // The worker may durably move data out of the recorded location.
-        self.db.set_config_durable(&key, &journal.encode()).await?;
+        let stage = format!("{}{task_id}", bt_downloader::BT_STAGE_PREFIX);
+        if !journal.names.is_empty() && (!track_flat || journal.names.contains(&stage)) {
+            let fence = self.db.bt_move_fence(task_id).await?;
+            let staged = if fence.completed {
+                Vec::new()
+            } else if track_flat {
+                let flat =
+                    bt_downloader::FlatCompletionPaths::decode(task_id, fence.flat.as_deref())?
+                        .ok_or_else(|| {
+                            BtTaskOpError::StateConflict("missing flat completion journal".into())
+                        })?;
+                let mut paths = flat
+                    .staged_names(Path::new(&stage))
+                    .map_err(|e| BtTaskOpError::Operation(e.to_string()))?;
+                paths.extend(
+                    journal
+                        .names
+                        .iter()
+                        .filter(|name| **name != stage)
+                        .map(PathBuf::from),
+                );
+                paths
+            } else {
+                let layout = self.stored_bt_layout(&task).await?.ok_or_else(|| {
+                    BtTaskOpError::StateConflict("missing torrent metadata".into())
+                })?;
+                let renamed = with_renames(&layout.files, &parse_rename_table(&fence.renames));
+                let selected = self
+                    .db
+                    .load_bt_selected_files(task_id)
+                    .await?
+                    .ok_or_else(|| {
+                        BtTaskOpError::StateConflict("unconfirmed torrent selection".into())
+                    })?;
+                renamed
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, file)| {
+                        !file.padding
+                            && (selected.is_empty()
+                                || i32::try_from(*i)
+                                    .is_ok_and(|index| selected.binary_search(&index).is_ok()))
+                    })
+                    .map(|(_, file)| Path::new(&stage).join(file.path))
+                    .collect()
+            };
+            prepare_members(&self.db, &journal, fence, staged)
+                .await
+                .map_err(BtTaskOpError::Operation)?;
+        } else {
+            self.db.set_config_durable(&key, &journal.encode()).await?;
+        }
         log_info!(
             "[manager] BT task {} moving {:?} from {} to {}",
             task_id,
@@ -781,17 +947,7 @@ impl DownloadManager {
                     task_id,
                     message
                 );
-                let marked = if task.status == 3 {
-                    self.db
-                        .update_task_seeding_status(
-                            &task_id,
-                            SeedingStopReason::UserStopped.as_i32(),
-                            &message,
-                        )
-                        .await
-                } else {
-                    self.db.update_task_status(&task_id, 4, &message).await
-                };
+                let marked = record_move_error(&self.db, &task_id, task.status, &message).await;
                 if let Err(error) = marked {
                     crate::logger::report_error("download-manager", "persist task state", &error);
                 }
@@ -805,12 +961,6 @@ impl DownloadManager {
                 .await;
         }
         result
-    }
-
-    async fn drop_move_journal(&self, key: &str) {
-        if let Err(error) = self.db.delete_config(key).await {
-            crate::logger::report_warning("download-manager", "drop move journal", &error);
-        }
     }
 
     /// 搬移结束后回到原状态：做种中的重新挂载做种，下载中的继续下载。
@@ -872,37 +1022,37 @@ impl DownloadManager {
 
     /// 启动时把上次中断的 BT 数据搬移做完（见 [`crate::bt_move`]），须在扫描 staging 与续种
     /// 之前调用。做不完的保留日志，任务标为出错。
-    pub(super) async fn recover_bt_moves(&self) {
-        let journals = match self
+    pub(super) async fn recover_bt_moves(&self) -> Result<(), crate::db::DbError> {
+        let journals = self
             .db
             .list_config_with_prefix(bt_move::JOURNAL_PREFIX)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                crate::logger::report_warning("download-manager", "load move journals", &error);
-                return;
-            }
-        };
+            .await?;
         for (key, text) in journals {
             let Some(task_id) = key.strip_prefix(bt_move::JOURNAL_PREFIX) else {
                 continue;
             };
-            let task = match self.db.load_task_by_id(task_id).await {
-                Ok(Some(task)) => task,
-                Ok(None) => {
-                    self.drop_move_journal(&key).await;
-                    continue;
-                }
-                Err(error) => {
-                    crate::logger::report_warning("download-manager", "load moved task", &error);
-                    continue;
-                }
-            };
-            let Some(journal) = MoveJournal::parse(&text) else {
-                self.drop_move_journal(&key).await;
+            let Some(task) = self.db.load_task_by_id(task_id).await? else {
+                log_warn!("[manager] retaining orphan BT move journal for {task_id}");
                 continue;
             };
+            if bt_move::CompletionBatch::recognizes(&text) {
+                if let Err(error) =
+                    bt_move::CompletionBatch::settle(&self.db, task_id, &task.save_dir, &text).await
+                {
+                    log_warn!(
+                        "[manager] retaining unresolved BT completion for {task_id}: {error}"
+                    );
+                }
+                continue;
+            }
+            if is_rename_intent(&text) {
+                if let Err(error) = self.replay_rename(&task, &text).await {
+                    log_warn!("[manager] retaining unresolved BT rename for {task_id}: {error}");
+                }
+                continue;
+            }
+            let journal =
+                bound_journal(&text, &task.save_dir).map_err(crate::db::DbError::InvalidConfig)?;
             let result = execute_move(&self.db, task_id, &journal, true, None).await;
             match result {
                 Ok((moved, _paths)) => {
@@ -925,7 +1075,8 @@ impl DownloadManager {
                     );
                     log_warn!("[manager] startup: BT task {} {}", task_id, message);
                     if task.status != 3
-                        && let Err(error) = self.db.update_task_status(task_id, 4, &message).await
+                        && let Err(error) =
+                            record_move_error(&self.db, task_id, task.status, &message).await
                     {
                         crate::logger::report_error(
                             "download-manager",
@@ -939,6 +1090,7 @@ impl DownloadManager {
         recover_move_marker_cleanups(&self.db).await;
         #[cfg(windows)]
         bt_downloader::recover_flat_output_cleanups(&self.db).await;
+        Ok(())
     }
 }
 
@@ -950,6 +1102,259 @@ pub(super) fn session_renames(
         .iter()
         .filter_map(|(index, path)| Some((usize::try_from(*index).ok()?, PathBuf::from(path))))
         .collect()
+}
+
+// The original envelope stays readable by no-BT builds for both path reservations.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MemberLedger<T> {
+    #[serde(flatten)]
+    journal: MoveJournal,
+    fence: crate::db::BtMoveFence,
+    committed: bool,
+    transfer: T,
+}
+
+type Ledger = MemberLedger<bt_move::MemberMove>;
+
+async fn record_move_error(
+    db: &Db,
+    id: &str,
+    status: i32,
+    message: &str,
+) -> Result<(), crate::db::DbError> {
+    let Some(raw) = db.get_config(&bt_move::journal_key(id)).await? else {
+        return Ok(());
+    };
+    if let Some(mut ledger) = decode_members(&raw).map_err(crate::db::DbError::InvalidConfig)? {
+        if ledger.fence.task != id {
+            return Err(crate::db::DbError::InvalidConfig("foreign BT move".into()));
+        }
+        let before = ledger.fence.clone();
+        return db
+            .record_bt_move_failure(&before, &raw, message, |after| {
+                ledger.fence = after;
+                serde_json::to_string(&ledger)
+            })
+            .await;
+    }
+    if status == 3 {
+        db.update_task_seeding_status(id, SeedingStopReason::UserStopped.as_i32(), message)
+            .await
+    } else {
+        db.update_task_status(id, 4, message).await
+    }
+}
+
+fn decode_members(text: &str) -> Result<Option<Ledger>, String> {
+    #[derive(serde::Deserialize)]
+    struct Format {
+        transfer: Option<serde::de::IgnoredAny>,
+    }
+    if serde_json::from_str::<Format>(text)
+        .map_err(|e| e.to_string())?
+        .transfer
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let ledger: Ledger = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let j = &ledger.journal;
+    if ledger.transfer.roots() != (Path::new(&j.from), Path::new(&j.to))
+        || &ledger.fence.directory != (if ledger.committed { &j.to } else { &j.from })
+        || ledger
+            .transfer
+            .sources()
+            .any(|(path, _)| !j.names.iter().any(|name| path.starts_with(name)))
+    {
+        return Err("invalid BT member roots".into());
+    }
+    Ok(Some(ledger))
+}
+
+async fn prepare_members(
+    db: &Db,
+    journal: &MoveJournal,
+    fence: crate::db::BtMoveFence,
+    staged: Vec<PathBuf>,
+) -> Result<(), String> {
+    let journal = journal.clone();
+    let guard = db.replacement_guard().await.map_err(|e| e.to_string())?;
+    let (fence, text) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let from = Path::new(&journal.from);
+        let to = Path::new(&journal.to);
+        if fence.directory != journal.from || journal.names.iter().any(|n| !is_safe_file_name(n)) {
+            return Err(std::io::Error::other("invalid BT member roots"));
+        }
+        for name in &journal.names {
+            guard.check_replacement(&from.join(name), &to.join(name))?;
+        }
+        let delivered = if fence.completed {
+            fence.delivered_files()?
+        } else {
+            Vec::new()
+        };
+        let paths = if fence.completed {
+            delivered.iter().map(|(_, p, _)| p.clone()).collect()
+        } else {
+            let mut present = Vec::new();
+            for path in staged {
+                if path
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                if from.join(&path).try_exists()? {
+                    present.push(path);
+                }
+            }
+            present
+        };
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|path| !journal.names.iter().any(|n| path.starts_with(n)))
+        {
+            return Err(std::io::Error::other("no verified torrent members"));
+        }
+        let transfer = bt_move::MemberMove::prepare(from, to, paths)?;
+        if fence.completed
+            && !transfer
+                .sources()
+                .eq(delivered.iter().map(|(_, p, v)| (p.as_path(), v)))
+        {
+            return Err(std::io::Error::other("published torrent member changed"));
+        }
+        let text = serde_json::to_string(&MemberLedger {
+            journal,
+            fence: fence.clone(),
+            committed: false,
+            transfer,
+        })?;
+        Ok((fence, text))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    db.advance_bt_move(&fence, None, None, Some(&text))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn drive_members(
+    db: &Db,
+    task: &str,
+    journal: &MoveJournal,
+    mut ledger: Ledger,
+    mut raw: String,
+    job: Option<Arc<TaskJobGuard>>,
+) -> Result<usize, String> {
+    if ledger.fence.task != task
+        || ledger.journal != *journal
+        || db.bt_move_fence(task).await.map_err(|e| e.to_string())? != ledger.fence
+    {
+        return Err("BT layout changed".into());
+    }
+    let guard = db.replacement_guard().await.map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Handle::current();
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+        let _job = job;
+        let check = || {
+            let j = &ledger.journal;
+            for name in &j.names {
+                guard.check_replacement(
+                    &Path::new(&j.from).join(name),
+                    &Path::new(&j.to).join(name),
+                )?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        check()?;
+        if !ledger.committed {
+            let mut flat = if ledger.journal.track_flat == Some(true) {
+                let flat = bt_downloader::FlatCompletionPaths::decode(
+                    &ledger.fence.task,
+                    ledger.fence.flat.as_deref(),
+                )
+                .map_err(std::io::Error::other)?
+                .ok_or_else(|| std::io::Error::other("missing flat move binding"))?;
+                let owned = flat.moved_names(Path::new(&ledger.journal.from))?;
+                ledger.transfer.retain_publications(&owned)?;
+                Some(flat)
+            } else {
+                None
+            };
+            let mut save = |transfer: &bt_move::MemberMove| {
+                check()?;
+                let next = serde_json::to_string(&MemberLedger {
+                    journal: ledger.journal.clone(),
+                    fence: ledger.fence.clone(),
+                    committed: false,
+                    transfer,
+                })?;
+                runtime
+                    .block_on(db.advance_bt_move(&ledger.fence, None, Some(&raw), Some(&next)))
+                    .map_err(std::io::Error::other)?;
+                raw = next;
+                Ok(())
+            };
+            ledger.transfer.install(&mut save)?;
+            check()?;
+            ledger.transfer.verify()?;
+            let destinations = ledger.transfer.destinations()?;
+            if let Some(flat) = &mut flat {
+                flat.rebind_moved_files(Path::new(&ledger.journal.to), &destinations)?;
+            }
+            let mut next = ledger.fence.relocated(&ledger.journal.to, destinations)?;
+            if let Some(flat) = flat {
+                next.flat = Some(flat.encode()?);
+            }
+            let decided = serde_json::to_string(&MemberLedger {
+                journal: ledger.journal.clone(),
+                fence: next.clone(),
+                committed: true,
+                transfer: &ledger.transfer,
+            })?;
+            runtime
+                .block_on(db.advance_bt_move(
+                    &ledger.fence,
+                    Some(&next),
+                    Some(&raw),
+                    Some(&decided),
+                ))
+                .map_err(std::io::Error::other)?;
+            raw = decided;
+            ledger.fence = next;
+        }
+        check()?;
+        ledger.transfer.retire()?;
+        runtime
+            .block_on(db.advance_bt_move(&ledger.fence, None, Some(&raw), None))
+            .map_err(std::io::Error::other)?;
+        Ok(ledger.transfer.sources().count())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+fn is_rename_intent(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| value.get("rename").is_some())
+}
+
+fn bound_journal(text: &str, original: &str) -> Result<MoveJournal, String> {
+    if is_rename_intent(text) || bt_move::CompletionBatch::recognizes(text) {
+        return Err("a BT file operation is awaiting recovery".into());
+    }
+    let journal = MoveJournal::parse(text).ok_or("invalid BT move journal")?;
+    crate::category_route::validate_directory(&journal.from)?;
+    crate::category_route::validate_directory(&journal.to)?;
+    let decided = decode_members(text)?.is_some_and(|m| m.committed);
+    if (if decided { &journal.to } else { &journal.from }) != original {
+        return Err("BT move journal no longer matches the task directory".into());
+    }
+    Ok(journal)
 }
 
 fn move_job(
@@ -981,6 +1386,24 @@ async fn commit_move_journal(
 ) -> Result<(), BtTaskOpError> {
     let key = bt_move::journal_key(task_id);
     let new_save_dir = moved.then_some(journal.to.as_str());
+    if !journal.names.is_empty()
+        && (journal.track_flat == Some(false)
+            || journal
+                .names
+                .contains(&format!("{}{task_id}", bt_downloader::BT_STAGE_PREFIX)))
+    {
+        // Member moves have already committed and retired in the guarded worker.
+        if !moved
+            || db.get_config(&key).await?.is_some()
+            || db
+                .load_task_by_id(task_id)
+                .await?
+                .is_none_or(|task| task.save_dir != journal.to)
+        {
+            return Err(BtTaskOpError::StateConflict("unconfirmed BT move".into()));
+        }
+        return Ok(());
+    }
     if journal.track_flat != Some(false)
         && let Some(mut flat) = bt_downloader::FlatCompletionPaths::load(db, task_id).await?
         && let Some((token, directories)) = flat.take_move_batch()
@@ -1023,6 +1446,13 @@ async fn commit_move_journal(
 }
 
 async fn clean_move_markers(db: &Db, key: &str, cleanup: MoveMarkerCleanup<'_>) {
+    if let Err(error) = db
+        .hold_destinations([cleanup.from.as_ref(), cleanup.to.as_ref()])
+        .await
+    {
+        crate::logger::report_warning("download-manager", "retain unbound move markers", &error);
+        return;
+    }
     let mut cleanup = MoveMarkerCleanup {
         from: cleanup.from.into_owned().into(),
         to: cleanup.to.into_owned().into(),
@@ -1094,6 +1524,9 @@ async fn execute_move(
     resume: bool,
     job: Option<Arc<TaskJobGuard>>,
 ) -> Result<(usize, Vec<Arc<Path>>), MoveError> {
+    db.hold_destinations([journal.from.as_str(), journal.to.as_str()])
+        .await
+        .map_err(|error| MoveError::Split(format!("BT move root unavailable: {error}")))?;
     let flat = if journal.track_flat != Some(false) || journal.names.is_empty() {
         bt_downloader::FlatCompletionPaths::load(db, task_id)
             .await
@@ -1119,7 +1552,6 @@ async fn execute_move(
             ));
         }
     }
-    let legacy_without_ownership = journal.track_flat.is_none() && flat.is_none();
     let from = PathBuf::from(&journal.from);
     let to = PathBuf::from(&journal.to);
     let paths = acquire_move_paths(db, &from, &to, &journal.names)
@@ -1131,6 +1563,25 @@ async fn execute_move(
                 MoveError::RolledBack(message)
             }
         })?;
+    let flat = flat.filter(|_| {
+        !journal
+            .names
+            .contains(&format!("{}{task_id}", bt_downloader::BT_STAGE_PREFIX))
+    });
+    let Some(mut flat) = flat else {
+        let raw = db
+            .get_config(&bt_move::journal_key(task_id))
+            .await
+            .map_err(|e| MoveError::Split(e.to_string()))?
+            .ok_or_else(|| MoveError::Split("missing BT move journal".into()))?;
+        let ledger = decode_members(&raw)
+            .map_err(MoveError::Split)?
+            .ok_or_else(|| MoveError::Split("legacy move lacks member evidence".into()))?;
+        let moved = drive_members(db, task_id, journal, ledger, raw, job)
+            .await
+            .map_err(MoveError::Split)?;
+        return Ok((moved, paths));
+    };
     let stage = bt_downloader::bt_stage_dir(&journal.from, task_id);
     let names = journal.names.clone();
     let db = db.clone();
@@ -1147,25 +1598,22 @@ async fn execute_move(
                 .block_on(paths.save_durable(&db, &task_id))
                 .map_err(std::io::Error::other)
         };
-        let mut flat = flat;
         let moved = bt_move::move_entries_with_flat_journal(
             &from,
             &to,
             &names,
             resume,
-            legacy_without_ownership.then_some(stage.as_path()),
-            flat.as_mut().map(|paths| bt_move::FlatMove {
-                paths,
+            bt_move::FlatMove {
+                paths: &mut flat,
                 stage: &stage,
                 save: &save,
                 #[cfg(test)]
                 force_copy: false,
-            }),
+            },
         )?;
-        if flat.is_some()
-            && bt_downloader::FlatMoveDirs::read(&from, &to)
-                .map_err(|error| MoveError::Split(format!("check storage directories: {error}")))?
-                != directories
+        if bt_downloader::FlatMoveDirs::read(&from, &to)
+            .map_err(|error| MoveError::Split(format!("check storage directories: {error}")))?
+            != directories
         {
             return Err(MoveError::Split(
                 "the storage directories changed during the flat move".to_owned(),
@@ -1189,8 +1637,7 @@ async fn acquire_move_paths(
         .lock_bt_publication()
         .await
         .map_err(|error| format!("cannot check BT move aliases: {error}"))?;
-    let links = db
-        .reused_file_paths()
+    let links = References::load(db)
         .await
         .map_err(|error| format!("cannot check BT move references: {error:#}"))?;
     let paths: Vec<_> = if names.is_empty() {
@@ -1212,7 +1659,7 @@ async fn acquire_move_paths(
         if db.completion_hook_outputs.overlaps(path).await {
             return Err(format!("file operations are busy at {}", path.display()));
         }
-        if linked_path_in(&links, path, &[]).await {
+        if links.protects(path, &[]).await {
             return Err(linked_move_message(path));
         }
     }
@@ -1220,11 +1667,11 @@ async fn acquire_move_paths(
 }
 
 async fn check_linked_sources(db: &Db, from: &Path, names: &[String]) -> Result<(), BtTaskOpError> {
-    let links = db.reused_file_paths().await?;
+    let links = References::load(db).await?;
     if !links.is_empty() {
         for name in names {
             let path = from.join(name);
-            if linked_path_in(&links, &path, &[]).await {
+            if links.protects(&path, &[]).await {
                 return Err(BtTaskOpError::StateConflict(linked_move_message(&path)));
             }
         }
@@ -1273,6 +1720,108 @@ fn check_move_target(from: &Path, to: &Path, names: &[String]) -> Result<(), BtT
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn member_commit_failure_retains_both_sides_and_replays_only_owned_files()
+    -> anyhow::Result<()> {
+        let (_temp, db, from) = Db::isolated_output().await;
+        let to = from.join("target");
+        let stage = ".bt_stage_moving";
+        let leaf = Path::new(stage).join("sub/part");
+        std::fs::create_dir_all(from.join(stage).join("sub"))?;
+        std::fs::create_dir(&to)?;
+        std::fs::write(from.join(&leaf), b"data")?;
+        let foreign = from.join(stage).join("neighbor");
+        std::fs::write(&foreign, b"keep")?;
+        let journal = MoveJournal {
+            from: from.to_str().unwrap().into(),
+            to: to.to_str().unwrap().into(),
+            names: vec![stage.into()],
+            reseed: false,
+            track_flat: Some(false),
+        };
+        let task = "moving";
+        db.insert_task(
+            task,
+            "torrent-file://fixture",
+            "raw",
+            &journal.from,
+            1,
+            4,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        db.save_bt_selected_files(task, &[2], false).await?;
+        let fence = db.bt_move_fence(task).await?;
+        prepare_members(&db, &journal, fence, vec![leaf.clone()])
+            .await
+            .map_err(anyhow::Error::msg)?;
+        sqlx::query("CREATE TRIGGER reject_location BEFORE UPDATE OF save_dir ON tasks BEGIN SELECT RAISE(ABORT,'reject location'); END")
+            .execute(db.pool()).await?;
+        for _ in 0..2 {
+            assert!(matches!(
+                execute_move(&db, task, &journal, true, None).await,
+                Err(MoveError::Split(_))
+            ));
+            assert_eq!(std::fs::read(from.join(&leaf))?, b"data");
+            assert_eq!(std::fs::read(to.join(&leaf))?, b"data");
+            record_move_error(&db, task, 4, "retry after failed commit").await?;
+            assert_eq!(
+                db.load_task_by_id(task).await?.unwrap().save_dir,
+                journal.from
+            );
+        }
+        sqlx::query("DROP TRIGGER reject_location")
+            .execute(db.pool())
+            .await?;
+        let (count, _paths) = execute_move(&db, task, &journal, true, None).await?;
+        assert_eq!(count, 1);
+        assert_eq!(
+            db.load_task_by_id(task).await?.unwrap().save_dir,
+            journal.to
+        );
+        assert_eq!(db.get_config(&bt_move::journal_key(task)).await?, None);
+        assert!(!from.join(&leaf).try_exists()?);
+        assert_eq!(std::fs::read(to.join(&leaf))?, b"data");
+        assert_eq!(std::fs::read(foreign)?, b"keep");
+        assert!(!to.join(stage).join("neighbor").try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_retains_bt_move_when_either_root_is_foreign() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let db = Db::with_test_products(&root).await?;
+        let key = bt_move::journal_key("moving");
+        for (from, to) in [("out", "foreign"), ("foreign", "out")] {
+            let source = root.join(from).join("part");
+            std::fs::write(&source, b"content")?;
+            let journal = MoveJournal {
+                from: root.join(from).to_str().unwrap().into(),
+                to: root.join(to).to_str().unwrap().into(),
+                names: vec!["part".into()],
+                reseed: false,
+                track_flat: Some(false),
+            };
+            db.set_config(&key, &journal.encode()).await?;
+            assert!(matches!(
+                execute_move(&db, "moving", &journal, true, None).await,
+                Err(MoveError::Split(message)) if message.contains("BT move root unavailable")
+            ));
+            assert_eq!(db.get_config(&key).await?, Some(journal.encode()));
+            assert_eq!(std::fs::read(&source)?, b"content");
+            assert!(!root.join(to).join("part").try_exists()?);
+            std::fs::remove_file(source)?;
+        }
+        db.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn resumed_bt_move_preserves_reused_file_and_its_journal() {
@@ -1727,7 +2276,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn untracked_bt_move_does_not_require_ntfs_preparation() {
+    async fn untracked_bt_move_requires_product_authority_before_preparation() {
         for existing in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let from = root.path().join("old");
@@ -1777,21 +2326,22 @@ mod tests {
                 Arc::new(crate::NoopSelection),
             )
             .unwrap();
-            let BtMoveStart::Started(job) = manager
-                .begin_bt_move_inner(task_id, to_path, false, |_| {
-                    Err(std::io::ErrorKind::Unsupported.into())
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("an untracked move should start without NTFS preparation");
-            };
-            manager.finish_bt_move(job.await).await.unwrap();
-            assert!(!from.join("main.bin").exists());
-            assert_eq!(std::fs::read(to.join("main.bin")).unwrap(), b"torrent data");
+            assert!(matches!(
+                manager
+                    .begin_bt_move_inner(task_id, to_path, false, |_| {
+                        Err(std::io::ErrorKind::Unsupported.into())
+                    })
+                    .await,
+                Err(BtTaskOpError::StateConflict(_))
+            ));
+            assert_eq!(
+                std::fs::read(from.join("main.bin")).unwrap(),
+                b"torrent data"
+            );
+            assert!(!to.join("main.bin").exists());
             assert_eq!(
                 db.load_task_by_id(task_id).await.unwrap().unwrap().save_dir,
-                to_path
+                from_path
             );
         }
     }
@@ -1843,9 +2393,9 @@ mod tests {
     async fn unfinished_flat_move_blocks_retry_and_keeps_its_protection_after_status_change() {
         use super::super::DownloadManagerConfig;
 
-        let root = tempfile::tempdir().unwrap();
-        let from = root.path().join("from");
-        let to = root.path().join("to");
+        let (root, db, output) = Db::isolated_output().await;
+        let from = output.join("from");
+        let to = output.join("to");
         std::fs::create_dir(&from).unwrap();
         let src = from.join("extra.bin");
         let dst = to.join("extra.bin");
@@ -1867,7 +2417,6 @@ mod tests {
         .to_string();
         drop(file);
 
-        let db = Db::connect("sqlite::memory:").await.unwrap();
         db.seed_builtin_queues().await.unwrap();
         let task_id = "split-flat-move";
         let from_path = from.to_str().unwrap();
@@ -1938,16 +2487,19 @@ mod tests {
         };
         drop(job); // Interrupted before the worker touches the data.
         std::fs::write(&dst, b"foreign").unwrap();
-        manager.recover_bt_moves().await;
+        manager.recover_bt_moves().await.unwrap();
         let blocked = db.load_task_by_id(task_id).await.unwrap().unwrap();
         assert_eq!(blocked.status, 4);
         assert!(blocked.error_message.contains("extra.bin"));
-        let generation = manager.generation;
+        let generation = manager.runs.generation();
         manager.resume_task(task_id).await;
-        manager.resume_task_auto(task_id).await;
+        let ticket = manager.retries.register(task_id, String::new());
+        manager.resume_task_auto(ticket).await;
+        assert!(manager.retry_pending_task_ids().is_empty());
         manager.batch_resume(&[task_id.to_owned()]).await;
         assert_eq!(
-            manager.generation, generation,
+            manager.runs.generation(),
+            generation,
             "retry started despite the move"
         );
 
@@ -1956,7 +2508,7 @@ mod tests {
             if !ownership_remains {
                 db.delete_config(&ownership_key).await.unwrap();
             }
-            manager.recover_bt_moves().await;
+            manager.recover_bt_moves().await.unwrap();
             assert_eq!(std::fs::read(&src).unwrap(), b"torrent");
             assert_eq!(std::fs::read(&dst).unwrap(), b"foreign");
             let task = db.load_task_by_id(task_id).await.unwrap().unwrap();
@@ -1970,7 +2522,7 @@ mod tests {
         }
         db.set_config(&ownership_key, &ownership).await.unwrap();
         std::fs::remove_file(&dst).unwrap();
-        manager.recover_bt_moves().await;
+        manager.recover_bt_moves().await.unwrap();
         assert!(!src.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"torrent");
         let task = db.load_task_by_id(task_id).await.unwrap().unwrap();
